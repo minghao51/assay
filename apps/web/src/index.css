@@ -579,8 +579,11 @@ body {
   position: sticky;
   top: 0;
   z-index: 2;
-  margin: 0.75rem 0 0;
-  padding: 0.35rem 0 0;
+  /* 2026-11-27 usability pass, finding 1: the strip + purpose + links consumed
+     221px of a 684px pane at 1024x700. Margins and padding are tightened here
+     and the purpose is a single line below; the links keep their own row. */
+  margin: 0.25rem 0 0;
+  padding: 0.15rem 0 0;
   background: var(--color-surface);
   border-top: 1px solid var(--color-border-subtle);
   border-bottom: 1px solid var(--color-border-strong);
@@ -666,9 +669,15 @@ dialog textarea:focus-visible,
 }
 
 .workbench-task-purpose {
-  margin: var(--space-1) 0 var(--space-2);
+  /* One line, never two: the full sentence stays available — it is the
+     radiogroup's `aria-describedby` target for assistive tech and the element's
+     `title` for a pointer. Measured 36px as two wrapped lines at 320px. */
+  margin: 0 0 var(--space-1);
   color: var(--color-text-muted);
   font-size: var(--font-size-metadata);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .workbench-nav-group + .workbench-nav-group {
@@ -1002,6 +1011,14 @@ dialog textarea:focus-visible,
     box-shadow: inset 3px 0 0 var(--color-accent-border);
   }
 
+  /* 2026-11-27 usability pass, finding 1: the four task radios wrapped to two
+     rows inside the 320px pane, costing ~36px above every panel at the smallest
+     supported viewport. One row fits from 1024px up; below that the stack keeps
+     wrapping, because that column is narrower than the pane. */
+  .workbench-task-tabs {
+    flex-wrap: nowrap;
+  }
+
   .workbench-layout {
     display: grid;
     /* uxv-3 / R-11: the tool pane is a fixed 320px column at 1024–1199px and
@@ -1018,12 +1035,53 @@ dialog textarea:focus-visible,
     grid-template-columns: 2.5rem minmax(0, 1fr);
   }
 
+  /*
+   * 2026-11-27 usability pass, finding 1: the primary run control of a panel sat
+   * BELOW the fold at 1024x700 — validation 812, pipeline 985-1038, diff 2246 —
+   * so a task could not be started without scrolling first. Compacting the nav
+   * (done: one-row tabs, single-line purpose) was measured and is NOT sufficient:
+   * at 320px width the section heading plus the panel's own intro prose put ~400px
+   * above the button, so no strip height can recover it.
+   *
+   * The action row is therefore pinned to the bottom edge of the pane's scroll
+   * port. This is a CSS positioning change only: no control is duplicated, moved
+   * in the DOM, renamed or re-statussed, the pane geometry ADR 0044 pins (320 /
+   * 360px, 1024px minimum) is untouched, and the row still scrolls with the
+   * section once the section bottom passes it. The pane is itself bounded by the
+   * viewport (see `.workbench-tools`), so "pinned inside the pane" is also
+   * "inside the viewport".
+   */
+  .workbench-tools .validation-run-row,
+  .workbench-tools .diff-run-row,
+  .workbench-tools .sql-actions,
+  .workbench-tools .pipeline-run-controls {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    margin-block: var(--space-1) 0;
+    padding-block: var(--space-1);
+    /* Opaque, or panel content scrolls visibly underneath the control. */
+    background: var(--color-surface);
+    border-top: 1px solid var(--color-border-subtle);
+  }
+
   .workbench-tools {
     grid-column: 1;
     min-width: 0;
     position: sticky;
     top: 0.5rem;
-    max-height: calc(100vh - 1rem);
+    /* 2026-11-27 usability pass, findings 1 + 4: `calc(100vh - 1rem)` bounded the
+       pane by the VIEWPORT, but the pane does not start at the viewport top — it
+       sits under the ready-shell header. Measured at 1024x700 the pane began at
+       76px and ended at 760px, 60px past the fold, taking its action rows with
+       it. The 6rem reserve is that header block plus the sticky offset and the
+       bottom breathing room, so the pane now ends inside the viewport at first
+       paint with margin to spare — the pane's own top depends on the shell header
+       above it (~117px at 1024x700), so the reserve must cover that, not just the
+       sticky offset. Same fallback order as `.grid-viewport`: vh
+       falls back first, dvh wins where supported. */
+    max-height: calc(100vh - 8rem);
+    max-height: calc(100dvh - 8rem);
     overflow-y: auto;
     padding: 0.25rem 0.6rem 0.75rem;
     background: var(--color-surface);

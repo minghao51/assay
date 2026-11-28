@@ -99,7 +99,17 @@ export function TaskNav({ activeTask, onSelectTask, onRevealSection }: TaskNavPr
           )
         })}
       </div>
-      <p className="workbench-task-purpose" id={purposeId} data-testid="task-purpose">
+      <p
+        className="workbench-task-purpose"
+        id={purposeId}
+        data-testid="task-purpose"
+        /* 2026-11-27 (finding 1): the purpose renders as ONE line so the task
+           strip stops costing two wrapped rows in the 320px pane. The full
+           sentence is still the radiogroup's `aria-describedby` target and is
+           available to a pointer here — truncation never removes the text, it
+           only stops it occupying 36px above every panel. */
+        title={activeTaskDef?.purpose ?? ''}
+      >
         {activeTaskDef?.purpose ?? ''}
       </p>
       <nav className="workbench-nav" aria-label="Workbench sections" data-testid="section-nav">

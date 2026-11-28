@@ -130,3 +130,55 @@ describe('uxv-3 / R-11 fluid desktop canvas', () => {
     ).toBeGreaterThan(fallback)
   })
 })
+
+/**
+ * 2026-11-27 usability pass, findings 1 + 4 — source pins for the mechanism the
+ * rendered acceptance (`tests/e2e/shell.spec.ts` "usability-1") exercises.
+ *
+ * The finding: a panel's primary run control sat below the 700px fold at the
+ * minimum supported viewport (validation 835, pipeline 985-1038, diff 2246). The
+ * fix is two CSS facts, and each is cheap to undo by accident: the action row is
+ * pinned to the pane's bottom edge, and the pane is bounded by the viewport with
+ * room for the shell header above it. Pinning without the bound leaves the row
+ * pinned to a bottom edge that is itself off-screen.
+ */
+describe('2026-11-27: the primary action is reachable at the minimum viewport', () => {
+  it('pins each panel action row to the bottom edge, on an opaque surface', () => {
+    for (const selector of [
+      '.validation-run-row',
+      '.diff-run-row',
+      '.sql-actions',
+      '.pipeline-run-controls',
+    ]) {
+      // The rule is container-scoped (`.workbench-tools .validation-run-row`), so
+      // match the trailing class rather than the whole selector.
+      const body = RULES.filter((rule) =>
+        rule.selectors.some((candidate) => candidate.endsWith(` ${selector}`)),
+      )
+        .map((rule) => rule.body)
+        .join('\n')
+      expect(body, `${selector} body must exist`).not.toBe('')
+      expect(body, `${selector} must be pinned`).toMatch(/position:\s*sticky;/)
+      expect(body, `${selector} must pin to the bottom edge`).toMatch(/bottom:\s*0;/)
+      // Without an opaque background the panel content scrolls under the control.
+      expect(body, `${selector} needs the surface token`).toMatch(
+        /background:\s*var\(--color-surface\);/,
+      )
+    }
+  })
+
+  it('bounds the tool pane by the viewport, with the vh fallback declared first', () => {
+    const bodies = bodiesFor('.workbench-tools').join('\n')
+    const fallback = bodies.indexOf('max-height: calc(100vh - 8rem)')
+    const dynamic = bodies.indexOf('max-height: calc(100dvh - 8rem)')
+    expect(fallback, 'the pane keeps a vh fallback').toBeGreaterThanOrEqual(0)
+    expect(dynamic, 'the pane declares the dvh bound too').toBeGreaterThanOrEqual(0)
+    expect(dynamic, 'vh is declared FIRST so dvh wins where supported').toBeGreaterThan(fallback)
+    // The reserve must cover the shell header above the pane, not just the sticky
+    // offset: at 1024x700 the pane starts ~117px down, so a 1rem reserve (the
+    // pre-fix value) overhangs the fold by 60px and an 8rem reserve does not.
+    expect(bodies, 'the pre-fix 1rem reserve must not return').not.toMatch(
+      /max-height:\s*calc\(100d?vh - 1rem\)/,
+    )
+  })
+})

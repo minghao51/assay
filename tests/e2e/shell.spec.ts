@@ -563,3 +563,42 @@ test('uxv-3: 1024×700 first paint shows heading, column headers, first row and 
     `grid footer bottom: measured ${String(footerBox.y + footerBox.height)}px of a 700px viewport`,
   ).toBeLessThanOrEqual(700)
 })
+
+/**
+ * 2026-11-27 usability pass, finding 1 — the acceptance for that finding.
+ *
+ * The primary run control of a panel used to sit BELOW the 700px fold at the
+ * minimum supported viewport (validation `Run` at 812, pipeline 985-1038, diff
+ * 2246 after a 525px pane scroll), so a task could not be started without
+ * scrolling first. Compacting the task strip was measured and is not sufficient:
+ * at 320px width the section heading plus the panel's own intro prose put ~400px
+ * above the button. The action row is pinned to the pane's bottom edge instead.
+ *
+ * This asserts the user-facing property, not the mechanism: the control is inside
+ * the viewport at first paint, with no scrolling and no query-a-plugin tricks.
+ */
+test('usability-1: the validation Run control is inside the 1024×700 first paint', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1024, height: 700 })
+  await openDefault(page)
+  await waitForReadyRow(page, 0)
+  await activateTask(page, 'check')
+
+  // No scrolling has happened: the pane and the document are at their tops.
+  const scrolled = await page.evaluate(() => {
+    const pane = document.querySelector('.workbench-tools') as HTMLElement | null
+    return { pane: pane?.scrollTop ?? -1, doc: window.scrollY }
+  })
+  expect(scrolled.pane, 'the pane must be unscrolled for a first-paint claim').toBe(0)
+  expect(scrolled.doc, 'the document must be unscrolled for a first-paint claim').toBe(0)
+
+  const run = await measure(page, '[data-testid="validation-run"]')
+  expect(run.height, 'the Run control must be rendered').toBeGreaterThan(0)
+  expect(run.y, 'Run must start inside the 700px viewport').toBeLessThan(700)
+  expect(
+    run.y + run.height,
+    'Run must be WHOLE inside the viewport, not clipped at the fold',
+  ).toBeLessThanOrEqual(700)
+  await expect(page.getByTestId('validation-run')).toBeInViewport({ ratio: 1 })
+})
