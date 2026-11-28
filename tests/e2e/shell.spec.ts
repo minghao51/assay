@@ -577,28 +577,44 @@ test('uxv-3: 1024×700 first paint shows heading, column headers, first row and 
  * This asserts the user-facing property, not the mechanism: the control is inside
  * the viewport at first paint, with no scrolling and no query-a-plugin tricks.
  */
-test('usability-1: the validation Run control is inside the 1024×700 first paint', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1024, height: 700 })
-  await openDefault(page)
-  await waitForReadyRow(page, 0)
-  await activateTask(page, 'check')
+for (const [width, height] of [
+  [1024, 700],
+  [1440, 900],
+  [1920, 1080],
+] as const) {
+  test(`usability-1: the validation Run control is inside the ${String(width)}×${String(height)} first paint`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height })
+    await openDefault(page)
+    await waitForReadyRow(page, 0)
+    await activateTask(page, 'check')
 
-  // No scrolling has happened: the pane and the document are at their tops.
-  const scrolled = await page.evaluate(() => {
-    const pane = document.querySelector('.workbench-tools') as HTMLElement | null
-    return { pane: pane?.scrollTop ?? -1, doc: window.scrollY }
+    // No scrolling has happened: the pane and the document are at their tops.
+    const scrolled = await page.evaluate(() => {
+      const pane = document.querySelector('.workbench-tools') as HTMLElement | null
+      return {
+        pane: pane?.scrollTop ?? -1,
+        doc: window.scrollY,
+        // The pinned action row covers the pane's bottom edge, so a focused
+        // control has to be scrolled clear of it. Without this the browser
+        // scrolls the element exactly onto the row and the focus ring is hidden.
+        scrollPadding: pane === null ? '' : getComputedStyle(pane).scrollPaddingBottom,
+      }
+    })
+    expect(scrolled.pane, 'the pane must be unscrolled for a first-paint claim').toBe(0)
+    expect(scrolled.doc, 'the document must be unscrolled for a first-paint claim').toBe(0)
+    expect(scrolled.scrollPadding, 'the pinned row must not swallow focused controls').not.toBe(
+      '0px',
+    )
+
+    const run = await measure(page, '[data-testid="validation-run"]')
+    expect(run.height, 'the Run control must be rendered').toBeGreaterThan(0)
+    expect(run.y, 'Run must start inside the viewport').toBeLessThan(height)
+    expect(
+      run.y + run.height,
+      'Run must be WHOLE inside the viewport, not clipped at the fold',
+    ).toBeLessThanOrEqual(height)
+    await expect(page.getByTestId('validation-run')).toBeInViewport({ ratio: 1 })
   })
-  expect(scrolled.pane, 'the pane must be unscrolled for a first-paint claim').toBe(0)
-  expect(scrolled.doc, 'the document must be unscrolled for a first-paint claim').toBe(0)
-
-  const run = await measure(page, '[data-testid="validation-run"]')
-  expect(run.height, 'the Run control must be rendered').toBeGreaterThan(0)
-  expect(run.y, 'Run must start inside the 700px viewport').toBeLessThan(700)
-  expect(
-    run.y + run.height,
-    'Run must be WHOLE inside the viewport, not clipped at the fold',
-  ).toBeLessThanOrEqual(700)
-  await expect(page.getByTestId('validation-run')).toBeInViewport({ ratio: 1 })
-})
+}

@@ -180,5 +180,16 @@ describe('2026-11-27: the primary action is reachable at the minimum viewport', 
     expect(bodies, 'the pre-fix 1rem reserve must not return').not.toMatch(
       /max-height:\s*calc\(100d?vh - 1rem\)/,
     )
+    // A short-but-supported window must not collapse the pane to a sliver.
+    expect(bodies, 'the pane keeps a usable floor').toMatch(/min-height:\s*18rem;/)
+  })
+
+  it('scrolls a focused control clear of the pinned action row', () => {
+    // The pinned row covers the pane's bottom edge by design. `scroll-padding`
+    // is what the browser honours when it brings a focused element into view;
+    // without it a keyboard user tabs into a control hidden behind the row and
+    // "visible focus" becomes untrue.
+    const bodies = bodiesFor('.workbench-tools').join('\n')
+    expect(bodies).toMatch(/scroll-padding-bottom:\s*3\.5rem;/)
   })
 })
