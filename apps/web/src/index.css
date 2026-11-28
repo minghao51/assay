@@ -604,6 +604,43 @@ body {
   outline-offset: 2px;
 }
 
+/*
+ * 2026-11-27 usability pass, finding 3: one product, two focus treatments. The
+ * shared ring was hand-enumerated per selector, so 47 of 68 button/summary
+ * classes across the workbench fell back to the UA `outline: auto 1px` (panel
+ * run controls, record-node toggles, filters, schema/history/repair actions,
+ * every dialog button). Enumerating those 47 would regress again on the next
+ * control, so the ring is scoped by CONTAINER here: anything added inside a
+ * workbench section, a native dialog, the nav or an error boundary inherits it.
+ *
+ * Deliberately not a bare `button:focus-visible` rule — uxv-2 scope forbids a
+ * global control selector (design-tokens.test.ts pins that), and this must stay
+ * a focus-only rule, never a restyle. Plain selectors only: the source pins in
+ * design-tokens.test.ts split selector lists on commas, so a functional pseudo
+ * such as `:is(button, summary)` would be mis-parsed as bare element selectors.
+ * Same token and 2px/2px geometry as the rule above, so the product shows
+ * exactly ONE focus treatment.
+ */
+.workbench-section button:focus-visible,
+.workbench-section summary:focus-visible,
+.workbench-section a:focus-visible,
+.workbench-section input:focus-visible,
+.workbench-section select:focus-visible,
+.workbench-section textarea:focus-visible,
+.workbench-nav button:focus-visible,
+.workbench-nav a:focus-visible,
+dialog button:focus-visible,
+dialog summary:focus-visible,
+dialog a:focus-visible,
+dialog input:focus-visible,
+dialog select:focus-visible,
+dialog textarea:focus-visible,
+.error-boundary-actions button:focus-visible,
+.error-boundary-actions a:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
 .workbench-task-choice {
   flex: 1 1 auto;
   min-height: var(--control-height-compact);
@@ -671,7 +708,12 @@ body {
 }
 
 .workbench-context-sep {
-  color: var(--color-text-faint);
+  /* 2026-11-27 usability pass, finding 2: this separator measured 4.29:1 on
+     --color-surface-subtle at --color-text-faint (#777) — under the 4.5:1 AA
+     floor for small text. --color-text-secondary (#555) measures 7.14:1 on the
+     same surface and is the token every other metadata line here already uses,
+     so no new token is introduced. */
+  color: var(--color-text-secondary);
 }
 
 .workbench-context-action {

@@ -355,6 +355,65 @@ describe('uxv-2 semantics: one accent, neutral secondaries, visible focus', () =
   })
 })
 
+describe('2026-11-27 usability pass: one focus treatment across the panels', () => {
+  /**
+   * The shared ring used to be hand-enumerated per selector, so 47 of 68
+   * button/summary classes (panel run controls, record-node toggles, filters,
+   * schema/history/repair actions, every dialog button) fell back to the UA
+   * `outline: auto 1px`. The fix scopes the ring by CONTAINER; these pins keep it
+   * shared-token, focus-only and scoped, and keep it from becoming the global
+   * control restyle uxv-2 rules out.
+   */
+  it('scopes the shared ring by container so panel and dialog controls inherit it', () => {
+    const ringRules = RULES.filter(
+      (rule) => declaration(rule.body, 'outline') === '2px solid var(--color-focus)',
+    )
+    // The container-scoped rule is the one whose selectors are all descendant
+    // (`<container> <control>:focus-visible`), never a single renamed class.
+    const scoped = ringRules.find((rule) =>
+      rule.selectors.every(
+        (selector) => selector.endsWith(':focus-visible') && selector.includes(' '),
+      ),
+    )
+    expect(scoped, 'a container-scoped focus rule must exist').toBeDefined()
+    for (const container of [
+      '.workbench-section',
+      '.workbench-nav',
+      'dialog',
+      '.error-boundary-actions',
+    ]) {
+      expect(
+        scoped?.selectors.some((selector) => selector.startsWith(`${container} `)),
+        `${container} must inherit the shared ring`,
+      ).toBe(true)
+    }
+    expect(declaration(scoped?.body ?? '', 'outline-offset')).toBe('2px')
+  })
+
+  it('stays a focus-only rule, never a global control selector', () => {
+    const bare = /^(button|input|select|textarea|label|fieldset|a|p|span|div)$/i
+    const scoped = RULES.find((rule) =>
+      rule.selectors.every(
+        (selector) => selector.endsWith(':focus-visible') && selector.includes(' '),
+      ),
+    )
+    expect(scoped).toBeDefined()
+    for (const selector of scoped?.selectors ?? []) {
+      expect(bare.test(selector), `global selector "${selector}" must not be introduced`).toBe(
+        false,
+      )
+      // Every selector carries the ring on `:focus-visible`, never on the base state.
+      expect(selector.endsWith(':focus-visible'), selector).toBe(true)
+    }
+    // Focus geometry only: a colour or layout DECLARATION here would be a restyle
+    // (`--color-focus` inside the outline value is the shared token, not a colour
+    // declaration, so match property names, not the word).
+    expect(scoped?.body ?? '').not.toMatch(
+      /(?:^|[;\s])(?:color|background|padding|border-radius)\s*:/,
+    )
+  })
+})
+
 describe('uxv-2 scope: no global control selector, no grid/schema/filter/SQL restyle', () => {
   it('never declares a bare element selector for form controls', () => {
     const bare = /^(button|input|select|textarea|label|fieldset|a|p|span|div)$/i

@@ -433,15 +433,17 @@ const FOCUS_PROPERTIES = [
  * the point: Chromium only matches `:focus-visible` on a control that was
  * reached by keyboard, so a programmatic `.focus()` could not prove the ring.
  */
-async function tabToTestId(page: Page, testId: string): Promise<void> {
-  for (let index = 0; index < 40; index += 1) {
+async function tabToTestId(page: Page, testId: string, maxTabs = 40): Promise<void> {
+  for (let index = 0; index < maxTabs; index += 1) {
     await page.keyboard.press('Tab')
     const focused = await page.evaluate(
       () => (document.activeElement as HTMLElement | null)?.dataset['testid'] ?? null,
     )
     if (focused === testId) return
   }
-  throw new Error(`keyboard focus never reached [data-testid="${testId}"] within 40 tabs`)
+  throw new Error(
+    `keyboard focus never reached [data-testid="${testId}"] within ${String(maxTabs)} tabs`,
+  )
 }
 
 test('theme: uxv-2 token aliases resolve to the agreed scale in both schemes', async ({ page }) => {
@@ -562,7 +564,14 @@ test('theme: uxv-2 primary and secondary controls differ as specified, with a 2p
 
     // Focus: reach both controls by KEYBOARD (Chromium only paints
     // `:focus-visible` for keyboard focus) and require the shared ring.
-    for (const testId of ['open-button', 'example-data-button'] as const) {
+    for (const testId of [
+      'open-button',
+      'example-data-button',
+      // 2026-11-27 finding 3: this control lives in the open flow, outside the
+      // uxv-2 adopted list, and fell back to the UA outline. Reachable on the idle
+      // screen, so it proves the container-scoped rule end to end.
+      'csv-review-button',
+    ] as const) {
       await page.goto('/')
       await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'idle', {
         timeout: 20_000,
@@ -717,4 +726,34 @@ test('theme: uxv-2 export actions, telemetry controls and the ug-8 copy classes 
     leaked,
     'adopted control classes must not reach the grid/schema/filter/SQL surfaces',
   ).toEqual([])
+})
+
+/**
+ * 2026-11-27 usability pass, finding 3: the shared focus ring used to be a
+ * hand-enumerated selector list, so 47 of 68 button/summary classes fell back to
+ * the UA `outline: auto 1px` — panel run controls, record-node toggles, filters,
+ * schema/history/repair actions, every dialog button. The fix scopes the ring by
+ * CONTAINER (`.workbench-section`, `dialog`, …). `export-open` lives in the
+ * Change task's Export section and carried no rule at all, so it is the
+ * regression witness: this fails against the pre-fix stylesheet.
+ */
+test('theme: a panel control outside the adopted list carries the shared focus ring', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await openFixture(page, CUSTOMERS_FIXTURE, { assertFileNameHidden: true, task: 'change' })
+
+  for (const scheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme: scheme })
+    const focus = await resolveToken(page, '--color-focus')
+    // Keyboard traversal only: Chromium paints `:focus-visible` for keyboard focus.
+    await page.goto('/')
+    await openFixture(page, CUSTOMERS_FIXTURE, { assertFileNameHidden: true, task: 'change' })
+    await tabToTestId(page, 'export-open', 200)
+    const ring = await readComputed(page, '[data-testid="export-open"]', FOCUS_PROPERTIES)
+    expect(ring['outline-style'], `[${scheme}] export-open focus ring style`).toBe('solid')
+    expect(ring['outline-width'], `[${scheme}] export-open focus ring width`).toBe('2px')
+    expect(ring['outline-offset'], `[${scheme}] export-open focus ring offset`).toBe('2px')
+    expect(ring['outline-color'], `[${scheme}] export-open focus ring token`).toBe(focus)
+  }
 })

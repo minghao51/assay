@@ -146,3 +146,32 @@ describe('ug-19 contrast source pins', () => {
     }
   })
 })
+
+describe('2026-11-27 usability pass: metadata separators clear AA', () => {
+  /**
+   * Finding 2: the context bar's `·` separator measured 4.29:1 on
+   * `--color-surface-subtle` at `--color-text-faint` (#777) — just under the
+   * 4.5:1 floor for small text, and the only text the pass found below AA. It now
+   * reads `--color-text-secondary`, the token every other metadata line in that
+   * bar already uses, so no new token enters the layer.
+   */
+  it('pins the context separator to --color-text-secondary, never the faint tokens', () => {
+    const body = ruleBody('.workbench-context-sep')
+    expect(body).toMatch(/color:\s*var\(--color-text-secondary\)\s*;/)
+    expect(body).not.toMatch(/color:\s*var\(--color-text-(?:faint|placeholder|loading)\)/)
+  })
+
+  it('clears 4.5:1 in both schemes on the surface the separator actually sits on', () => {
+    const separator = tokenValues('color-text-secondary')
+    const surface = tokenValues('color-surface-subtle')
+    expect(separator).toHaveLength(2)
+    expect(surface).toHaveLength(2)
+    separator.forEach((value, scheme) => {
+      const background = surface[scheme] as string
+      expect(
+        contrast(value, background),
+        `--color-text-secondary ${value} on --color-surface-subtle ${background}`,
+      ).toBeGreaterThanOrEqual(4.5)
+    })
+  })
+})
