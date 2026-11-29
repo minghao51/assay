@@ -259,6 +259,56 @@ describe('resultColumnTypes — measured Arrow→DuckDB crosswalk (R-5)', () => 
     ])
   })
 
+  it('never invents a MAP key type: an unmapped key makes the whole map raw', () => {
+    // Review finding 2026-11-29: `?? 'VARCHAR'` used to fabricate a key label for
+    // a map whose key type is unmapped, contradicting §5.4. A guessed label can
+    // render a WRONG value; no label renders raw, which is the safe direction.
+    const batch = batchOf([
+      {
+        name: 'guessed_key',
+        // FixedSizeBinary(8) is not a mapped label (§5.3), so the KEY is unmapped.
+        type: arrow.map(arrow.fixedSizeBinary(8), arrow.timestamp(2)),
+      },
+      {
+        name: 'known_key',
+        // A mapped key type: temporal keys are the only ones with a label here.
+        type: arrow.map(arrow.date(), arrow.timestamp(2)),
+      },
+    ])
+    const [guessed, known] = resultColumnTypes(batch)
+    expect(guessed, 'an unmapped key must not be invented').toBeNull()
+    expect(known).not.toBeNull()
+  })
+
+  it('leaves a zoned timestamp unmapped unless it is the measured microsecond shape', () => {
+    // The probe measured µs UTC only. Any other zoned unit is unmapped rather
+    // than labelled from a unit we never observed (review finding 2026-11-29).
+    const batch = batchOf([
+      { name: 'tz_us', type: arrow.timestamp(2, 'UTC') },
+      { name: 'tz_s', type: arrow.timestamp(0, 'UTC') },
+      { name: 'tz_ns', type: arrow.timestamp(3, 'UTC') },
+    ])
+    expect(resultColumnTypes(batch)).toEqual([
+      parseDuckDbType('TIMESTAMP WITH TIME ZONE'),
+      null,
+      null,
+    ])
+  })
+
+  it('refuses a decimal label outside DuckDB bounds instead of emitting it', () => {
+    const batch = batchOf([
+      { name: 'ok', type: arrow.decimal(10, 2) },
+      { name: 'scale_gt_precision', type: arrow.decimal(4, 9) },
+      { name: 'negative_scale', type: arrow.decimal(10, -1) },
+      { name: 'too_wide', type: arrow.decimal(39, 2) },
+    ])
+    const [ok, badScale, negative, tooWide] = resultColumnTypes(batch)
+    expect(ok).not.toBeNull()
+    expect(badScale).toBeNull()
+    expect(negative).toBeNull()
+    expect(tooWide).toBeNull()
+  })
+
   it('maps nested struct/list/map/union child types recursively', () => {
     const batch = batchOf([
       {
@@ -269,6 +319,11 @@ describe('resultColumnTypes — measured Arrow→DuckDB crosswalk (R-5)', () => 
         ]),
       },
       { name: 'l', type: arrow.list(arrow.timestamp(2)) },
+      // Utf8 is unmapped by design (§5.3: Int64/Float64/Utf8/Bool are raw), so a
+      // map keyed by it has NO label: the whole map falls back to raw. Until
+      // 2026-11-29 this expectation read `MAP(VARCHAR, TIMESTAMP)` — produced by
+      // the `?? 'VARCHAR'` fallback the review flagged, i.e. this test pinned the
+      // invented key type rather than catching it.
       { name: 'm', type: arrow.map(arrow.utf8(), arrow.timestamp(2)) },
       { name: 'u', type: arrow.union([{ name: 'a', type: arrow.date() }]) },
       {
@@ -279,7 +334,7 @@ describe('resultColumnTypes — measured Arrow→DuckDB crosswalk (R-5)', () => 
     expect(resultColumnTypes(batch)).toEqual([
       parseDuckDbType('STRUCT("inner" TIMESTAMP, "lit" DATE)'),
       parseDuckDbType('TIMESTAMP[]'),
-      parseDuckDbType('MAP(VARCHAR, TIMESTAMP)'),
+      null,
       parseDuckDbType('UNION("a" DATE)'),
       parseDuckDbType('STRUCT("at" TIMESTAMP)[]'),
     ])

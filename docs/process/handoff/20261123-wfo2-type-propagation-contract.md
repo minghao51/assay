@@ -267,6 +267,22 @@ nested `TIMESTAMP_NS` ⇒ raw; hostile containers still total with markers intac
 mutation drill (drop the declared-type channel in one leaf branch → a parity assertion fails; restore
 byte-identically).
 
+### 6.x Amendment 2026-11-29 (post-review) — the fifth retarget and a corrected claim
+
+Two bookkeeping corrections, neither of which changes a decision:
+
+- **A fifth retarget was taken and is now listed here.** `temporal-display.test.ts`'s
+  "temporal leaves inside a structure raw (WF-O2 boundary)" assertion was the _closed boundary_ itself; it
+  is retargeted to the new display text, with its raw claim re-pinned by two named siblings in the same
+  test (an undeclared leaf, and `TIMESTAMP_NS`, which is never decoded on any surface). §6's "four
+  retargets" was therefore an undercount, not a licence to drop one.
+- **The §7.2 item-4 union substitute is RETRACTED as coverage.** That claim said union child-type
+  ownership was demonstrated "where the probe measured it" by a SQL Arrow `Union<…>` unit test. Review
+  found that test constructs a synthetic Arrow-shaped object, so it demonstrates the _crosswalk shape_
+  and nothing about an engine-produced union payload. Union column coverage is now recorded as an
+  **open residual** (§7.5): no committed test renders a union produced by the engine. The synthetic
+  unit case stays, labelled a shape pin.
+
 ## 7. Item 5 — fixture and performance matrix
 
 ### 7.1 Committed fixtures and what they already exercise
@@ -323,6 +339,15 @@ This table is the matrix of record. A runtime dispatch extends the brief's named
 (`format.test.ts`, `nested-preview.test.ts`, `record-tree.test.ts`, `paged-query.test.ts` plus
 `tests/e2e/{nested-grid,nested-decimal,record-inspector,sql-editor,temporal-display}.spec.ts`) and
 adds §7.2's fixture; it does not restate the matrix in a second place.
+
+### 7.5 Residual — no engine-produced union coverage
+
+`u UNION(a DATE, b TIMESTAMP)` cannot be a Parquet fixture (Parquet has no union type; CLI 1.5.5
+flattens it to `STRUCT(utinyint, date, timestamp)` on round-trip, which `fixtures/parquet/generate.sh`
+records). A real substitute needs a SQL-path test that runs a union-producing statement through the
+browser engine and asserts the rendered value — it is not committed. Until it is, union child-type
+ownership is **specified and shape-tested, not proven**, and no document may describe union parity as
+covered.
 
 ## 8. Decided vs undecided
 

@@ -162,7 +162,14 @@ test('NULL vs empty vs populated stay distinct at depth (rows 4, 3, 2)', async (
   await expect(valueAt(row4, ['tags'])).toHaveText('null')
   await branchToggle(row4, 'events array').click()
   await branchToggle(row4, '0 object').click()
-  await expect(valueAt(row4, ['events', '0', 'at'])).toHaveText('"2025-03-04T07:00:00Z"') // CLI 1741071600000
+  // The CLI cross-check is executable, not a comment (review finding 2026-11-29):
+  // the displayed instant must BE the raw epoch the CLI delivered. Parsed with the
+  // platform Date, not the app's own formatter, so a formatter bug cannot make
+  // both sides agree.
+  const CLI_EVENTS_AT_EPOCH_MS = 1741071600000
+  const displayedAt = '"2025-03-04T07:00:00Z"'
+  await expect(valueAt(row4, ['events', '0', 'at'])).toHaveText(displayedAt)
+  expect(Date.parse(displayedAt.slice(1, -1))).toBe(CLI_EVENTS_AT_EPOCH_MS)
   await expect(valueAt(row4, ['events', '0', 'ok'])).toHaveText('false')
   await expect(
     row4.locator("li[data-node-key='events'] > span > ul > li[data-node-key='1']"),

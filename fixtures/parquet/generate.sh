@@ -120,9 +120,13 @@ COPY (
 --    NOT INCLUDED: a UNION column. Parquet has no union type — a DuckDB union
 --    written to Parquet is delivered back as STRUCT(utinyint, <members>)
 --    (verified with `DESCRIBE SELECT * FROM '...parquet'` on v1.5.5), so a
---    committed Parquet fixture cannot declare one. Union member-type ownership
---    is exercised where the probe measured it: a SQL result field, whose Arrow
---    type is `Union<…>` (see the SQL-pane e2e and `paged-query.test.ts`).
+--    committed Parquet fixture cannot declare one.
+--    RETRACTED 2026-11-29 (review): this note used to claim union ownership was
+--    "exercised where the probe measured it" via a SQL result whose Arrow type is
+--    `Union<…>`. That unit test builds a SYNTHETIC Arrow shape, so it pins the
+--    crosswalk's shape only. No committed test renders an ENGINE-PRODUCED union,
+--    so union coverage is an open residual — see the R-5 contract §7.5. Do not
+--    describe union parity as covered until such a test exists.
 COPY (
   SELECT * FROM (
     VALUES

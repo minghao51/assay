@@ -183,8 +183,11 @@ function timeLabel(type: ArrowTypeLike): string | null {
 /** The timestamp-unit → label rule, including the `TIMESTAMP_NS` raw class. */
 function timestampLabel(type: ArrowTypeLike): string | null {
   if (typeof type.timezone === 'string' && type.timezone !== '') {
-    // DuckDB's TIMESTAMP WITH TIME ZONE always arrives as µs UTC.
-    return 'TIMESTAMP WITH TIME ZONE'
+    // DuckDB's TIMESTAMP WITH TIME ZONE arrives as µs UTC — the ONLY shape the
+    // R-5 probe measured. A zoned timestamp in any other unit is unmapped rather
+    // than guessed: the scalar renderer would otherwise show a plausible but
+    // wrong instant (review finding, 2026-11-29).
+    return type.unit === ARROW_UNIT_MICROSECOND ? 'TIMESTAMP WITH TIME ZONE' : null
   }
   if (type.unit === ARROW_UNIT_SECOND) return 'TIMESTAMP_S'
   if (type.unit === ARROW_UNIT_MILLISECOND) return 'TIMESTAMP_MS'
@@ -201,6 +204,11 @@ function decimalLabel(type: ArrowTypeLike): string | null {
   // exact digits through `decimal.ts`'s unscaled+scale decode.
   if (typeof type.precision !== 'number' || typeof type.scale !== 'number') return null
   if (!Number.isInteger(type.precision) || !Number.isInteger(type.scale)) return null
+  // DuckDB's own bounds: a label outside them is not a type this engine can
+  // produce, so emitting one would either throw in the parser or render a
+  // fabricated precision (review finding, 2026-11-29).
+  if (type.precision < 1 || type.precision > 38) return null
+  if (type.scale < 0 || type.scale > type.precision) return null
   return `DECIMAL(${String(type.precision)},${String(type.scale)})`
 }
 
@@ -222,7 +230,12 @@ function mapLabel(type: ArrowTypeLike, depth: number): string | null {
   const value = entries.find((child) => child.name === 'value')
   const valueLabel = duckDbLabelForArrowType(value?.type, depth + 1)
   if (valueLabel === null) return null
-  const keyLabel = duckDbLabelForArrowType(key?.type, depth + 1) ?? 'VARCHAR'
+  // The key label can never be invented. The previous `?? 'VARCHAR'` would hand
+  // the parser a MAP whose key type was guessed, contradicting §5.4's no-guess
+  // rule and risking VARCHAR semantics applied to keys that are not VARCHAR
+  // (review finding, 2026-11-29: a wrong label is worse than no label).
+  const keyLabel = duckDbLabelForArrowType(key?.type, depth + 1)
+  if (keyLabel === null) return null
   return `MAP(${keyLabel}, ${valueLabel})`
 }
 
