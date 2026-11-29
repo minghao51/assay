@@ -673,8 +673,24 @@ delivers a real interrupt, the timer can act instead of lie — that is this ite
 - **ADR 0040 stands**; the interrupt capability and its ADR belong to R-9 — this item consumes them,
   it does not extend lanes.
 
-**The choice this item still needs** (product decisions WF-05 §13 U-1 left open; record on
-`DECISIONS`):
+**DECIDED 2026-11-29 — the four selections, so this item is dispatchable.** Recorded here (and on
+`DECISIONS`) rather than re-derived:
+
+1. **Which waits are bounded: all three.** The commit's `await effects.refresh()` and its rollback-path
+   second call, and the `MAX_CAST_CHECK_ATTEMPTS` sequential `overlayCastCheck` awaits. Not just the
+   replacement path — a wedged engine blocks the same work through any of them.
+2. **The bound: one fixed wall-clock constant, 15 s, not a setting.** It is a constant because a
+   user-visible knob would need copy, a default and a persistence decision, none of which this item
+   owns. It fires R-9's interrupt and then enters the unavailable state — the timer now _acts_ instead of
+   lying, which is what U-1 was waiting for.
+3. **The unavailable state: no new copy and no new string.** The existing recovery surfaces carry it
+   ("Retry loading the view", the cast-refusal messages, the reload path). WF-05 K38's copy freeze holds
+   because nothing new is promised, and no string states a duration.
+4. **Recovery: retry first, then reload.** A retry action after the interrupt settles; if the engine is
+   genuinely wedged, the existing session-fault reload path is the way out. No auto-resume.
+
+**The choice this item once needed** (product decisions WF-05 §13 U-1 left open; still recorded on
+`DECISIONS` so any of the four can be reversed in one place):
 
 - **Which waits are bounded:** all three unbounded awaits, or only the replacement-path waits.
 - **The bound's definition:** a wall-clock deadline after which the client sends the R-9 interrupt and

@@ -1,7 +1,8 @@
 # WF-O2 type-propagation contract (R-5) — declared types into nested previews, the Record tree and SQL results
 
-**Date:** 2026-11-23. **Status:** DRAFT — awaiting maintainer approval. **This document authorises no
-runtime work.** It is the contract the [H1 UX runtime briefs](20261122-h1-ux-runtime-briefs.md) §R-5
+**Date:** 2026-11-23. **Status:** **APPROVED 2026-11-29** — maintainer instruction "go" (§9 gate cleared below).
+Before that approval it authorised no runtime work; it now authorises the §9 runtime dispatch and
+nothing wider. It is the contract the [H1 UX runtime briefs](20261122-h1-ux-runtime-briefs.md) §R-5
 requires before any runtime row is reserved, commissioned by the
 [WFD selections](20261123-wfd-selections.md) §5 (contract **and** probes; item 3 gated on
 measurement). Its item-3 evidence is the sibling
@@ -345,6 +346,24 @@ Explicitly **not decided here** (deliberately left to the maintainer or to the r
   inconsistency rather than silently harmonised.
 
 ## 9. Approval gate and what a runtime dispatch would need
+
+**APPROVED 2026-11-29.** The maintainer approved this contract with the three readings below. They are
+recorded verbatim so that any of them can be reversed in one place rather than re-argued:
+
+1. **§3–§6 are approved as drafted** — declared child-type ownership through struct/list/map/union,
+   the Record-tree schema-and-hostile-input rule (schema in, values out, markers and caps preserved),
+   the probed SQL-result metadata answer, and the §6 assertion disposition (four retargets, eight
+   retentions, zero deletions).
+2. **§4.5's `Date` quarantine stays as-is.** The defensive branch keeps its byte-identical behaviour,
+   including the quoted root render. The inconsistency with the declared-type path is recorded, not
+   harmonised — unifying it would widen this slice.
+3. **The §7.4 performance thresholds are set during the runtime dispatch**, against a baseline measured
+   in that dispatch. No threshold is fixed here, and a number chosen to fit the new implementation is
+   not acceptable evidence.
+
+What the approval does **not** authorise: reopening WFD-06 = B or the scalar scope, any engine/wire or
+`projectBatchToRows` change, a package-boundary crossing beyond what §3–§5 states, a weakened
+hostile-input totality, an "all temporal displays are fixed" claim, or any usability claim.
 
 **Gate.** A maintainer approves this contract (or amends it) — a human action. The brief's stop rules
 stay in force: no reopening of WFD-06 = B or the scalar scope; no engine/wire change; no
