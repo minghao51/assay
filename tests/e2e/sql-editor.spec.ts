@@ -30,6 +30,7 @@ import { openFixtureAndGetTableId } from './support/fixtures'
 const FIXTURES_DIR = path.join(process.cwd(), 'fixtures', 'parquet')
 const CUSTOMERS_FIXTURE = path.join(FIXTURES_DIR, 'customers.parquet')
 const WIDE_FIXTURE = path.join(FIXTURES_DIR, 'wide.parquet')
+const TEMPORAL_FIXTURE = path.join(FIXTURES_DIR, 'temporal.parquet')
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -249,4 +250,56 @@ test('invalid SQL surfaces a readable engine error and the pane (and engine) sta
   await expect(page.getByTestId('sql-panel')).toHaveAttribute('data-state', 'done')
   await expect(page.getByTestId('sql-error')).toHaveCount(0)
   await expect(page.locator('[data-testid="sql-result-cell"]')).toHaveText('42')
+})
+
+// ---- R-5 (WF-O2): a typed SQL result renders like the grid ----------------
+//
+// The pane reads each result field's Arrow TYPE (probe record §5: present for
+// base columns, aliases and computed expressions alike, and preserved through
+// the pane's own LIMIT/OFFSET wrap) and parses it once per field. Every SQL run
+// is that wrap — `SELECT * FROM (<user sql>) AS _assay_page LIMIT 50 OFFSET 0` —
+// so a typed first page proves the wrap preserves the metadata.
+test('a typed SQL result renders exactly what the grid renders for the same value', async ({
+  page,
+}) => {
+  const tableId = await openFixtureAndGetTableId(page, TEMPORAL_FIXTURE)
+  await expect(page.getByTestId('grid-total-rows')).toHaveText('4')
+
+  // The grid's own row 0 cell text — the display-text authority for parity.
+  const row0 = page.locator('[data-testid="grid-row"][data-row-index="0"]')
+  await expect(row0).toHaveAttribute('data-status', 'ready')
+  const gridText = await row0
+    .getByTestId('grid-cell')
+    .evaluateAll((nodes) => nodes.map((node) => (node.textContent ?? '').trim()))
+  expect(gridText).toHaveLength(4)
+
+  await runSql(
+    page,
+    `SELECT d, ts, ts_ns, t, ts AS renamed, d + 1 AS next_day FROM "${sqlTable(tableId)}"`,
+  )
+  await expect(page.getByTestId('sql-panel')).toHaveAttribute('data-state', 'done')
+  const cells = page
+    .locator('[data-testid="sql-result-row"]')
+    .first()
+    .locator('[data-testid="sql-result-cell"]')
+
+  // Base columns: byte-identical to the grid cell (DATE, TIMESTAMP, the raw
+  // TIMESTAMP_NS fallback, TIME) — one value, one display text.
+  for (const [index, expected] of gridText.entries()) {
+    await expect(cells.nth(index)).toHaveText(expected)
+  }
+  await expect(cells.nth(2)).not.toContainText('T') // TIMESTAMP_NS stays raw
+  // An alias over a base column keeps the base column's declared type.
+  await expect(cells.nth(4)).toHaveText('2024-02-29T13:45:12.123456Z')
+  // A computed DATE expression renders through the DATE rule (probe §6: date
+  // arithmetic is declared DATE by both the shipped and the pinned engine).
+  await expect(cells.nth(5)).toHaveText('2024-03-01')
+
+  // An UNTYPED value stays raw: `NULL` typed as an ordinary integer is not a
+  // temporal and must never be decoded.
+  await runSql(page, `SELECT NULL AS maybe FROM "${sqlTable(tableId)}" LIMIT 1`)
+  await expect(page.getByTestId('sql-panel')).toHaveAttribute('data-state', 'done')
+  await expect(
+    page.locator('[data-testid="sql-result-row"]').first().getByTestId('sql-result-cell').first(),
+  ).toHaveText('')
 })

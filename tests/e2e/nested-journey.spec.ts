@@ -139,8 +139,11 @@ test('cold start to insight: schema tree → previews → inspector → one-clic
   await expect(row1Cells.nth(4)).toHaveText('{"a":{"b":{"c":…}}}') // depth-3 struct, capped
   await expect(row1Cells.nth(5)).toHaveText('{"src":"sensor-a","ver":1}')
   await expect(row1Cells.nth(6)).toHaveText('["x","y"]')
+  // R-5 (WF-O2): `events` declares `at TIMESTAMP`, so the child renders the
+  // scalar cell's display text (quoted) instead of the delivered epoch-ms
+  // number — one value, one display text, on every surface.
   await expect(row1Cells.nth(7)).toHaveText(
-    '[{"at":1740823200000,"ok":true},{"at":1740823500000,"ok":false}]',
+    '[{"at":"2025-03-01T10:00:00Z","ok":true},{"at":"2025-03-01T10:05:00Z","ok":false}]',
   )
 
   // ---- Fact 3: the inspector discloses the FULL row (the elided leaf) ----

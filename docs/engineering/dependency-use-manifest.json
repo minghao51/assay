@@ -582,7 +582,7 @@
         "node": ">=20"
       },
       "peerDependencies": null,
-      "useSiteCount": 73,
+      "useSiteCount": 74,
       "useSites": [
         {
           "file": ".github/workflows/ci.yml",
@@ -662,7 +662,7 @@
       "workspaceTarget": null,
       "engines": null,
       "peerDependencies": {},
-      "useSiteCount": 171,
+      "useSiteCount": 172,
       "useSites": [
         {
           "file": "netlify/functions/collect.ts",

@@ -7,6 +7,7 @@ import {
   formatNestedPreview,
 } from './nested-preview'
 import { parseDuckDbType } from '../schema/parseType'
+import { formatCell } from './format'
 
 /**
  * m3-2 unit + property tests for the nested cell preview.
@@ -601,5 +602,236 @@ describe('formatNestedPreview — nested UHUGEINT via the parsed type tree (R-13
         { columnType: parseDuckDbType('STRUCT("a" UHUGEINT)'), maxDepth: 1 },
       ),
     ).toBe('{"a":…}')
+  })
+})
+
+// ---- R-5 (WF-O2): declared temporal leaves nested in structs/lists/maps ----
+//
+// The scalar contract (WF-01) already renders a *typed* temporal cell as UTC
+// ISO-like text at the exactly delivered precision. R-5 propagates the same
+// declared child type into this module, so a leaf nested inside a container
+// renders the identical display text — quoted, because inside a container the
+// display text is text (WF-O2 contract §4.5). Every absent type and every
+// payload a decoder cannot read exactly keeps the raw render (fail-soft), and
+// `TIMESTAMP_NS` is never decoded anywhere.
+
+describe('formatNestedPreview — declared temporal leaves (R-5 / WF-O2)', () => {
+  it('renders struct children as the scalar cell text, quoted', () => {
+    const type = parseDuckDbType('STRUCT("t" TIMESTAMP, "d" DATE, "tm" TIME)')
+    const value = { t: 1709214312123.456, d: 1709164800000, tm: 49512123456n }
+    expect(formatNestedPreview(value, { columnType: type })).toBe(
+      '{"t":"2024-02-29T13:45:12.123456Z","d":"2024-02-29","tm":"13:45:12.123456"}',
+    )
+    // The bytes inside the quotes are EXACTLY the scalar grid cell's text.
+    expect(formatNestedPreview(value, { columnType: type })).toContain(
+      `"${String(formatCell(value.t, 'TIMESTAMP'))}"`,
+    )
+    // The declared unit labels share the timestamp family; the fraction WIDTH
+    // follows the value, exactly as the scalar path renders it.
+    expect(
+      formatNestedPreview(
+        { s: 1709214312000 },
+        { columnType: parseDuckDbType('STRUCT("s" TIMESTAMP_S)') },
+      ),
+    ).toBe('{"s":"2024-02-29T13:45:12Z"}')
+    expect(
+      formatNestedPreview(
+        { ms: 1709214312123 },
+        { columnType: parseDuckDbType('STRUCT("ms" TIMESTAMP_MS)') },
+      ),
+    ).toBe('{"ms":"2024-02-29T13:45:12.123Z"}')
+  })
+
+  it('renders TIMESTAMP WITH TIME ZONE leaves through the same timestamp family', () => {
+    expect(
+      formatNestedPreview(
+        { tz: 1709214312123.456 },
+        { columnType: parseDuckDbType('STRUCT("tz" TIMESTAMP WITH TIME ZONE)') },
+      ),
+    ).toBe('{"tz":"2024-02-29T13:45:12.123456Z"}')
+  })
+
+  it('renders temporal elements of a list (and a list nested in a struct)', () => {
+    expect(
+      formatNestedPreview([1709214312123.456, 1709164800000], {
+        columnType: parseDuckDbType('TIMESTAMP[]'),
+      }),
+    ).toBe('["2024-02-29T13:45:12.123456Z","2024-02-29T00:00:00Z"]')
+    expect(
+      formatNestedPreview(
+        { dates: [1709164800000, 1709251200000] },
+        { columnType: parseDuckDbType('STRUCT("dates" DATE[])') },
+      ),
+    ).toBe('{"dates":["2024-02-29","2024-03-01"]}')
+  })
+
+  it('renders a temporal leaf one struct deeper (child type ownership at depth)', () => {
+    const value = { a: { b: { t: 1709214312123.456 } } }
+    const type = parseDuckDbType('STRUCT("a" STRUCT("b" STRUCT("t" TIMESTAMP)))')
+    // At the default cap (3) the depth-3 leaf value is elided BEFORE any decode,
+    // exactly as for every other leaf — the channel never widens the cap.
+    expect(formatNestedPreview(value, { columnType: type })).toBe('{"a":{"b":{"t":…}}}')
+    // One level of cap headroom shows the decoded leaf at that depth.
+    expect(formatNestedPreview(value, { columnType: type, maxDepth: 4 })).toBe(
+      '{"a":{"b":{"t":"2024-02-29T13:45:12.123456Z"}}}',
+    )
+  })
+
+  it('applies a MAP value type to every own value (§3.2 map rule)', () => {
+    const type = parseDuckDbType('MAP(VARCHAR, TIMESTAMP)')
+    expect(formatNestedPreview({ shifted: 1709214312123.456 }, { columnType: type })).toBe(
+      '{"shifted":"2024-02-29T13:45:12.123456Z"}',
+    )
+    // A map's own keys are data: they stay keys and are never typed leaves.
+    expect(formatNestedPreview({ '2024-02-29': 1709214312123.456 }, { columnType: type })).toBe(
+      '{"2024-02-29":"2024-02-29T13:45:12.123456Z"}',
+    )
+    // Decimals decode in a map value position too (MAP value is a leaf type).
+    expect(
+      formatNestedPreview(
+        { amount: decimalBytes(125n) },
+        {
+          columnType: parseDuckDbType('MAP(VARCHAR, DECIMAL(10,2))'),
+        },
+      ),
+    ).toBe('{"amount":1.25}')
+  })
+
+  it('keeps a MAP with an unmodelled value type type-blind', () => {
+    // The value type is a container this module does not decode; no inference.
+    expect(
+      formatNestedPreview(
+        { b: new Uint8Array(4) },
+        {
+          columnType: parseDuckDbType('MAP(VARCHAR, BLOB)'),
+        },
+      ),
+    ).toBe('{"b":<4 bytes>}')
+    // An unknown parse (a future engine type) is equally "no declared type".
+    expect(
+      formatNestedPreview(
+        { x: 1709214312123.456 },
+        {
+          columnType: parseDuckDbType('MAP(VARCHAR, WEIRD_FUTURE_TYPE)'),
+        },
+      ),
+    ).toBe('{"x":1709214312123.456}')
+  })
+
+  it('never decodes TIMESTAMP_NS — nested or at the root', () => {
+    const type = parseDuckDbType('STRUCT("ns" TIMESTAMP_NS)')
+    // The delivered float has already lost the sub-µs digits: raw, by rule.
+    expect(formatNestedPreview({ ns: 1709214312123.4568 }, { columnType: type })).toBe(
+      '{"ns":1709214312123.4568}',
+    )
+    expect(
+      formatNestedPreview(1709214312123.4568, { columnType: parseDuckDbType('TIMESTAMP_NS') }),
+    ).toBe('1709214312123.4568')
+    expect(
+      formatNestedPreview([1709214312123.4568], { columnType: parseDuckDbType('TIMESTAMP_NS[]') }),
+    ).toBe('[1709214312123.4568]')
+  })
+
+  it('falls back to the raw render on every payload/type mismatch (fail-soft)', () => {
+    const timestamp = parseDuckDbType('STRUCT("x" TIMESTAMP)')
+    // A string at a declared temporal position is data, not a recoverable instant.
+    expect(formatNestedPreview({ x: '2024-02-29 13:45:12' }, { columnType: timestamp })).toBe(
+      '{"x":"2024-02-29 13:45:12"}',
+    )
+    // A binary payload at a temporal position keeps the byte summary.
+    expect(formatNestedPreview({ x: new Uint8Array(4) }, { columnType: timestamp })).toBe(
+      '{"x":<4 bytes>}',
+    )
+    // A `Date` payload keeps the pre-existing defensive ISO render, untouched.
+    expect(
+      formatNestedPreview({ x: new Date('2025-03-01T10:00:00Z') }, { columnType: timestamp }),
+    ).toBe('{"x":"2025-03-01T10:00:00.000Z"}')
+    // A non-integral DATE payload is a contradiction, never a truncated day.
+    expect(
+      formatNestedPreview(
+        { d: 1709164800000.5 },
+        {
+          columnType: parseDuckDbType('STRUCT("d" DATE)'),
+        },
+      ),
+    ).toBe('{"d":1709164800000.5}')
+    // A time-of-day outside the day is not a time.
+    expect(
+      formatNestedPreview(
+        { tm: 86400000000n },
+        {
+          columnType: parseDuckDbType('STRUCT("tm" TIME)'),
+        },
+      ),
+    ).toBe('{"tm":86400000000}')
+  })
+
+  it('keeps the raw render with no declared type (the type-blind path)', () => {
+    expect(formatNestedPreview({ t: 1709214312123.456, d: 1709164800000, tm: 49512123456n })).toBe(
+      '{"t":1709214312123.456,"d":1709164800000,"tm":49512123456}',
+    )
+    // An `unknown` parsed kind is absence, not an error.
+    expect(
+      formatNestedPreview(
+        { t: 1709214312123.456 },
+        {
+          columnType: parseDuckDbType('STRUCT("t" FUTURE_TYPE)'),
+        },
+      ),
+    ).toBe('{"t":1709214312123.456}')
+  })
+
+  it('applies the existing length/depth caps and stays total with types', () => {
+    // `pad` has no declared type on purpose: an undeclared key stays raw while
+    // its typed siblings decode (absence is normal, never an error).
+    const type = parseDuckDbType(
+      'STRUCT("t" TIMESTAMP, "d" DATE, "tm" TIME, "deep" STRUCT("t" TIMESTAMP))',
+    )
+    const capped = formatNestedPreview(
+      {
+        t: 1709214312123.456,
+        d: 1709164800000,
+        tm: 49512123456n,
+        deep: { t: 1709214312123.456 },
+        pad: 'x'.repeat(200),
+      },
+      { columnType: type },
+    )
+    expect(capped.length).toBe(NESTED_PREVIEW_DEFAULT_MAX_LENGTH)
+    expect(capped.endsWith('…')).toBe(true)
+    // The depth cap elides before any leaf decode is attempted.
+    expect(
+      formatNestedPreview(
+        { a: { t: 1709214312123.456 } },
+        { columnType: parseDuckDbType('STRUCT("a" STRUCT("t" TIMESTAMP))'), maxDepth: 2 },
+      ),
+    ).toBe('{"a":{"t":…}}')
+    // Determinism holds with the type channel active.
+    const value = { t: [1709214312123.456, null], d: 1709164800000 }
+    const typed = parseDuckDbType('STRUCT("t" TIMESTAMP[], "d" DATE, "boom" STRUCT("t" TIMESTAMP))')
+    expect(formatNestedPreview(value, { columnType: typed })).toBe(
+      formatNestedPreview(value, { columnType: typed }),
+    )
+  })
+
+  it('stays total on hostile containers carrying declared types', () => {
+    const type = parseDuckDbType(
+      'STRUCT("t" TIMESTAMP, "self" STRUCT("t" TIMESTAMP), "boom" TIMESTAMP)',
+    )
+    const hostile: Record<string, unknown> = { t: 1709214312123.456 }
+    hostile['self'] = hostile
+    Object.defineProperty(hostile, 'boom', {
+      enumerable: true,
+      get(): unknown {
+        throw new Error('hostile getter')
+      },
+    })
+    const rendered = formatNestedPreview(hostile, { columnType: type })
+    expect(rendered.startsWith('{"t":"2024-02-29T13:45:12.123456Z"')).toBe(true)
+    // The cycle is marked, and the throwing getter ends the render with the
+    // honest elision marker rather than throwing (in that order or the other,
+    // depending on key order — both are total).
+    expect(rendered).toContain('(circular)')
+    expect(rendered.endsWith('…')).toBe(true)
   })
 })

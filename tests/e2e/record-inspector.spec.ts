@@ -22,6 +22,12 @@ import { row } from './support/grid'
 //   → id 1: [1740823200000, 1740823500000], [true, false]
 //   → id 4: [1741071600000, NULL], [false, NULL]  (NULL list element)
 //
+// R-5 (WF-O2) RETARGET: the tree's summaries inherit the preview's declared
+// child-type decode, so `events.*.at` (declared TIMESTAMP inside
+// STRUCT("at" TIMESTAMP, ok BOOLEAN)[]) renders as quoted display text, not the
+// epoch-ms number. The epoch-ms values above remain the CLI cross-check for
+// what was DELIVERED; `ok`/`meta`/`hole` expectations are unchanged.
+//
 // Freshness policy under test (pinned in apps/web/src/record/record-state.ts):
 // an epoch shift (accepted sort/filter — the grid's row identity is positional
 // in v1) CLOSES the inspector; it never re-resolves the position and never
@@ -116,14 +122,15 @@ test('row 0 renders the FULL record at every depth — not the capped preview', 
   await branchToggle(panel, 'b object').click()
   await expect(valueAt(panel, ['deep', 'a', 'b', 'c'])).toHaveText('1')
 
-  // List-of-structs at full depth: epoch-ms numbers + booleans per element.
-  // CLI: events epoch_ms → [1740823200000, 1740823500000], ok → [true, false].
+  // List-of-structs at full depth: declared-TIMESTAMP display text + booleans.
+  // CLI values: events epoch_ms → [1740823200000, 1740823500000] (the R-5
+  // channel renders them as the quoted display text), ok → [true, false].
   await branchToggle(panel, 'events array').click()
   await branchToggle(panel, '0 object').click()
   await branchToggle(panel, '1 object').click()
-  await expect(valueAt(panel, ['events', '0', 'at'])).toHaveText('1740823200000')
+  await expect(valueAt(panel, ['events', '0', 'at'])).toHaveText('"2025-03-01T10:00:00Z"')
   await expect(valueAt(panel, ['events', '0', 'ok'])).toHaveText('true')
-  await expect(valueAt(panel, ['events', '1', 'at'])).toHaveText('1740823500000')
+  await expect(valueAt(panel, ['events', '1', 'at'])).toHaveText('"2025-03-01T10:05:00Z"')
   await expect(valueAt(panel, ['events', '1', 'ok'])).toHaveText('false')
 
   // Struct fields: CLI meta {'src': sensor-a, 'ver': 1}; the all-NULL column
@@ -155,7 +162,7 @@ test('NULL vs empty vs populated stay distinct at depth (rows 4, 3, 2)', async (
   await expect(valueAt(row4, ['tags'])).toHaveText('null')
   await branchToggle(row4, 'events array').click()
   await branchToggle(row4, '0 object').click()
-  await expect(valueAt(row4, ['events', '0', 'at'])).toHaveText('1741071600000') // CLI cross-check
+  await expect(valueAt(row4, ['events', '0', 'at'])).toHaveText('"2025-03-04T07:00:00Z"') // CLI 1741071600000
   await expect(valueAt(row4, ['events', '0', 'ok'])).toHaveText('false')
   await expect(
     row4.locator("li[data-node-key='events'] > span > ul > li[data-node-key='1']"),
@@ -242,7 +249,7 @@ test('expand-all / collapse-all reach the full depth in one gesture', async ({ p
   // The depth-3 leaf and both events elements' fields are visible without
   // any manual expanding — the full record at a glance.
   await expect(valueAt(panel, ['deep', 'a', 'b', 'c'])).toHaveText('1')
-  await expect(valueAt(panel, ['events', '0', 'at'])).toHaveText('1740823200000')
+  await expect(valueAt(panel, ['events', '0', 'at'])).toHaveText('"2025-03-01T10:00:00Z"')
   await expect(valueAt(panel, ['events', '1', 'ok'])).toHaveText('false')
 
   await page.getByTestId('record-collapse-all').click()

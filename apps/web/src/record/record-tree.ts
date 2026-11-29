@@ -23,11 +23,19 @@
  *   positional.
  * - **Honest distinctions** — `null`, `""`, `[]`, `{}` all classify and
  *   summarize differently; bigints render as number-strings; epoch-ms
- *   timestamps stay plain numbers (the m3-1 worker-boundary contract);
- *   binary views summarize as `<N bytes>` unless a declared `UHUGEINT`/
+ *   timestamps stay plain numbers **when no declared type is given** (the
+ *   m3-1 worker-boundary contract), and render the grid cell's display text
+ *   when the column's declared type is a temporal family (R-5 / WF-O2: the
+ *   summary path is the preview's, inherited rather than forked); binary
+ *   views summarize as `<N bytes>` unless a declared `UHUGEINT`/
  *   decimal type at that position decodes exactly (R-13 / m4-5); `undefined`
  *   (defensive only — Arrow NULLs arrive as `null`) stays distinguishable
  *   from `null`.
+ * - **Schema in, values out** (R-5 / WF-O2 contract §4.2) — node kinds, keys,
+ *   child order and the `(circular)`/`(unreadable)` markers come from the
+ *   caller's `columns` plus the values' own delivered order. Declared types
+ *   are hints for leaf **summaries** only; a value never derives or changes a
+ *   type, and a hostile payload costs exactly what it costs today.
  * - **Summaries are reused, not forked** — every node's one-line summary is
  *   `formatNestedPreview`'s bounded, total render of the value (imported
  *   from the grid's preview module). The tree adds what the preview cannot
@@ -38,7 +46,12 @@
  * markup, and nothing about dataset contents is logged (ADR 0025).
  */
 import { encodePathSegment } from '../lib/dom-id'
-import { fieldType, formatNestedPreview, isListLike, listElementType } from '../grid/nested-preview'
+import {
+  formatNestedPreview,
+  isListLike,
+  listElementType,
+  ownValueType,
+} from '../grid/nested-preview'
 import type { ListLike } from '../grid/nested-preview'
 import type { DuckDbType } from '../schema/parseType'
 
@@ -52,12 +65,14 @@ export interface RecordRowInput {
   /** Cell values in the same order as `columns` (may be shorter; never read past `columns`). */
   readonly cells: readonly unknown[]
   /**
-   * Optional parsed types in the same order as `columns` (m4-5 pattern). When
-   * supplied, a root child's bounded summary — and, through the preview
-   * module's field/element plumbing, every nested summary — decodes a
-   * `UHUGEINT`/decimal leaf exactly instead of summarizing it as `<N bytes>`.
-   * A missing entry, or a payload of the wrong width for its declared type,
-   * keeps the honest byte summary (the fail-soft rule in `uhugeint.ts`).
+   * Optional parsed types in the same order as `columns` (m4-5 pattern, R-5).
+   * When supplied, a root child's bounded summary — and, through the preview
+   * module's field/element/map-value plumbing, every nested summary — decodes
+   * a `UHUGEINT`/decimal leaf exactly instead of summarizing it as
+   * `<N bytes>`, and renders a temporal leaf as the scalar grid cell's display
+   * text (quoted, because in a container that text is text). A missing entry,
+   * an explicit `null`, or a payload of the wrong shape for its declared type
+   * keeps the honest raw/summary render (the fail-soft rule).
    */
   readonly columnTypes?: readonly (DuckDbType | null)[] | null
 }
@@ -268,18 +283,17 @@ function classifyUnchecked(
   const record = container as Record<string, unknown>
   const fieldKeys = Object.keys(record)
   const limit = Math.min(fieldKeys.length, limits.maxChildren)
-  const children = fieldKeys
-    .slice(0, limit)
-    .map((fieldKey) =>
-      classifyChild(
-        fieldKey,
-        () => record[fieldKey],
-        fieldType(type, fieldKey),
-        active,
-        depth + 1,
-        limits,
-      ),
-    )
+  const children = fieldKeys.slice(0, limit).map((fieldKey) =>
+    classifyChild(
+      fieldKey,
+      () => record[fieldKey],
+      // Struct/union named field, or a MAP's declared value type (§3.2).
+      ownValueType(type, fieldKey),
+      active,
+      depth + 1,
+      limits,
+    ),
+  )
   active.delete(container)
   return withTruncation(
     { key, kind: 'object', summary: formatNestedPreview(value, { columnType: type }), children },

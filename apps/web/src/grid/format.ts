@@ -33,9 +33,14 @@
  * instant) — including **every** `TIMESTAMP_NS` column, whose declared
  * precision the Arrow→rows projection already dropped. See
  * `temporal-display.ts`. Scope is scalar cells plus the focused
- * display-value copy, which composes through this same function; nested
- * previews, the Record tree and untyped SQL results keep raw temporals
- * (WF-O2).
+ * display-value copy, which composes through this same function.
+ *
+ * R-5 (WF-O2): the same declared type now reaches the **nested** leaves of a
+ * struct/list/map cell — the parsed tree is handed to `formatNestedPreview`
+ * below, which decodes a temporal leaf (quoted) exactly as this function
+ * renders the scalar cell (unquoted). The Record tree and typed SQL results
+ * compose through the same two functions, so one value's display text is
+ * identical on all four surfaces; the container adds only its own framing.
  *
  * b2 (defect 3): the declared-type channel also decodes `UHUGEINT`, which
  * arrives as Arrow `FixedSizeBinary(16)` (an unsigned little-endian

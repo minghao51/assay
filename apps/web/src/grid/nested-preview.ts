@@ -32,6 +32,20 @@
  *   differently, inside structures; nothing is silently dropped (unlike
  *   `JSON.stringify`, which collapses `undefined` fields and renders `NaN`/∞
  *   as `null`).
+ * - **Declared-type leaves (R-5 / WF-O2)** — when the caller knows the value's
+ *   declared type, a temporal leaf inside the container renders the same UTC
+ *   ISO-like display text the scalar grid cell shows (the WF-01 rules are
+ *   reused through `formatTemporalForParsedType`, never re-derived), quoted
+ *   because inside a container the display text is text. The decimal
+ *   (`DECIMAL`/`NUMERIC`/`HUGEINT`) and `UHUGEINT` decoders are type-gated the
+ *   same way. Every absent type, and every payload a decoder cannot read
+ *   exactly, keeps today's raw/summary render — absence is normal, never an
+ *   error. `TIMESTAMP_NS` is never decoded anywhere: its declared precision
+ *   cannot survive the Arrow→rows projection, so it keeps the raw payload.
+ *   Child types come from the declared type tree only (§3 of that contract):
+ *   a struct/union field's type, a list's element type, and a MAP's declared
+ *   **value** type (its own keys are data, not field names — see
+ *   `mapValueType`).
  *
  * Values are untrusted content (ADR 0007 spirit): this module only produces
  * plain text for React text nodes — nothing here is ever interpreted as
@@ -40,6 +54,7 @@
 
 import type { DuckDbType } from '../schema/parseType'
 import { formatDecimalForParsedType } from './decimal'
+import { formatTemporalForParsedType } from './temporal-display'
 import { formatUHUGEINTForParsedType } from './uhugeint'
 
 /** Default total length cap (truncation marker included), in UTF-16 units. */
@@ -73,6 +88,8 @@ export interface NestedPreviewOptions {
    * Parsed type of the value being previewed (m4-5). When supplied, decimal
    * leaves (`DECIMAL`/`NUMERIC`/`HUGEINT`) and `UHUGEINT` leaves nested inside
    * structs/lists are decoded exactly instead of summarized as `<N bytes>`,
+   * and temporal leaves (`DATE`, `TIMESTAMP*` except `TIMESTAMP_NS`,
+   * `TIME`/`TIMETZ`) render the scalar grid cell's display text (R-5 / WF-O2),
    * using each field's type from the m1-6 parser. Omit to keep the type-blind
    * render.
    */
@@ -168,6 +185,23 @@ function elisionToken(value: unknown): string {
   return Array.isArray(container) || isListLike(container) ? '[]' : '{}'
 }
 
+/**
+ * Formats a primitive leaf at the root or at a nested position. When the
+ * declared type at this position is a temporal family the value renders the
+ * **same** UTC ISO-like display text the scalar grid cell shows — the WF-01
+ * rules are reused (`temporal-display.ts`), never re-derived — framed as a
+ * JSON string literal because inside a container the display text *is* text
+ * (WF-O2 contract §4.5). Every other case, including an absent type and every
+ * payload the decoder cannot read exactly, keeps `formatPrimitive`'s raw
+ * render. `TIMESTAMP_NS` is deliberately not decoded (the scalar contract
+ * excludes it), so an ns leaf keeps its raw delivered payload here too.
+ */
+function formatTypedLeaf(value: unknown, type: DuckDbType | null): string {
+  const temporal = formatTemporalForParsedType(value, type)
+  if (temporal !== null) return JSON.stringify(temporal)
+  return formatPrimitive(value)
+}
+
 /** Formats a primitive (non-container) value as honest, deterministic text. */
 function formatPrimitive(value: unknown): string {
   if (typeof value === 'string') return JSON.stringify(value)
@@ -198,8 +232,10 @@ export function listElementType(type: DuckDbType | null): DuckDbType | null {
 
 /**
  * The declared type of one struct/union field, or `null` when unknown. Only
- * structs and unions expose named fields; a MAP's rendered shape is not
- * modeled here, so its children stay type-blind (no false decoding).
+ * structs and unions expose **named** fields; a MAP's own keys are data (map
+ * keys), not schema field names, so this lookup can never resolve them and
+ * must not be stretched to try — a MAP's values resolve through
+ * `mapValueType` instead (WF-O2 contract §3.2).
  * Exported for the record inspector's tree model, which resolves the same
  * nested positions (reuse, not a fork).
  */
@@ -207,6 +243,30 @@ export function fieldType(type: DuckDbType | null, name: string): DuckDbType | n
   if (type === null) return null
   if (type.kind !== 'struct' && type.kind !== 'union') return null
   return type.fields.find((field) => field.name === name)?.type ?? null
+}
+
+/**
+ * The declared type of a MAP's own values, or `null` when the type is not a
+ * map (R-5 / WF-O2 contract §3.2). This is the one place where a child's type
+ * is positional-**by-kind** rather than named-by-field: the declared value
+ * type `V` applies to every own value, while the declared key type `K`
+ * applies to the keys, which render as keys and never as typed leaves. An
+ * unknown/unmodelled value type (e.g. an `unknown` parse) keeps the type-blind
+ * render, because every decoder rejects an unknown kind — no inference path
+ * exists here.
+ */
+export function mapValueType(type: DuckDbType | null): DuckDbType | null {
+  return type !== null && type.kind === 'map' ? type.value : null
+}
+
+/**
+ * The declared type of one own key of a record-like value: a struct/union's
+ * named field (`fieldType`) or a MAP's declared value type (`mapValueType`).
+ * Exported so the record inspector's tree model resolves exactly the same
+ * child types as this renderer (reuse, not a fork).
+ */
+export function ownValueType(type: DuckDbType | null, name: string): DuckDbType | null {
+  return fieldType(type, name) ?? mapValueType(type)
 }
 
 /**
@@ -246,7 +306,14 @@ function renderRecord(
     if (index > 0) out.write(',')
     // JSON.stringify on the key: quoted + escaped, exactly like the values.
     out.write(`${JSON.stringify(keys[index]!)}:`)
-    renderValue(record[keys[index]!], fieldType(type, keys[index]!), depth + 1, limits, out, active)
+    renderValue(
+      record[keys[index]!],
+      ownValueType(type, keys[index]!),
+      depth + 1,
+      limits,
+      out,
+      active,
+    )
   }
   out.write('}')
 }
@@ -282,7 +349,7 @@ function renderValue(
     return
   }
   if (typeof value !== 'object') {
-    out.write(formatPrimitive(value))
+    out.write(formatTypedLeaf(value, type))
     return
   }
   const container: object = value

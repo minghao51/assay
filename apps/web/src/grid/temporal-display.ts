@@ -61,9 +61,12 @@
  *
  * Scope (approval record §9): scalar grid cells and the focused display-value
  * copy — both compose through `formatCell`, so they can never diverge. Raw
- * rows, overlay data, editor drafts, filters, casts and export are untouched;
- * nested previews, the Record tree and untyped SQL results intentionally keep
- * their raw temporals (WF-O2).
+ * rows, overlay data, editor drafts, filters, casts and export are untouched.
+ * Nested previews, the Record tree and typed SQL results are no longer raw:
+ * R-5 (WF-O2) propagates the declared type into them, and they render the
+ * **same** text by reusing `formatTemporalForParsedType` — not one rule in
+ * this module changed for that. An absent/unknown type (and every untyped SQL
+ * result) still keeps the raw delivered value.
  *
  * Total by construction: every unrecognized shape returns `null` so the caller
  * keeps its existing formatting path. Nothing here reads the host timezone, the

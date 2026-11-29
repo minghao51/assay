@@ -99,6 +99,73 @@ COPY (
       (TIMESTAMP '2024-02-29 13:45:12.123456', TIMESTAMP_NS '2024-02-29 13:45:12.123456789', 'finite-early')
   ) AS t(ts, ts_ns, label)
 ) TO 'temporal-infinity.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
+
+-- 7. Declared temporal children (R-5 / WF-O2 contract §7.2). This is the only
+--    committed fixture whose nested container columns declare temporal types,
+--    so it is the e2e driver for "a declared child type decodes" at every
+--    nested position the app renders:
+--      s      STRUCT(t TIMESTAMP, ns TIMESTAMP_NS, tm TIME, d DATE,
+--                    dec DECIMAL(10,2))        — all four scalar families plus
+--                    a decimal INSIDE a struct
+--      l      the same struct type, as list-of-struct elements
+--      m      MAP(VARCHAR, TIMESTAMP)           — the §3.2 map value rule
+--      nulls  STRUCT(t TIMESTAMP, arr TIMESTAMP[]) — a NULL child and a NULL
+--                    list element, so "absent type" and "NULL value" stay
+--                    distinguishable
+--    Rows (deliberately ordered least→most degenerate):
+--      0 leap day + microseconds, every leaf populated
+--      1 pre-1970 sub-millisecond instant, negative decimal
+--      2 every child NULL (the container is present, its children are not)
+--      3 every container NULL (a NULL cell, not an empty one)
+--    NOT INCLUDED: a UNION column. Parquet has no union type — a DuckDB union
+--    written to Parquet is delivered back as STRUCT(utinyint, <members>)
+--    (verified with `DESCRIBE SELECT * FROM '...parquet'` on v1.5.5), so a
+--    committed Parquet fixture cannot declare one. Union member-type ownership
+--    is exercised where the probe measured it: a SQL result field, whose Arrow
+--    type is `Union<…>` (see the SQL-pane e2e and `paged-query.test.ts`).
+COPY (
+  SELECT * FROM (
+    VALUES
+      (
+        {'t': TIMESTAMP '2024-02-29 13:45:12.123456',
+         'ns': TIMESTAMP_NS '2024-02-29 13:45:12.123456789',
+         'tm': TIME '13:45:12.123456',
+         'd': DATE '2024-02-29',
+         'dec': CAST(1.25 AS DECIMAL(10,2))},
+        [{'t': TIMESTAMP '2024-02-29 13:45:12.123456',
+          'ns': TIMESTAMP_NS '2024-02-29 13:45:12.123456789',
+          'tm': TIME '13:45:12.123456',
+          'd': DATE '2024-02-29',
+          'dec': CAST(1.25 AS DECIMAL(10,2))}],
+        MAP {'shifted': TIMESTAMP '2024-02-29 13:45:12.123456',
+             'leap': TIMESTAMP '2024-02-29 00:00:00'},
+        {'t': TIMESTAMP '2024-02-29 13:45:12.123456',
+         'arr': [TIMESTAMP '2024-02-29 13:45:12.123456', NULL]}
+      ),
+      (
+        {'t': TIMESTAMP '1969-12-31 23:59:59.999999',
+         'ns': TIMESTAMP_NS '1969-12-31 23:59:59.999999999',
+         'tm': TIME '23:59:59.999999',
+         'd': DATE '1969-12-31',
+         'dec': CAST(-12345.67 AS DECIMAL(10,2))},
+        [{'t': TIMESTAMP '1969-12-31 23:59:59.999999',
+          'ns': TIMESTAMP_NS '1969-12-31 23:59:59.999999999',
+          'tm': TIME '23:59:59.999999',
+          'd': DATE '1969-12-31',
+          'dec': CAST(-12345.67 AS DECIMAL(10,2))}],
+        MAP {'epoch': TIMESTAMP '1970-01-01 00:00:00'},
+        {'t': TIMESTAMP '1969-12-31 23:59:59.999999',
+         'arr': []}
+      ),
+      (
+        {'t': NULL, 'ns': NULL, 'tm': NULL, 'd': NULL, 'dec': NULL},
+        [{'t': NULL, 'ns': NULL, 'tm': NULL, 'd': NULL, 'dec': NULL}],
+        MAP {},
+        {'t': NULL, 'arr': [NULL]}
+      ),
+      (NULL, NULL, NULL, NULL)
+  ) AS t(s, l, m, nulls)
+) TO 'nested-temporal.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
 SQL
 
 DUCKDB_VERSION="$("$DUCKDB" --version)"
@@ -117,6 +184,8 @@ const descriptions = {
     'Temporal families: DATE, TIMESTAMP (microseconds), TIMESTAMP_NS (lossy delivery), TIME; NULL/pre-1970/leap-day rows (4 rows)',
   'temporal-infinity.parquet':
     'DuckDB ±infinity TIMESTAMP sentinels (the int64 extremes) with finite µs negative controls and a TIMESTAMP_NS raw-class column incl. ns infinity (4 rows)',
+  'nested-temporal.parquet':
+    'Declared temporal children: STRUCT(t TIMESTAMP, ns TIMESTAMP_NS, tm TIME, d DATE, dec DECIMAL(10,2)), its list-of-struct form, MAP(VARCHAR, TIMESTAMP), and a NULL-child/NULL-container struct (4 rows)',
 }
 const files = Object.entries(descriptions)
   .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))

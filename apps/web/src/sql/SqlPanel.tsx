@@ -11,7 +11,14 @@ import { engineErrorMessage } from '../edit/session'
 import { engineClient } from '../lib/engine'
 import { useTelemetry } from '../telemetry/TelemetryContext'
 import { durationSince } from '../telemetry/emit'
-import { SQL_PAGE_SIZE, composePageQuery, resultColumnNames, summarizePage } from './paged-query'
+import {
+  SQL_PAGE_SIZE,
+  composePageQuery,
+  resultColumnNames,
+  resultColumnTypes,
+  summarizePage,
+} from './paged-query'
+import type { DuckDbType } from '../schema/parseType'
 import { RunGuard } from './run-guard'
 import { runGuarded } from './guarded-run'
 
@@ -92,6 +99,13 @@ type RunState =
 /** One delivered, fully-projected page (the pane renders at most this). */
 interface PageResult {
   readonly columns: readonly string[]
+  /**
+   * Per-field declared types, positionally aligned with `columns` (R-5 /
+   * WF-O2). Parsed **once** per result field when the page lands (never per
+   * cell, never per render), sourced from the Arrow field the result already
+   * carries — `null` means "no declared type" and renders raw.
+   */
+  readonly columnTypes: readonly (DuckDbType | null)[]
   readonly rows: readonly (readonly unknown[])[]
   readonly offset: number
   /** Engine `hasMore`: this page exceeded one Arrow batch (unreachable at `SQL_PAGE_SIZE`, surfaced honestly). */
@@ -166,6 +180,11 @@ export function SqlPanel({ tableId, runRequest, claimRequest }: SqlPanelProps) {
         pendingRevealRef.current = revealSeq
         setPage({
           columns: resultColumnNames(result.batch),
+          // R-5: the result's own declared field types → one parsed type per
+          // column, so a typed result cell renders exactly like the same value
+          // in the grid/Record tree (the Arrow field is the only authority —
+          // never the base table, never a re-query, never the payload's bytes).
+          columnTypes: resultColumnTypes(result.batch),
           rows,
           offset,
           truncatedInTransport: result.hasMore,
@@ -414,7 +433,7 @@ export function SqlPanel({ tableId, runRequest, claimRequest }: SqlPanelProps) {
                     <tr key={rowIndex} data-testid="sql-result-row">
                       {row.map((cell, columnIndex) => (
                         <td key={columnIndex} data-testid="sql-result-cell">
-                          {formatCell(cell)}
+                          {formatCell(cell, undefined, page.columnTypes[columnIndex] ?? null)}
                         </td>
                       ))}
                     </tr>

@@ -136,7 +136,7 @@ describe('buildRecordTree — honest value distinctions (nested.jsonl contract)'
     expect(child(tree, 'score')).toMatchObject({ kind: 'leaf', summary: '-9' })
   })
 
-  it('renders epoch-ms timestamps as plain numbers (m3-1 worker-boundary contract)', () => {
+  it('renders epoch-ms timestamps as plain numbers when no declared type is given', () => {
     const tree = buildRecordTree({
       columns: ['events'],
       cells: [[{ at: 1740823200000, ok: true }]],
@@ -494,5 +494,175 @@ describe('buildRecordTree — nested UHUGEINT summaries via column types (R-13)'
     })
     expect(child(tree, 'meta').summary).toBe('{"big":18446744073709551616}')
     expect(child(tree, 'other').summary).toBe('{"big":<16 bytes>}')
+  })
+})
+
+// ---- R-5 (WF-O2): declared temporal column types reach every summary ----
+//
+// The tree is still "schema in, values out" (contract §4.2): node kinds, keys,
+// child order and the `(circular)`/`(unreadable)` markers come from `columns`
+// and the values' own delivered order. Declared types are hints for leaf
+// SUMMARIES only, and every summary is `formatNestedPreview`'s render of the
+// value — the same path the grid preview uses, so parity is inherited.
+
+describe('buildRecordTree — declared temporal column types (R-5 / WF-O2)', () => {
+  it('renders a root temporal leaf as the scalar cell text, quoted (§4.5 framing)', () => {
+    const tree = buildRecordTree({
+      columns: ['ts', 'd', 'tm'],
+      cells: [1709214312123.456, 1709164800000, 49512123456n],
+      columnTypes: [parseDuckDbType('TIMESTAMP'), parseDuckDbType('DATE'), parseDuckDbType('TIME')],
+    })
+    expect(child(tree, 'ts')).toMatchObject({
+      kind: 'leaf',
+      summary: '"2024-02-29T13:45:12.123456Z"',
+    })
+    expect(child(tree, 'd')).toMatchObject({ kind: 'leaf', summary: '"2024-02-29"' })
+    expect(child(tree, 'tm')).toMatchObject({ kind: 'leaf', summary: '"13:45:12.123456"' })
+  })
+
+  it('renders a nested struct/list element temporal leaf (the nested.jsonl shape)', () => {
+    // The committed fixture declares `events STRUCT("at" TIMESTAMP, ok BOOLEAN)[]`
+    // (CLI-verified), so `at` decodes at full depth — the tree inherits the
+    // preview's decode rather than forking a second decoder.
+    const tree = buildRecordTree({
+      columns: ['events'],
+      cells: [
+        [
+          { at: 1740823200000, ok: true },
+          { at: 1740823500000, ok: false },
+        ],
+      ],
+      columnTypes: [parseDuckDbType('STRUCT("at" TIMESTAMP, "ok" BOOLEAN)[]')],
+    })
+    const events = child(tree, 'events')
+    expect(events.summary).toBe(
+      '[{"at":"2025-03-01T10:00:00Z","ok":true},{"at":"2025-03-01T10:05:00Z","ok":false}]',
+    )
+    expect(child(child(events, '0'), 'at')).toMatchObject({
+      kind: 'leaf',
+      summary: '"2025-03-01T10:00:00Z"',
+    })
+    expect(child(child(events, '1'), 'at')).toMatchObject({
+      kind: 'leaf',
+      summary: '"2025-03-01T10:05:00Z"',
+    })
+    // Non-temporal siblings are untouched.
+    expect(child(child(events, '0'), 'ok')).toMatchObject({ kind: 'leaf', summary: 'true' })
+  })
+
+  it('renders a MAP value leaf through the declared value type (§3.2 map rule)', () => {
+    const tree = buildRecordTree({
+      columns: ['m'],
+      cells: [{ shifted: 1709214312123.456, leap: 1709164800000 }],
+      columnTypes: [parseDuckDbType('MAP(VARCHAR, TIMESTAMP)')],
+    })
+    const map = child(tree, 'm')
+    expect(map.kind).toBe('object')
+    expect(map.summary).toBe(
+      '{"shifted":"2024-02-29T13:45:12.123456Z","leap":"2024-02-29T00:00:00Z"}',
+    )
+    // Keys stay keys (their own order), and each value is a decoded leaf.
+    expect(keysOf(map)).toEqual(['shifted', 'leap'])
+    expect(child(map, 'leap')).toMatchObject({ kind: 'leaf', summary: '"2024-02-29T00:00:00Z"' })
+  })
+
+  it('never decodes TIMESTAMP_NS — root, nested or in a list', () => {
+    const tree = buildRecordTree({
+      columns: ['ns', 's', 'nsList'],
+      cells: [1709214312123.4568, { ns: 1709214312123.4568 }, [1709214312123.4568]],
+      columnTypes: [
+        parseDuckDbType('TIMESTAMP_NS'),
+        parseDuckDbType('STRUCT("ns" TIMESTAMP_NS)'),
+        parseDuckDbType('TIMESTAMP_NS[]'),
+      ],
+    })
+    expect(child(tree, 'ns')).toMatchObject({ kind: 'leaf', summary: '1709214312123.4568' })
+    expect(child(child(tree, 's'), 'ns')).toMatchObject({
+      kind: 'leaf',
+      summary: '1709214312123.4568',
+    })
+    expect(child(child(tree, 'nsList'), '0')).toMatchObject({
+      kind: 'leaf',
+      summary: '1709214312123.4568',
+    })
+  })
+
+  it('treats a short/absent/null columnTypes entry as type-blind (fail-soft)', () => {
+    const tree = buildRecordTree({
+      columns: ['ts', 'other', 'explicitNull'],
+      cells: [1709214312123.456, 1709214312123.456, 1709214312123.456],
+      columnTypes: [parseDuckDbType('TIMESTAMP'), null],
+    })
+    expect(child(tree, 'ts')).toMatchObject({
+      kind: 'leaf',
+      summary: '"2024-02-29T13:45:12.123456Z"',
+    })
+    expect(child(tree, 'other')).toMatchObject({ kind: 'leaf', summary: '1709214312123.456' })
+    expect(child(tree, 'explicitNull')).toMatchObject({
+      kind: 'leaf',
+      summary: '1709214312123.456',
+    })
+  })
+
+  it('keeps totality, markers and child caps with declared types on hostile values', () => {
+    const hostile: Record<string, unknown> = { t: 1709214312123.456 }
+    hostile['self'] = hostile
+    const throwing = {
+      get boom(): string {
+        throw new Error('hostile getter')
+      },
+      t: 1709214312123.456,
+    }
+    const tree = buildRecordTree({
+      columns: ['hostile', 'throwing'],
+      cells: [hostile, throwing],
+      columnTypes: [
+        parseDuckDbType('STRUCT("t" TIMESTAMP, "self" STRUCT("t" TIMESTAMP))'),
+        parseDuckDbType('STRUCT("boom" TIMESTAMP, "t" TIMESTAMP)'),
+      ],
+    })
+    expect(child(child(tree, 'hostile'), 'self')).toMatchObject({
+      kind: 'leaf',
+      summary: '(circular)',
+    })
+    expect(child(child(tree, 'hostile'), 't')).toMatchObject({
+      kind: 'leaf',
+      summary: '"2024-02-29T13:45:12.123456Z"',
+    })
+    expect(child(child(tree, 'throwing'), 'boom')).toMatchObject({
+      kind: 'leaf',
+      summary: '(unreadable)',
+    })
+    expect(child(child(tree, 'throwing'), 't')).toMatchObject({
+      kind: 'leaf',
+      summary: '"2024-02-29T13:45:12.123456Z"',
+    })
+    // The caps are unchanged by the type channel: the 120-char preview cap and
+    // the AR-W8 child cap both still apply (a 1000-key map is still capped).
+    const wide: Record<string, unknown> = {}
+    for (let index = 0; index < 1000; index++) wide[`k${String(index)}`] = 1709214312123.456
+    const capped = buildRecordTree({
+      columns: ['m'],
+      cells: [wide],
+      columnTypes: [parseDuckDbType('MAP(VARCHAR, TIMESTAMP)')],
+    })
+    expect(child(capped, 'm').children).toHaveLength(100)
+    expect(child(capped, 'm').omittedChildren).toBe(900)
+    expect(child(capped, 'm').summary.length).toBe(120)
+  })
+
+  it('a hostile payload at a declared temporal position never throws', () => {
+    const hostile = {
+      get t(): unknown {
+        throw new Error('hostile getter')
+      },
+    }
+    const tree = buildRecordTree({
+      columns: ['s'],
+      cells: [hostile],
+      columnTypes: [parseDuckDbType('STRUCT("t" TIMESTAMP)')],
+    })
+    expect(child(tree, 's').kind).toBe('object')
+    expect(child(child(tree, 's'), 't')).toMatchObject({ kind: 'leaf', summary: '(unreadable)' })
   })
 })

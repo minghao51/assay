@@ -14,6 +14,11 @@
       "description": "LLM chat/eval records, list-of-structs, incl. missing system turn"
     },
     {
+      "name": "nested-temporal.parquet",
+      "sha256": "d14b9d24e8595dfea5331d82200e96913f6ee9357a617791df8f8ec147ccdcd8",
+      "description": "Declared temporal children: STRUCT(t TIMESTAMP, ns TIMESTAMP_NS, tm TIME, d DATE, dec DECIMAL(10,2)), its list-of-struct form, MAP(VARCHAR, TIMESTAMP), and a NULL-child/NULL-container struct (4 rows)"
+    },
+    {
       "name": "nested.parquet",
       "sha256": "3cbfef6f0f3086d8a8c8ad800b961020c97192cb9452e07cac3847bf09bd0c19",
       "description": "Nested structs/lists with nullable inner fields (50 rows)"

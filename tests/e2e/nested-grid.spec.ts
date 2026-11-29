@@ -24,6 +24,15 @@ import { readGridFetchCache } from './support/grid-stats'
 // Timestamp(MICROSECOND) `.get()`; mirrored in the engine client's
 // `fetchRange` doc comment.)
 //
+// R-5 (WF-O2) RETARGET: `events` declares
+// STRUCT("at" TIMESTAMP, ok BOOLEAN)[] (CLI-verified above), so `at` now has a
+// DECLARED child type and renders the scalar grid cell's display text — quoted,
+// because inside a container the display text is text (contract §4.5). The
+// epoch-ms numbers above stay the CLI cross-check for the VALUES; the render
+// is `epoch_ms(value)` in the approved UTC ISO-like form. A type-KNOWN leaf's
+// raw pin moved to the unit-level no-type case (nested-preview.test.ts) and to
+// the `ts_ns` rule (temporal-display.spec.ts).
+//
 // The app under test is the real composition root served at '/' by the first
 // webServer in playwright.config.ts. Picker path: window.showOpenFilePicker
 // does not fire Playwright's filechooser (probed in m1-5), so the FSA global
@@ -51,7 +60,7 @@ const ROW_ID_1 = [
   '{"a":{"b":{"c":…}}}', // depth-3 struct: shape visible, leaf elided at the cap
   '{"src":"sensor-a","ver":1}',
   '["x","y"]',
-  '[{"at":1740823200000,"ok":true},{"at":1740823500000,"ok":false}]', // list-of-structs, epoch ms
+  '[{"at":"2025-03-01T10:00:00Z","ok":true},{"at":"2025-03-01T10:05:00Z","ok":false}]', // declared TIMESTAMP children (R-5)
   'NULL', // `hole` (all-NULL column): a SQL NULL renders as the m4-3 NULL marker
   '1', // the quoting-hostile key's value, rendered as plain data
 ]
@@ -64,7 +73,7 @@ const ROW_ID_2 = [
   '{"a":{"b":{"c":…}}}',
   '{"src":"sensor-b","ver":2}',
   '[]', // the empty list — visually distinct from a NULL list
-  '[{"at":1740906000000,"ok":true},{"at":1740907800000,"ok":null}]', // NULL field inside a struct
+  '[{"at":"2025-03-02T09:00:00Z","ok":true},{"at":"2025-03-02T09:30:00Z","ok":null}]', // NULL field inside a struct
   'NULL',
   '2',
 ]
@@ -77,7 +86,7 @@ const ROW_ID_3 = [
   '{"a":{"b":{"c":…}}}',
   '{"src":null,"ver":3}', // NULL struct field distinct from a whole-NULL struct
   '["x",null,"z"]', // NULL element inside a list
-  '[{"at":null,"ok":true},{"at":1740988800000,"ok":true}]',
+  '[{"at":null,"ok":true},{"at":"2025-03-03T08:00:00Z","ok":true}]',
   'NULL',
   '3',
 ]
@@ -129,7 +138,7 @@ test('nested cells render pinned, bounded previews (structs, lists, NULLs, hosti
   const row4Cells = row4.getByTestId('grid-cell')
   await expect(row4Cells.nth(4)).toHaveText('NULL') // deep: whole-NULL struct
   await expect(row4Cells.nth(6)).toHaveText('NULL') // tags: NULL list
-  await expect(row4Cells.nth(7)).toHaveText('[{"at":1741071600000,"ok":false},null]')
+  await expect(row4Cells.nth(7)).toHaveText('[{"at":"2025-03-04T07:00:00Z","ok":false},null]')
 })
 
 test('overflow stays a CSS concern; cells carry no title tooltips (m3-2 policy)', async ({

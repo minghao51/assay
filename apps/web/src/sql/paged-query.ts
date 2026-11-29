@@ -29,6 +29,8 @@
  */
 
 import type { ArrowTableLike } from '../grid/provider'
+import { parseDuckDbType } from '../schema/parseType'
+import type { DuckDbType } from '../schema/parseType'
 
 /**
  * Rows per result page — sized so one page always fits inside the engine's
@@ -89,10 +91,40 @@ export function composePageQuery(userSql: string, page: SqlPageSpec): ComposedPa
   }
 }
 
-/** The slice of an Arrow batch schema the pane needs for column headers. */
+/**
+ * The slice of an Arrow **field type** the pane reads. Structural on purpose:
+ * `apache-arrow` stays out of this app's dependency tree (see
+ * `grid/provider.ts`), and the real `Table`'s `schema.fields[i].type`
+ * satisfies this shape. Every property is optional because a fake batch (and
+ * a future Arrow version) may omit it — a type the mapping cannot read is
+ * simply "no declared type".
+ */
+export interface ArrowTypeLike {
+  /** Arrow's `Type` enum value (the IPC-stable wire value, not the TS enum name). */
+  readonly typeId?: number | null
+  /** `TimeUnit` for `Time`/`Timestamp` (`0` second … `3` nanosecond). */
+  readonly unit?: number | null
+  /** `Timestamp` timezone, e.g. `UTC` for a TIMESTAMPTZ result field. */
+  readonly timezone?: string | null
+  /** `Decimal` precision / scale. */
+  readonly precision?: number | null
+  readonly scale?: number | null
+  /** `FixedSizeBinary` width in bytes. */
+  readonly stride?: number | null
+  /** Declared children: struct/union fields, list element, map `entries` struct. */
+  readonly children?: readonly ArrowFieldLike[] | null
+}
+
+/** The slice of an Arrow schema field the pane reads (name + declared type). */
+export interface ArrowFieldLike {
+  readonly name?: string | null
+  readonly type?: ArrowTypeLike | null
+}
+
+/** The slice of an Arrow batch schema the pane needs (headers + result types). */
 export interface QueryBatchLike extends ArrowTableLike {
-  /** Real Arrow `Table`s satisfy this (`schema.fields[i].name`). */
-  readonly schema: { readonly fields: readonly { readonly name: string }[] }
+  /** Real Arrow `Table`s satisfy this (`schema.fields[i].name` / `.type`). */
+  readonly schema: { readonly fields: readonly ArrowFieldLike[] }
 }
 
 /**
@@ -107,6 +139,185 @@ export function resultColumnNames(batch: QueryBatchLike): string[] {
     names.push(name !== '' ? name : `column_${String(index + 1)}`)
   }
   return names
+}
+
+/**
+ * Arrow's `Type` enum values, as measured on the delivery engine (DuckDB-WASM
+ * 1.32.0 → Arrow 17) in the R-5 probe record §5. These are the IPC wire values
+ * (stable across Arrow versions), not the runtime enum's negative variants.
+ */
+const ARROW_TYPE_DECIMAL = 7
+const ARROW_TYPE_DATE = 8
+const ARROW_TYPE_TIME = 9
+const ARROW_TYPE_TIMESTAMP = 10
+const ARROW_TYPE_LIST = 12
+const ARROW_TYPE_STRUCT = 13
+const ARROW_TYPE_UNION = 14
+const ARROW_TYPE_FIXED_SIZE_BINARY = 15
+const ARROW_TYPE_FIXED_SIZE_LIST = 16
+const ARROW_TYPE_MAP = 17
+
+/** Arrow's `TimeUnit` enum values. */
+const ARROW_UNIT_SECOND = 0
+const ARROW_UNIT_MILLISECOND = 1
+const ARROW_UNIT_MICROSECOND = 2
+const ARROW_UNIT_NANOSECOND = 3
+
+/** Recursion bound for hostile/exotic type trees (the mapping is total). */
+const MAX_ARROW_TYPE_DEPTH = 8
+
+/** Quotes one DuckDB type field name (doubled `"` is the grammar's escape). */
+function quoteTypeName(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`
+}
+
+/** The `Time64<MICROSECOND>` → `TIME` rule (TIME WITH TIME ZONE is identical). */
+function timeLabel(type: ArrowTypeLike): string | null {
+  // `TIME WITH TIME ZONE` is indistinguishable from `TIME` at the Arrow schema
+  // level (both Time64<MICROSECOND>) — harmless, same display family. A non-µs
+  // unit is never delivered by the engine, so it stays unmapped rather than
+  // guessed (its payload would read as a different instant).
+  return type.unit === ARROW_UNIT_MICROSECOND ? 'TIME' : null
+}
+
+/** The timestamp-unit → label rule, including the `TIMESTAMP_NS` raw class. */
+function timestampLabel(type: ArrowTypeLike): string | null {
+  if (typeof type.timezone === 'string' && type.timezone !== '') {
+    // DuckDB's TIMESTAMP WITH TIME ZONE always arrives as µs UTC.
+    return 'TIMESTAMP WITH TIME ZONE'
+  }
+  if (type.unit === ARROW_UNIT_SECOND) return 'TIMESTAMP_S'
+  if (type.unit === ARROW_UNIT_MILLISECOND) return 'TIMESTAMP_MS'
+  if (type.unit === ARROW_UNIT_MICROSECOND) return 'TIMESTAMP'
+  // TIMESTAMP_NS: labelled, and therefore (by the scalar contract) raw on
+  // every surface — its declared precision cannot survive the projection.
+  if (type.unit === ARROW_UNIT_NANOSECOND) return 'TIMESTAMP_NS'
+  return null
+}
+
+/** The decimal rule: `Decimal[p,s]` → `DECIMAL(p,s)` (`HUGEINT` ⇒ (38,0)). */
+function decimalLabel(type: ArrowTypeLike): string | null {
+  // `HUGEINT` arrives as `Decimal[38e0]` and maps to `DECIMAL(38,0)`, the same
+  // exact digits through `decimal.ts`'s unscaled+scale decode.
+  if (typeof type.precision !== 'number' || typeof type.scale !== 'number') return null
+  if (!Number.isInteger(type.precision) || !Number.isInteger(type.scale)) return null
+  return `DECIMAL(${String(type.precision)},${String(type.scale)})`
+}
+
+/** The list rule: `T[]` when the element type maps, else unmapped. */
+function listLabel(type: ArrowTypeLike, depth: number): string | null {
+  const element = duckDbLabelForArrowType(type.children?.[0]?.type, depth + 1)
+  return element === null ? null : `${element}[]`
+}
+
+/**
+ * The map rule (contract §3.2): Arrow's Map child is the `entries` struct
+ * carrying the `key`/`value` fields. Only the value label decides whether the
+ * map is typed at all — keys render as keys and are never typed leaves, so the
+ * key label is needed only to keep the parsed shape well-formed.
+ */
+function mapLabel(type: ArrowTypeLike, depth: number): string | null {
+  const entries = type.children?.[0]?.type?.children ?? []
+  const key = entries.find((child) => child.name === 'key')
+  const value = entries.find((child) => child.name === 'value')
+  const valueLabel = duckDbLabelForArrowType(value?.type, depth + 1)
+  if (valueLabel === null) return null
+  const keyLabel = duckDbLabelForArrowType(key?.type, depth + 1) ?? 'VARCHAR'
+  return `MAP(${keyLabel}, ${valueLabel})`
+}
+
+/**
+ * Map one Arrow field type to the app's DuckDB-label vocabulary — the measured
+ * crosswalk in the R-5 contract §5.3 — or `null` when the type is unmapped or
+ * ambiguous. `null` means "no declared type": the cell keeps today's raw
+ * render. Nothing here infers a type from the payload, and nothing invents a
+ * "close enough" label for an unknown type (§5.4).
+ */
+function duckDbLabelForArrowType(
+  type: ArrowTypeLike | null | undefined,
+  depth: number,
+): string | null {
+  if (type === null || type === undefined || depth > MAX_ARROW_TYPE_DEPTH) return null
+  switch (type.typeId) {
+    case ARROW_TYPE_DATE:
+      // Date32<DAY> (and the never-delivered Date64<MILLISECOND>) are both the
+      // scalar contract's `date` display family.
+      return 'DATE'
+    case ARROW_TYPE_TIME:
+      return timeLabel(type)
+    case ARROW_TYPE_TIMESTAMP:
+      return timestampLabel(type)
+    case ARROW_TYPE_DECIMAL:
+      return decimalLabel(type)
+    case ARROW_TYPE_FIXED_SIZE_BINARY:
+      // `UHUGEINT` arrives as FixedSizeBinary(16); any other width is unmapped.
+      return type.stride === 16 ? 'UHUGEINT' : null
+    case ARROW_TYPE_LIST:
+    case ARROW_TYPE_FIXED_SIZE_LIST:
+      return listLabel(type, depth)
+    case ARROW_TYPE_STRUCT:
+      return namedChildrenLabel('STRUCT', type, depth)
+    case ARROW_TYPE_UNION:
+      return namedChildrenLabel('UNION', type, depth)
+    case ARROW_TYPE_MAP:
+      return mapLabel(type, depth)
+    default:
+      // Anything unmapped (Int64, Float64, Utf8, Bool, Binary, Interval,
+      // UUID-as-Utf8, …) is not temporal or decimal here: raw, which is exactly
+      // what it renders today.
+      return null
+  }
+}
+
+/**
+ * `STRUCT("name" T, …)` / `UNION("tag" T, …)` labels. A child whose type is
+ * unmapped is **omitted**, so that position simply stays type-blind (raw) —
+ * omitting is the only total, non-guessing option (a placeholder label would
+ * not be a DuckDB type). No mapped children ⇒ the container itself is
+ * unlabelled.
+ */
+function namedChildrenLabel(
+  keyword: 'STRUCT' | 'UNION',
+  type: ArrowTypeLike,
+  depth: number,
+): string | null {
+  const parts: string[] = []
+  for (const child of type.children ?? []) {
+    const childLabel = duckDbLabelForArrowType(child.type, depth + 1)
+    if (childLabel === null) continue
+    parts.push(`${quoteTypeName(child.name ?? '')} ${childLabel}`)
+  }
+  return parts.length === 0 ? null : `${keyword}(${parts.join(', ')})`
+}
+
+/** Parses one result field's declared Arrow type; any failure is "no type". */
+function parsedTypeForField(field: ArrowFieldLike | undefined): DuckDbType | null {
+  try {
+    const label = duckDbLabelForArrowType(field?.type, 0)
+    return label === null ? null : parseDuckDbType(label)
+  } catch {
+    // Fail-soft (contract §3.3): a field whose declared type cannot be read is
+    // simply "no declared type" — the cell keeps its raw render, never a throw.
+    return null
+  }
+}
+
+/**
+ * Declared result types, one parsed `DuckDbType` (or `null`) per column
+ * position — the typed sibling of `resultColumnNames` (R-5 / WF-O2 contract
+ * §5.3). The type comes from the Arrow field the pane already holds (the
+ * effect's own field type is the only authority: never the base table, never a
+ * re-query, never the payload's bytes), so computed expressions, function
+ * results and aliases are typed exactly like base columns. Total: a missing
+ * field, an unmapped/ambiguous Arrow type or an unreadable field is `null`,
+ * which the formatter treats as "no declared type" (raw render).
+ */
+export function resultColumnTypes(batch: QueryBatchLike): (DuckDbType | null)[] {
+  const types: (DuckDbType | null)[] = []
+  for (let index = 0; index < batch.numCols; index += 1) {
+    types.push(parsedTypeForField(batch.schema.fields[index]))
+  }
+  return types
 }
 
 /** What the pane shows for one delivered page. */

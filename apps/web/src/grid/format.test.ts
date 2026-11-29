@@ -2,7 +2,11 @@
 
 import { describe, expect, it } from 'vitest'
 import { formatCell } from './format'
+import { formatNestedPreview } from './nested-preview'
 import { parseDuckDbType } from '../schema/parseType'
+import { buildRecordTree } from '../record/record-tree'
+import { resultColumnTypes } from '../sql/paged-query'
+import type { QueryBatchLike } from '../sql/paged-query'
 
 describe('formatCell (total, deterministic DOM projection of cell values)', () => {
   it('formats scalars through String()', () => {
@@ -112,5 +116,110 @@ describe('formatCell (total, deterministic DOM projection of cell values)', () =
     // Arrays — the preview must read them positionally.
     const slice = { length: 2, get: (index: number) => ['x', 'y'][index] }
     expect(formatCell(slice)).toBe('["x","y"]')
+  })
+})
+
+// ---- R-5 (WF-O2) §6.4: one value, four surfaces ---------------------------
+//
+// The parity claim is about the DISPLAY TEXT: the grid cell and the display
+// copy show it unquoted (they are not JSON), while the nested preview and the
+// Record tree frame it as a JSON string literal inside their container
+// (contract §4.5 — a container's own framing is not part of parity). The bytes
+// inside are identical on all four surfaces, and the SQL result is typed from
+// the Arrow result field the pane already holds, not from the fixture/base
+// table.
+
+/** A structural Arrow field type, as the real `Table.schema.fields[i].type` is. */
+function arrowTimestampType(): { typeId: number; unit: number } {
+  return { typeId: 10, unit: 2 } // Timestamp<MICROSECOND>
+}
+
+function sqlResultBatch(fields: readonly { name: string; type: unknown }[]): QueryBatchLike {
+  return {
+    numRows: 0,
+    numCols: fields.length,
+    schema: { fields: fields as readonly { name: string; type: never }[] },
+    getChildAt: () => null,
+  }
+}
+
+describe('cross-surface parity — one value renders identically on all four surfaces (R-5)', () => {
+  const value = 1709214312123.456
+  const type = 'TIMESTAMP'
+  const display = '2024-02-29T13:45:12.123456Z'
+
+  it('grid cell and nested preview carry the same display text', () => {
+    expect(formatCell(value, type)).toBe(display)
+    expect(formatNestedPreview(value, { columnType: parseDuckDbType(type) })).toBe(
+      JSON.stringify(display),
+    )
+    // The preview's text is the quoted grid text, byte for byte.
+    expect(formatNestedPreview(value, { columnType: parseDuckDbType(type) })).toBe(
+      `"${formatCell(value, type)}"`,
+    )
+  })
+
+  it('the Record tree summary (at the root and nested) carries the same display text', () => {
+    const root = buildRecordTree({
+      columns: ['ts'],
+      cells: [value],
+      columnTypes: [parseDuckDbType(type)],
+    })
+    expect(root.children[0]?.summary).toBe(JSON.stringify(display))
+    const nested = buildRecordTree({
+      columns: ['s'],
+      cells: [{ ts: value, d: 1709164800000 }],
+      columnTypes: [parseDuckDbType('STRUCT("ts" TIMESTAMP, "d" DATE)')],
+    })
+    expect(nested.children[0]?.summary).toBe(`{"ts":${JSON.stringify(display)},"d":"2024-02-29"}`)
+  })
+
+  it('a typed SQL result cell renders the same display text (declared field type, per alias/computed column)', () => {
+    // The probe's decisive case: a computed/aliased column is indistinguishable
+    // from a base column at the schema level, so the field type alone types it.
+    const batch = sqlResultBatch([
+      { name: 'ts', type: arrowTimestampType() }, // plain base column
+      { name: 'shifted', type: arrowTimestampType() }, // expression + alias
+      { name: "date_trunc('day', t)", type: { typeId: 8 } }, // unnamed function result
+    ])
+    const types = resultColumnTypes(batch)
+    expect(formatCell(value, undefined, types[0] ?? null)).toBe(display)
+    expect(formatCell(value, undefined, types[1] ?? null)).toBe(display)
+    // The unnamed function result is a DATE field: same DATE rule as the grid.
+    expect(formatCell(1709164800000, undefined, types[2] ?? null)).toBe('2024-02-29')
+    expect(types[0]).toEqual(parseDuckDbType('TIMESTAMP'))
+    expect(types[2]).toEqual(parseDuckDbType('DATE'))
+  })
+
+  it('a typed SQL result container decodes its nested leaves like the grid preview', () => {
+    // 16-byte little-endian Arrow decimal payload, unscaled 125 at scale 2.
+    const decimalPayload = new Uint8Array(16)
+    decimalPayload[0] = 125
+    const structValue = { at: 1740823200000, dec: decimalPayload }
+    const batch = sqlResultBatch([
+      {
+        name: 'events',
+        type: {
+          typeId: 13,
+          children: [
+            { name: 'at', type: arrowTimestampType() },
+            { name: 'dec', type: { typeId: 7, precision: 10, scale: 2 } },
+          ],
+        },
+      },
+    ])
+    const [parsed] = resultColumnTypes(batch)
+    expect(parsed).toEqual(parseDuckDbType('STRUCT("at" TIMESTAMP, "dec" DECIMAL(10,2))'))
+    expect(formatCell(structValue, undefined, parsed ?? null)).toBe(
+      '{"at":"2025-03-01T10:00:00Z","dec":1.25}',
+    )
+  })
+
+  it('an untyped SQL result keeps today’s raw render (absence is normal)', () => {
+    const batch = sqlResultBatch([{ name: 'maybe', type: { typeId: 11 } }]) // Interval
+    expect(resultColumnTypes(batch)).toEqual([null])
+    expect(formatCell(value, undefined, resultColumnTypes(batch)[0] ?? null)).toBe(
+      '1709214312123.456',
+    )
   })
 })

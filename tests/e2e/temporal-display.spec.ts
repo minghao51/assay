@@ -197,14 +197,29 @@ test('display is presentation only: raw storage and the editor draft are untouch
   await openTemporal(page)
   await waitForReadyRow(page, 0)
 
-  // The Record tree has no declared-type channel (WF-O2, out of scope), so it
-  // shows the RAW payload — proof the formatted string never entered storage.
+  // RETARGETED by R-5 (WF-O2 contract §6.1 row 3): the Record tree now receives
+  // the declared column types, so the `ts` summary IS the display text. The
+  // "the formatted string never entered storage" proof is re-pinned on two
+  // instruments that the declared-type channel cannot touch:
+  //
+  // (a) the `ts_ns` column, which must still show its RAW delivered payload BY
+  //     RULE (its declared precision cannot survive the Arrow→rows projection);
+  // (b) the inline editor's byte-identical ms-only draft below, which proves
+  //     the display text is not what seeds the editor.
   await row(page, 0).click()
   const record = page.getByTestId('record-inspector')
   await expect(record).toBeVisible()
   await expect(record).toHaveAttribute('data-row-index', '0')
-  await expect(record).toContainText('1709214312123.456')
-  await expect(record).not.toContainText('2024-02-29T13:45:12.123456Z')
+  const leafAt = (key: string) =>
+    record.locator(
+      `li[data-node-key='${key}'] > span.record-leaf > span[data-testid='record-node-value']`,
+    )
+  // (a) TIMESTAMP_NS stays raw on every surface — this is the primary raw proof.
+  await expect(leafAt('ts_ns')).toHaveText(/^1709214312123\.\d{4}$/)
+  await expect(leafAt('ts_ns')).not.toContainText('T')
+  // R-5 parity: the `ts` summary is the scalar cell's display text, quoted by
+  // the tree's container framing (contract §4.5) — same bytes as the cell.
+  await expect(leafAt('ts')).toHaveText('"2024-02-29T13:45:12.123456Z"')
 
   // The inline editor keeps its byte-identical ms-only draft (approval record
   // §9: display and editor draft are ALLOWED to differ for sub-millisecond

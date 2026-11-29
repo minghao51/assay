@@ -234,12 +234,24 @@ describe('non-temporal and edge families stay exactly where they were', () => {
     expect(formatCell(value)).toBe('2026-01-02T03:04:05.000Z')
   })
 
-  it('renders temporal leaves inside a structure raw (WF-O2 boundary, unchanged)', () => {
-    // Nested previews get no declared-type channel for their scalar leaves, so
-    // a temporal inside a struct keeps its raw delivered number. Pinned so a
-    // later row cannot silently widen the scope.
+  it('renders temporal leaves inside a structure with the scalar display text (R-5)', () => {
+    // RETARGETED by R-5 (WF-O2): the nested preview now receives the declared
+    // child type, so a temporal leaf renders the SAME display text as the
+    // scalar grid cell — framed as a JSON string literal, because inside a
+    // container the display text is text (contract §4.5). The raw claim this
+    // assertion used to make is re-pinned by its two siblings below (an
+    // undeclared leaf, and TIMESTAMP_NS, which is never decoded anywhere).
     expect(formatCell({ ts: 1709214312123.456 }, 'STRUCT("ts" TIMESTAMP)')).toBe(
+      '{"ts":"2024-02-29T13:45:12.123456Z"}',
+    )
+    // Absence stays the raw render: a non-temporal child type, and no type.
+    expect(formatCell({ ts: 1709214312123.456 }, 'STRUCT("ts" VARCHAR)')).toBe(
       '{"ts":1709214312123.456}',
+    )
+    expect(formatCell({ ts: 1709214312123.456 })).toBe('{"ts":1709214312123.456}')
+    // TIMESTAMP_NS keeps its raw delivered payload, nested included.
+    expect(formatCell({ ns: 1709214312123.4568 }, 'STRUCT("ns" TIMESTAMP_NS)')).toBe(
+      '{"ns":1709214312123.4568}',
     )
   })
 })
