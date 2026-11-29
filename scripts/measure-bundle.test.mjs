@@ -15,11 +15,14 @@ import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import {
   allowlistMatcher,
+  BUDGETS,
   bucketDesktopAssets,
   bucketWebAssets,
   buildMeasurements,
+  checkBudgets,
   classifyAsset,
   createFsDeps,
+  formatBudgets,
   formatReport,
   main,
   matchesAllowlist,
@@ -365,5 +368,101 @@ describe('measure-bundle — CLI surface', () => {
     const deps = createFsDeps(process.cwd())
     expect(typeof deps.readText).toBe('function')
     expect(Array.isArray(deps.workspaceDirs)).toBe(true)
+  })
+})
+
+describe('R-11 adopted budgets', () => {
+  /** A minimal report shaped like `buildMeasurements` output for one target. */
+  const report = (buckets, cliRaw) => ({
+    targets: {
+      web: { buckets: buckets.filter((b) => b.target === 'web') },
+      desktop: { buckets: buckets.filter((b) => b.target === 'desktop') },
+      cli: { payload: { total: { raw: cliRaw } } },
+    },
+  })
+  const bucket = (target, id, raw) => ({ target, id, totals: { raw } })
+
+  it('reports every adopted bucket as within when it sits under its limit', () => {
+    const checks = checkBudgets(
+      report(
+        [
+          bucket('web', 'static-entry', 1_000_000),
+          bucket('web', 'lazy-chunk', 70_000),
+          bucket('desktop', 'host-bundle', 60_000),
+          bucket('desktop', 'webview-script', 3_200_000),
+        ],
+        500_000,
+      ),
+    )
+    expect(checks.map((check) => check.verdict)).toEqual(Array(5).fill('within'))
+    expect(checks.map((check) => check.id)).toEqual([
+      'static-entry',
+      'lazy-chunk',
+      'host-bundle',
+      'webview-script',
+      'cli-files',
+    ])
+  })
+
+  it('treats exactly the limit as within, and one byte over as over', () => {
+    const atLimit = checkBudgets(
+      report(
+        [
+          bucket('web', 'static-entry', 1_034_900),
+          bucket('web', 'lazy-chunk', 75_400),
+          bucket('desktop', 'host-bundle', 60_100),
+          bucket('desktop', 'webview-script', 3_235_200),
+        ],
+        510_200,
+      ),
+    )
+    expect(atLimit.every((check) => check.verdict === 'within')).toBe(true)
+
+    const over = checkBudgets(
+      report(
+        [
+          bucket('web', 'static-entry', 1_034_901),
+          bucket('web', 'lazy-chunk', 1),
+          bucket('desktop', 'host-bundle', 1),
+          bucket('desktop', 'webview-script', 1),
+        ],
+        1,
+      ),
+    )
+    expect(over.find((check) => check.id === 'static-entry')?.verdict).toBe('over')
+  })
+
+  it('marks a bucket the build does not produce as absent, never as a pass', () => {
+    const checks = checkBudgets(
+      report(
+        [
+          bucket('web', 'static-entry', 1),
+          bucket('web', 'lazy-chunk', 1),
+          bucket('desktop', 'host-bundle', 1),
+          // webview-script omitted entirely: a renamed/dropped bucket must fail.
+        ],
+        1,
+      ),
+    )
+    expect(checks.find((check) => check.id === 'webview-script')?.verdict).toBe('absent')
+  })
+
+  it('keeps the wasm/worker artefacts out of the budget list', () => {
+    // Doc 10 §12: pinned artefacts are tracked as pin drift, not as budgets.
+    for (const id of ['lazy-worker', 'lazy-wasm', 'document']) {
+      expect(
+        BUDGETS.some((budget) => budget.id === id),
+        id,
+      ).toBe(false)
+    }
+  })
+
+  it('prints a table that names the limit and the verdict', () => {
+    const text = formatBudgets([
+      { id: 'static-entry', limit: 1_034_900, actual: 1_042_680, verdict: 'over' },
+    ])
+    expect(text).toContain('OVER static-entry')
+    expect(text).toContain('1034900')
+    expect(text).toContain('not met')
   })
 })

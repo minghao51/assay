@@ -819,21 +819,123 @@ export function formatReport(report) {
   return lines.join('\n')
 }
 
-const USAGE = `Usage: node scripts/measure-bundle.mjs [--json|--help]
+/**
+ * R-11 adopted bundle budgets (2026-11-29).
+ *
+ * Source: [doc 10](../docs/engineering/10-dependency-and-bundle-measurements.md) §12 third data point
+ * ([2026-11-23 record](../docs/process/handoff/20261123-e02-third-baseline.md)), which met all four
+ * §2.5 "stable baseline" conditions over three rounds and set each candidate from the rounds'
+ * high-water mark plus the largest observed single-round movement. These were candidates only until
+ * the maintainer adopted them; they are wired into `--check` now so a regression fails a command
+ * instead of being noticed in review.
+ *
+ * Deliberately NOT budgeted: DuckDB worker/wasm bytes and the vendored extensions — pinned artefacts
+ * tracked as pin drift, not as budgets (doc 10 §12). Compressed figures are never a ceiling: the
+ * brotli/gzip columns move 1 B on rebuilds of the same commit.
+ *
+ * Raising a limit is a decision, not a fix: move the number in the same commit that records the
+ * measurement which justified it (the three-round method in doc 10 §12), never to make a red run pass.
+ */
+export const BUDGETS = [
+  {
+    id: 'static-entry',
+    limit: 1_034_900,
+    target: 'web',
+    read: (report) => bucketRaw(report, 'web', 'static-entry'),
+  },
+  {
+    id: 'lazy-chunk',
+    limit: 75_400,
+    target: 'web',
+    read: (report) => bucketRaw(report, 'web', 'lazy-chunk'),
+  },
+  {
+    id: 'host-bundle',
+    limit: 60_100,
+    target: 'desktop',
+    read: (report) => bucketRaw(report, 'desktop', 'host-bundle'),
+  },
+  {
+    id: 'webview-script',
+    limit: 3_235_200,
+    target: 'desktop',
+    read: (report) => bucketRaw(report, 'desktop', 'webview-script'),
+  },
+  {
+    id: 'cli-files',
+    limit: 510_200,
+    target: 'cli',
+    read: (report) => report.targets?.cli?.payload?.total?.raw ?? null,
+  },
+]
+
+/** Raw bytes of one bucket, or `null` when this build does not produce it. */
+function bucketRaw(report, target, id) {
+  const buckets = report.targets?.[target]?.buckets
+  if (!Array.isArray(buckets)) return null
+  const found = buckets.find((bucket) => bucket.id === id)
+  return found?.totals?.raw ?? null
+}
+
+/**
+ * Compare the measured buckets with the adopted budgets.
+ *
+ * A bucket the build does not produce is reported as `absent`, never as a pass:
+ * a renamed or dropped bucket must not silently stop being budgeted.
+ */
+export function checkBudgets(report) {
+  return BUDGETS.map((budget) => {
+    const actual = budget.read(report)
+    if (actual === null || actual === undefined) {
+      return { id: budget.id, limit: budget.limit, actual: null, verdict: 'absent' }
+    }
+    return {
+      id: budget.id,
+      limit: budget.limit,
+      actual,
+      verdict: actual > budget.limit ? 'over' : 'within',
+    }
+  })
+}
+
+/** Human-readable budget table; `ok` is false when anything is over or absent. */
+export function formatBudgets(checks) {
+  const lines = ['bundle budgets (R-11 — doc 10 §12 third data point)']
+  for (const check of checks) {
+    const actual = check.actual === null ? 'absent' : `${String(check.actual)} B`
+    const mark = check.verdict === 'within' ? 'ok  ' : check.verdict === 'over' ? 'OVER' : 'GONE'
+    lines.push(
+      `  ${mark} ${check.id.padEnd(16)} ${actual.padStart(12)} / limit ${String(check.limit).padStart(10)} B`,
+    )
+  }
+  const bad = checks.filter((check) => check.verdict !== 'within')
+  lines.push(
+    '',
+    bad.length === 0
+      ? 'all five adopted budgets hold'
+      : `${String(bad.length)} budget(s) not met — raising a limit is a decision (doc 10 §12), not a fix`,
+  )
+  return lines.join('\n')
+}
+
+const USAGE = `Usage: node scripts/measure-bundle.mjs [--json|--check|--help]
 
 Reads the EXISTING build output (apps/web/dist, apps/cli/dist, apps/vscode/dist)
 and prints per-file and per-bucket raw/gzip/brotli bytes. It never builds,
 installs, downloads, packs or writes anything.
 
   --json   machine-readable report (same numbers as the text tables)
+  --check  compare the buckets against the adopted budgets (R-11); exit 1 on
+           a breach, so a regression fails here rather than in review
   --help   this message
 
 Missing build output exits 1: run \`pnpm build\` first.`
 
 export function parseArgs(argv) {
-  const options = { json: false, help: false }
+  const options = { json: false, help: false, check: false }
   for (const arg of argv) {
     if (arg === '--json') options.json = true
+    else if (arg === '--check') options.check = true
     else if (arg === '--help' || arg === '-h') options.help = true
     else return { error: `unknown argument: ${arg}` }
   }
@@ -860,6 +962,11 @@ export function main(argv, deps = createFsDeps()) {
         'Run `pnpm build` first, then re-run `pnpm measure:bundle`.\n',
     )
     return 1
+  }
+  if (parsed.options.check) {
+    const checks = checkBudgets(report)
+    process.stdout.write(`${formatBudgets(checks)}\n`)
+    return checks.every((check) => check.verdict === 'within') ? 0 : 1
   }
   process.stdout.write(
     parsed.options.json ? `${JSON.stringify(report, null, 2)}\n` : `${formatReport(report)}\n`,

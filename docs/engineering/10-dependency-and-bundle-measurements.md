@@ -446,6 +446,30 @@ verdict here is a **raw-bytes** verdict, because rebuilding can flip the brotli 
 raw figure); and compressed figures are quoted but never used for a ceiling (a 1–2.3 kB gzip
 inconsistency in the second data point's absolute column is corrected in the third record).
 
+**ADOPTED 2026-11-29 — the five candidates are budgets now, and two are already exceeded.** The
+maintainer adopted the 2026-11-23 candidates as the ceilings, and they are enforced by
+`pnpm measure:bundle --check` (`scripts/measure-bundle.mjs`, tests in its suite):
+
+| Bucket           | Limit (B) |   Measured 2026-11-29 | Verdict |
+| ---------------- | --------: | --------------------: | ------- |
+| `static-entry`   | 1,034,900 |             1,042,680 | **over** |
+| `lazy-chunk`     |    75,400 |                74,546 | within  |
+| `host-bundle`    |    60,100 |                58,448 | within  |
+| `webview-script` | 3,235,200 |             3,309,697 | **over** |
+| CLI `files` raw  |   510,200 |               509,757 | within  |
+
+The two breaches are **movement since the 2026-11-23 baseline**, not a measurement error: the budgets
+were derived from that range's high-water mark, and later work grew the entry chunk (+7,780 B, 0.75 %)
+and the VS Code webview script (+74,497 B, 2.3 %). Neither has been attributed by bisect yet, so this
+table states the delta, not a cause.
+
+**`--check` is deliberately opt-in and is NOT wired into `pnpm test`, `pnpm build` or CI.** Wiring a
+gate that is red on the day it lands teaches people to ignore it. The sequence is: run the §12
+three-round method over the current tree (with the same §2.5 conditions and the two tolerance rows),
+re-derive the two exceeded ceilings from that range's high-water mark, then — and only then — add
+`--check` to the gate. A bucket the build stops producing reports `GONE`, never a pass, so a renamed
+bucket cannot silently escape budgeting.
+
 ## 13. Reproduce, and how it fails safely
 
 ```bash
