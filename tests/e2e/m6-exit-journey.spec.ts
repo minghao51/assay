@@ -1004,7 +1004,7 @@ test('J3 compare and reviewed export: Check → stale → rerun → Export a cop
   // --- D1 labels, before anything is staged: the intro names side A and the
   // zero state is one sentence naming side A, with no counts.
   await expect(page.getByTestId('diff-intro')).toHaveText(
-    'Stage a second dataset version to compare against the open dataset (A). The comparison file is read locally, is not added to the grid, and nothing is uploaded. Schema drift is shown first, then per-column distribution deltas, then — after you confirm keys — the row-level diff.',
+    'Stage a second dataset version to compare against the open dataset (A). The comparison file is read locally, is not added to the grid, and nothing is uploaded. Original schema; current rows. Schema drift, column deltas, then the keyed row diff.',
   )
   await expect(page.getByTestId('diff-comparison-none')).toHaveText(
     'No comparison staged. Open a second dataset version to compare against the open dataset (A).',
@@ -1116,7 +1116,9 @@ test('J3 compare and reviewed export: Check → stale → rerun → Export a cop
   await expect(page.getByTestId('section-toggle-export')).toHaveAttribute('aria-expanded', 'true')
   const dialog = page.getByTestId('export-dialog')
   await expect(dialog).toBeVisible()
-  await expect(page.getByTestId('export-view-note')).toContainText('complete edited dataset')
+  await expect(page.getByTestId('export-view-note')).toContainText(
+    'Whole edited dataset — filters not applied',
+  )
   await expect(page.getByTestId('export-view-rows')).toHaveText(
     `${(await page.getByTestId('grid-total-rows').textContent()) ?? ''} rows`,
   )

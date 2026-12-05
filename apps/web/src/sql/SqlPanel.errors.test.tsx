@@ -100,7 +100,7 @@ describe('EW-02D — the SQL hint names the file-as-opened scope', () => {
     // no constant is imported from the component).
     expect(
       hint.textContent?.endsWith(
-        'Queries read the file as opened — staged grid edits and grid filters are not part of this view.',
+        'Original file — edits not applied. Grid filters are not applied.',
       ),
     ).toBe(true)
     // The pre-existing pager fact stays a literal in the same paragraph.

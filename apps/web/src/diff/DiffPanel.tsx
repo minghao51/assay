@@ -398,9 +398,8 @@ export function DiffPanel({
       <h2>Compare</h2>
       <p className="diff-intro" data-testid="diff-intro">
         Stage a second dataset version to compare against the open dataset (A). The comparison file
-        is read locally, is <strong>not added to the grid</strong>, and nothing is uploaded. Schema
-        drift is shown first, then per-column distribution deltas, then — after you confirm keys —
-        the row-level diff.
+        is read locally, is <strong>not added to the grid</strong>, and nothing is uploaded.
+        Original schema; current rows. Schema drift, column deltas, then the keyed row diff.
       </p>
 
       <div className="diff-stage-row">

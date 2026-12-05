@@ -98,9 +98,7 @@ test('a base-derived click on a renamed column refuses byte-exactly and applies 
   // the idle table-id element survive.
   await expect(page.getByTestId('filter-chip')).toHaveCount(0)
   await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
-  await expect(page.getByTestId('profile-standing-hint')).toHaveText(
-    'Statistics describe the current dataset view.',
-  )
+  await expect(page.getByTestId('profile-standing-hint')).toHaveText('Current edited dataset')
   await expect(page.getByTestId('profile-staged-note')).toHaveText(
     '1 staged change is not included in these statistics.',
   )

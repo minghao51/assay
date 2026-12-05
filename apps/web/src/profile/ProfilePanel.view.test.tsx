@@ -56,7 +56,7 @@ const OPS: readonly EditOp[] = [
   },
 ]
 
-const LABEL_CURRENT = 'Statistics describe the current dataset view.'
+const LABEL_CURRENT = 'Current edited dataset'
 const LABEL_OPENED = 'Statistics describe the file as opened.'
 const NOTE_INCLUDED_ONE = '1 staged change was applied when these statistics were computed.'
 const NOTE_EXCLUDED_ONE = '1 staged change is not included in these statistics.'
@@ -146,9 +146,7 @@ afterEach(cleanup)
 describe('R-7 — the default subject is the current (edited) dataset view', () => {
   it('profiles the composed effective relation through the existing query op', async () => {
     renderPanel(1, OVERLAY)
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics will describe the current dataset view.',
-    )
+    expect(screen.getByTestId('profile-standing-hint').textContent).toBe('Current edited dataset')
     expect(screen.getByTestId('profile-staged-note').textContent).toBe(
       '1 staged change will be included in these statistics.',
     )

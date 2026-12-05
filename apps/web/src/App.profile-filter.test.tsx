@@ -398,9 +398,7 @@ describe('ug-16 — base-derived stats refuse rather than remap', () => {
     // R-7 labeling pins survive alongside the refusal: the numbers on screen
     // were computed before the rename, so they still describe the current
     // dataset view as it was then, and the note says the rename is not in them.
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics describe the current dataset view.',
-    )
+    expect(screen.getByTestId('profile-standing-hint').textContent).toBe('Current edited dataset')
     expect(screen.getByTestId('profile-staged-note').textContent).toBe(
       '1 staged change is not included in these statistics.',
     )

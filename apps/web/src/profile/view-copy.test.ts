@@ -18,9 +18,9 @@ import { FELL_BACK_NOTE, profileLabelCopy } from './view-copy'
  *   file — base numbers never wear a current-view label.
  */
 
-const CURRENT = 'Statistics describe the current dataset view.'
+const CURRENT = 'Current edited dataset'
 const OPENED = 'Statistics describe the file as opened.'
-const NEXT_CURRENT = 'Statistics will describe the current dataset view.'
+const NEXT_CURRENT = 'Current edited dataset'
 
 const currentStamp = (stagedCount: number): ProfileShownView => ({
   view: 'current',

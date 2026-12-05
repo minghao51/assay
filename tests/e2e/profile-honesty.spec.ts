@@ -22,8 +22,8 @@ import { cell, editCell } from './support/grid'
 
 const CUSTOMERS_FIXTURE = path.join(process.cwd(), 'fixtures', 'parquet', 'customers.parquet')
 
-const NEXT_CURRENT = 'Statistics will describe the current dataset view.'
-const LABEL_CURRENT = 'Statistics describe the current dataset view.'
+const NEXT_CURRENT = 'Current edited dataset'
+const LABEL_CURRENT = 'Current edited dataset'
 const LABEL_OPENED = 'Statistics describe the file as opened.'
 const PENDING_ONE = '1 staged change will be included in these statistics.'
 const INCLUDED_ONE = '1 staged change was applied when these statistics were computed.'

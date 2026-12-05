@@ -104,7 +104,7 @@ describe('DiffPanel A/B orientation copy (rd-5 D1)', () => {
     renderPanel({ kind: 'none' })
 
     expect(screen.getByTestId('diff-intro').textContent).toBe(
-      'Stage a second dataset version to compare against the open dataset (A). The comparison file is read locally, is not added to the grid, and nothing is uploaded. Schema drift is shown first, then per-column distribution deltas, then — after you confirm keys — the row-level diff.',
+      'Stage a second dataset version to compare against the open dataset (A). The comparison file is read locally, is not added to the grid, and nothing is uploaded. Original schema; current rows. Schema drift, column deltas, then the keyed row diff.',
     )
   })
 

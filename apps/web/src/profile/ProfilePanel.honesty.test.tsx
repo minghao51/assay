@@ -46,11 +46,11 @@ const FILTER_PROPS = {
 } as const
 
 /** The label for numbers that describe the current (edited) dataset view. */
-const LABEL_CURRENT = 'Statistics describe the current dataset view.'
+const LABEL_CURRENT = 'Current edited dataset'
 /** The label for numbers that describe the file as opened. */
 const LABEL_OPENED = 'Statistics describe the file as opened.'
 /** The pre-run label (what the trigger will describe). */
-const NEXT_CURRENT = 'Statistics will describe the current dataset view.'
+const NEXT_CURRENT = 'Current edited dataset'
 
 const PENDING_ONE = '1 staged change will be included in these statistics.'
 const PENDING_THREE = '3 staged changes will be included in these statistics.'

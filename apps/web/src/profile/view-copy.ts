@@ -54,11 +54,11 @@ export interface ProfileLabelCopy {
 }
 
 /** The label for numbers on screen. */
-const LABEL_CURRENT = 'Statistics describe the current dataset view.'
+const LABEL_CURRENT = 'Current edited dataset'
 const LABEL_OPENED = 'Statistics describe the file as opened.'
 
 /** The label before any run: what the trigger will describe. */
-const NEXT_CURRENT = 'Statistics will describe the current dataset view.'
+const NEXT_CURRENT = 'Current edited dataset'
 const NEXT_OPENED = 'Statistics will describe the file as opened.'
 
 /** Fail-soft disclosure (the overlay was unavailable for a current-view run). */

@@ -332,7 +332,7 @@ describe('EW-02D — the validation intro names the whole-edited-dataset scope',
     // no constant is imported from the component).
     expect(
       intro.textContent?.endsWith(
-        'Validation runs on the whole edited dataset — grid filters and sorting are not applied.',
+        'Whole edited dataset — filters not applied. Sorting is not applied.',
       ),
     ).toBe(true)
   })

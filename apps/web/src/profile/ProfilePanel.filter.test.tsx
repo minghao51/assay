@@ -236,9 +236,7 @@ describe('ug-16 — refusal and engine-rejection slots', () => {
     expect(screen.getByTestId('profile-table-id').textContent).toBe(HANDLE.id)
     expect(screen.getByTestId('profile-filter-refusal').textContent).toBe(RENAMED)
     // No run has happened, so the label names the view the next run describes.
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics will describe the current dataset view.',
-    )
+    expect(screen.getByTestId('profile-standing-hint').textContent).toBe('Current edited dataset')
   })
 
   it('renders the framed engine rejection as a separate alert (never in the value-free refusal slot)', async () => {

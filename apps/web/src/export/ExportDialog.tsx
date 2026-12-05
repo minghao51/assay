@@ -295,9 +295,8 @@ export function ExportDialog({
         user-adjustable options in this version.
       </p>
       <p className="export-view-note" data-testid="export-view-note">
-        Exports the <strong>complete edited dataset</strong> — all{' '}
+        Whole edited dataset — filters not applied. All{' '}
         <span data-testid="export-view-rows">{formatRowCount(rowCount)}</span> in natural order.
-        Grid filters and sorting are not applied.
       </p>
       {viewSubsetNote !== null && (
         <p className="export-filtered-note" data-testid="export-filtered-note">

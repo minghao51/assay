@@ -150,9 +150,7 @@ describe('R-16/R-7 — App wiring (real edit history → profile panel)', () => 
     // Idle, zero ops: the label names the view the next run describes (the
     // current dataset view — the R-7 default); no staged sentence exists.
     expect(screen.getByTestId('profile-table-id').textContent).toBe(FAKE_HANDLE.id)
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics will describe the current dataset view.',
-    )
+    expect(screen.getByTestId('profile-standing-hint').textContent).toBe('Current edited dataset')
     expect(screen.queryByTestId('profile-staged-note')).toBeNull()
 
     await renameCountry('nation')
@@ -168,9 +166,7 @@ describe('R-16/R-7 — App wiring (real edit history → profile panel)', () => 
     })
 
     expect(screen.queryByTestId('profile-staged-note')).toBeNull()
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics will describe the current dataset view.',
-    )
+    expect(screen.getByTestId('profile-standing-hint').textContent).toBe('Current edited dataset')
     expect(screen.getByTestId('profile-table-id').textContent).toBe(FAKE_HANDLE.id)
   })
 
@@ -193,9 +189,7 @@ describe('R-16/R-7 — App wiring (real edit history → profile panel)', () => 
     expect(h.profile).toHaveBeenCalledTimes(1)
     expect(screen.getByTestId('profile-section').getAttribute('data-state')).toBe('done')
     expect(screen.getByTestId('profile-rowcount').textContent).toContain('1')
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics describe the current dataset view.',
-    )
+    expect(screen.getByTestId('profile-standing-hint').textContent).toBe('Current edited dataset')
     expect(screen.getByTestId('profile-staged-note').textContent).toBe(EXCLUDED_ONE)
     expect(screen.queryByRole('button', { name: /re-?run/i })).toBeNull()
     expect(screen.getByTestId('profile-panel').textContent).not.toMatch(/stale/i)

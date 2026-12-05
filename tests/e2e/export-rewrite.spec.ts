@@ -429,7 +429,9 @@ test('with a grid filter active, the dialog shows the effective count and the co
   await page.getByTestId('export-open').click()
   // NOT the grid's filtered 3: the effective (unfiltered) edited count.
   await expect(page.getByTestId('export-view-rows')).toHaveText('5 rows')
-  await expect(page.getByTestId('export-view-note')).toContainText('complete edited dataset')
+  await expect(page.getByTestId('export-view-note')).toContainText(
+    'Whole edited dataset — filters not applied',
+  )
   await expect(page.getByTestId('export-view-note')).toContainText('natural order')
   await expect(page.getByTestId('export-view-note')).toContainText('not applied')
   // Filter-only view (m4-5 fix round 2): the note names the filtered subset

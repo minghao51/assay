@@ -72,10 +72,10 @@ describe('ExportDialog — copy-vs-rewrite wording (ADR 0012)', () => {
   it('says the export is the complete dataset, in natural order, without filters or sorting', () => {
     renderDialog({ rowCount: 5 })
     const note = screen.getByTestId('export-view-note').textContent ?? ''
-    expect(note).toContain('complete edited dataset')
-    expect(note).toContain('all 5 rows')
+    expect(note).toContain('Whole edited dataset — filters not applied')
+    expect(note).toContain('All 5 rows')
     expect(note).toContain('natural order')
-    expect(note).toContain('filters and sorting are not applied')
+    expect(note).toContain('filters not applied')
     expect(screen.queryByTestId('export-filtered-note')).toBeNull()
   })
 })
