@@ -166,6 +166,15 @@ jobs:
 
       - run: pnpm test:e2e
 
+      # WA-02b: the isolated panel-recovery proof lives outside root test/e2e
+      # discovery and outside the configured telemetry lane. The launcher
+      # consumes the stock build prerequisites, builds its own isolated web
+      # artifact to a unique temp dir, and runs the two scenarios with zero
+      # retries. Its default ports (4473/4479/4480) differ from the stock e2e
+      # ports above, so no server handoff is needed.
+      - name: Isolated panel recovery (WA-02b)
+        run: node tests/visual/run-panel-recovery.mjs
+
       # Audit AR-R4b: failure-only debug artifacts. On a red run the retries
       # leave traces/screenshots/videos in test-results/; the HTML report dir
       # is listed too in case a reporter emits it. Short retention keeps
