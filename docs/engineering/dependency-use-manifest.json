@@ -582,7 +582,7 @@
         "node": ">=20"
       },
       "peerDependencies": null,
-      "useSiteCount": 75,
+      "useSiteCount": 76,
       "useSites": [
         {
           "file": ".github/workflows/ci.yml",
@@ -662,7 +662,7 @@
       "workspaceTarget": null,
       "engines": null,
       "peerDependencies": {},
-      "useSiteCount": 180,
+      "useSiteCount": 181,
       "useSites": [
         {
           "file": "netlify/functions/collect.ts",
@@ -3601,7 +3601,7 @@
           "file": "apps/web/src/App.lifecycle.test.tsx",
           "line": 3,
           "via": "import",
-          "symbols": ["act", "cleanup", "fireEvent", "render", "screen"]
+          "symbols": ["act", "cleanup", "fireEvent", "render", "screen", "waitFor"]
         },
         {
           "file": "apps/web/src/App.memo-probe.test.tsx",

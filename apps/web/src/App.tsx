@@ -31,7 +31,7 @@ import { EditToolbar } from './edit/EditToolbar'
 import { ExportDialog } from './export/ExportDialog'
 import type { SourceIdentity } from './export/save-destination'
 import { HistoryPanel } from './edit/HistoryPanel'
-import { activeOps, openFailureMessage, overlaySnapshot } from './edit/session'
+import { activeOps, hasAppliedChanges, openFailureMessage, overlaySnapshot } from './edit/session'
 import { pendingChangesSummary } from './edit/op-summary'
 import { createOverlayAnchor, fileVersionAnchor } from './edit/overlay-base'
 import {
@@ -1147,30 +1147,33 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
   }, [jumpOrigin, revealContextPanel])
 
   /**
-   * AR-W5: release the engine (every registered view + file handle) when the
-   * tab goes away. `dispose()` is the only release op the current client
-   * exposes and is terminal + idempotent; the ref makes repeated unload
-   * events (`beforeunload` + `pagehide`) request it exactly once. The
-   * comparison B-side transient open stays the recorded PT-H carry-over —
-   * the client has no `closeTable`/`profileComparison` op, so it cannot be
-   * released per-action without an engine change (boundary rule §7.4).
+   * AR-W5 / WA-01: release the engine only at a CONFIRMED terminal pagehide.
+   * A cancellable `beforeunload` (Stay) and a persisted `pagehide` (cached page
+   * that can resume) must leave the live session and worker untouched. The
+   * native warning is attached only while the settled history has applied
+   * work, and re-reads the live ref at event time; drafts/no-ops/undo-to-zero
+   * stay clean with no custom modal and no persistence.
    */
   const disposeRequested = useRef(false)
   /** Guards `app_boot` against React StrictMode's double mount effect. */
   const appBootEmittedRef = useRef(false)
   useEffect(() => {
-    const disposeEngine = (): void => {
-      if (disposeRequested.current) return
+    const disposeOnTerminalPageHide = (event: PageTransitionEvent): void => {
+      if (event.persisted || disposeRequested.current) return
       disposeRequested.current = true
       void engineClient.dispose()
     }
-    window.addEventListener('beforeunload', disposeEngine)
-    window.addEventListener('pagehide', disposeEngine)
+    window.onpagehide = disposeOnTerminalPageHide
+    window.onbeforeunload = hasAppliedChanges(history)
+      ? (event: BeforeUnloadEvent): void => {
+          if (hasAppliedChanges(historyRef.current)) event.preventDefault()
+        }
+      : null
     return () => {
-      window.removeEventListener('beforeunload', disposeEngine)
-      window.removeEventListener('pagehide', disposeEngine)
+      window.onbeforeunload = null
+      window.onpagehide = null
     }
-  }, [])
+  }, [history, historyRef])
 
   /**
    * Telemetry: `app_boot` once per boot, after the opt-out + endpoint gates

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { EngineTableHandle } from '@assay/engine-duckdb'
 import { App } from './App'
@@ -10,8 +10,9 @@ import type { ArrowTableLike } from './grid/provider'
  * Lifecycle + session-guard pins driven through the REAL `App` composition
  * root with only the picker/engine/contract-read boundaries faked:
  *
- * - AR-W5: the engine is disposed once on `beforeunload`/`pagehide`, and a
- *   repeated unload event does not double-fire or throw.
+ * - AR-W5 / WA-01: a cancellable `beforeunload` warns only for applied work
+ *   and never disposes; a persisted `pagehide` preserves the cached session;
+ *   a confirmed terminal `pagehide` disposes exactly once.
  * - AR-W9: a contract read that resolves after a re-open is discarded (the
  *   house session-token guard), so it cannot attach a stale contract.
  * - AR-W13: a late-resolving `openDataFile` picker cannot clobber a newer
@@ -60,6 +61,11 @@ vi.mock('./lib/engine', () => ({
     schema: async () => FAKE_SCHEMA,
     rowCount: async () => 1,
     fetchRange: async () => ({ batch: fakeBatch(), hasMore: false }),
+    // An edit commit re-reads the effective overlay through these ops; without
+    // them the insert rolls back and the dirty-warning pin would be vacuous.
+    overlaySchema: async () => FAKE_SCHEMA.map((column) => ({ ...column })),
+    overlayRowCount: async () => 2,
+    fetchOverlayRange: async () => ({ batch: fakeBatch(), hasMore: false }),
     dispose: async () => {
       h.disposeCalls += 1
     },
@@ -87,24 +93,89 @@ afterEach(() => {
   h.contractReads = []
 })
 
-describe('AR-W5 — engine disposal on unload', () => {
-  it('disposes once on beforeunload/pagehide and never double-fires', async () => {
+async function openAndInsertRow(): Promise<void> {
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('open-button'))
+  })
+  await act(async () => {
+    h.pickers[0]?.(source())
+  })
+  await screen.findByTestId('schema-section')
+  await waitFor(() => {
+    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
+  })
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('section-toggle-editing'))
+  })
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('edit-insert-row'))
+  })
+  await waitFor(() => {
+    expect(screen.getByTestId('pending-changes').textContent).toBe(
+      '1 pending change: 1 row insert.',
+    )
+  })
+}
+
+/** happy-dom does not dispatch the beforeunload IDL property for a synthetic Event. */
+function fireBeforeUnload(event: Event): void {
+  const handler = window.onbeforeunload as ((event: Event) => void) | null
+  handler?.(event)
+}
+
+/** Same IDL-property limitation applies to `onpagehide` in happy-dom. */
+function firePageHide(event: Event): void {
+  const handler = window.onpagehide as ((event: Event) => void) | null
+  handler?.(event)
+}
+
+describe('AR-W5 / WA-01 — navigation warning and terminal engine disposal', () => {
+  it('warns only for applied work, preserves Stay/persisted pages, and disposes once', async () => {
     const { unmount } = render(<App />)
     expect(h.disposeCalls).toBe(0)
 
+    // A clean session has no warning listener at all.
+    const cleanUnload = new Event('beforeunload', { cancelable: true })
     await act(async () => {
-      window.dispatchEvent(new Event('beforeunload'))
+      fireBeforeUnload(cleanUnload)
+    })
+    expect(cleanUnload.defaultPrevented).toBe(false)
+    expect(h.disposeCalls).toBe(0)
+
+    await openAndInsertRow()
+
+    // One settled applied edit arms the native warning; Stay must not dispose.
+    const dirtyUnload = new Event('beforeunload', { cancelable: true })
+    await act(async () => {
+      fireBeforeUnload(dirtyUnload)
+    })
+    expect(dirtyUnload.defaultPrevented).toBe(true)
+    expect(h.disposeCalls).toBe(0)
+
+    // A cached page can resume, so its pagehide must leave the engine live.
+    const persisted = new Event('pagehide', { cancelable: true })
+    Object.defineProperty(persisted, 'persisted', { value: true })
+    await act(async () => {
+      firePageHide(persisted)
+    })
+    expect(h.disposeCalls).toBe(0)
+
+    const terminal = new Event('pagehide', { cancelable: true })
+    await act(async () => {
+      firePageHide(terminal)
     })
     expect(h.disposeCalls).toBe(1)
-
-    // A second unload event (pagehide follows beforeunload in browsers) must
-    // not request a second disposal.
     await act(async () => {
-      window.dispatchEvent(new Event('pagehide'))
+      firePageHide(new Event('pagehide'))
     })
     expect(h.disposeCalls).toBe(1)
 
     unmount()
+    const afterUnmount = new Event('beforeunload', { cancelable: true })
+    await act(async () => {
+      fireBeforeUnload(afterUnmount)
+    })
+    expect(afterUnmount.defaultPrevented).toBe(false)
     expect(h.disposeCalls).toBe(1)
   })
 })
