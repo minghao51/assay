@@ -39,8 +39,11 @@ or PII surface, and no app demo or built-in example ships from it. The generator
 uses range-index arithmetic only (no `random()`, no current-time functions), so
 two consecutive runs on the pinned DuckDB CLI produce byte-identical files and
 the same manifest. `manifest.json.files` is the bidirectional Parquet set;
-`manifest.json.sidecarFiles` carries the CSV, JSONL and contract checksums
-(the fixture test intentionally compares `files` only against `*.parquet`).
+`manifest.json.sidecarFiles` carries the CSV, JSONL and contract checksums.
+The Vitest fixture test verifies `files` bidirectionally and does **not** check
+sidecars; run `node fixtures/parquet/check-sidecars.mjs` for those. CI also
+regenerates the whole directory and requires zero `git diff` drift, which
+catches a byte edit to any committed artefact.
 
 Injected faults in `r19-orders.parquet`: three duplicate `order_id` values
 (rows 6/7, 12/13 and 20/21), one `customer_id` absent from the dimension table,
