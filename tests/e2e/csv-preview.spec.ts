@@ -186,6 +186,40 @@ test('the review reads the semicolon fixture, follows an option change, and adop
   await expect(page.getByTestId('csv-review')).toHaveCount(0)
 })
 
+test('sample evidence precedes advanced options and stays reachable', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await openIdleReview(page, SEMICOLON_FIXTURE)
+
+  const body = await page.locator('.csv-review-body').boundingBox()
+  const sample = await page.getByTestId('csv-review-sample').boundingBox()
+  const options = await page.getByTestId('csv-review-options').boundingBox()
+  const firstRow = await page.getByTestId('csv-review-sample-row').first().boundingBox()
+  if (body === null || sample === null || options === null || firstRow === null) {
+    throw new Error('missing CSV review geometry')
+  }
+  expect(sample.y, 'sample must precede advanced options in reading order').toBeLessThan(options.y)
+  expect(firstRow.y, 'first sample row must be inside the scroll container').toBeGreaterThanOrEqual(
+    body.y,
+  )
+  expect(
+    firstRow.y + firstRow.height,
+    'first sample row must be visible before scrolling',
+  ).toBeLessThanOrEqual(body.y + body.height)
+
+  await expect(page.getByTestId('csv-review-adopt')).toBeVisible()
+  await page.getByTestId('csv-review-delim').focus()
+  await expect(page.getByTestId('csv-review-delim')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('csv-review')).toHaveCount(0)
+  await expect(page.getByTestId('csv-review-button')).toBeFocused()
+
+  await page.setViewportSize({ width: 1024, height: 700 })
+  await openIdleReview(page, SEMICOLON_FIXTURE)
+  await expect(page.getByTestId('csv-review-adopt')).toBeVisible()
+  await expect(page.getByTestId('csv-review-options')).toBeAttached()
+  await expect(page.getByTestId('csv-review-delim')).toBeAttached()
+})
+
 test('stopping a review opens nothing and says so', async ({ page }) => {
   await openIdleReview(page, SEMICOLON_FIXTURE)
   await page.getByTestId('csv-review-stop').click()

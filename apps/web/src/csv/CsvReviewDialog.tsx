@@ -666,6 +666,100 @@ export function CsvReviewDialog({
         {CSV_REVIEW_SCOPE}
       </p>
       <div className="csv-review-body">
+        {state.failure === null ? null : (
+          <p role="alert" className="csv-review-failure" data-testid="csv-review-failure">
+            {state.failure}
+          </p>
+        )}
+
+        {state.view === null ? (
+          <p className="csv-review-helper" data-testid="csv-review-sample-loading">
+            {state.loading ? CSV_REVIEW_SAMPLE_LOADING : CSV_REVIEW_SAMPLE_MISSING}
+          </p>
+        ) : (
+          <>
+            {state.loading ? (
+              <p className="csv-review-helper" data-testid="csv-review-sample-loading">
+                {CSV_REVIEW_SAMPLE_LOADING}
+              </p>
+            ) : null}
+            {stale ? (
+              <p role="status" className="csv-review-stale" data-testid="csv-review-stale">
+                {CSV_REVIEW_SAMPLE_STALE}
+              </p>
+            ) : null}
+            <EffectiveOptions options={state.view.effectiveOptions} />
+            <SniffDisclosure
+              sniff={state.view.sniff}
+              effectiveOptions={state.view.effectiveOptions}
+            />
+            <section aria-labelledby="csv-review-sample-heading" data-testid="csv-review-sample">
+              <h3 id="csv-review-sample-heading" className="csv-review-heading">
+                {CSV_REVIEW_SAMPLE_HEADING}
+              </h3>
+              {state.view.sampleMismatch ? (
+                <p role="alert" data-testid="csv-review-sample-mismatch">
+                  {CSV_REVIEW_COLUMN_MISMATCH}
+                </p>
+              ) : state.view.sample === null ? (
+                <p className="csv-review-helper" data-testid="csv-review-sample-missing">
+                  {CSV_REVIEW_SAMPLE_MISSING}
+                </p>
+              ) : (
+                <>
+                  <p className="csv-review-helper" data-testid="csv-review-sample-cap">
+                    {csvReviewSampleCap(state.view.sample.rowCap)}
+                  </p>
+                  <p className="csv-review-helper" data-testid="csv-review-sample-scope">
+                    {CSV_REVIEW_SAMPLE_SCOPE}
+                  </p>
+                  {state.view.sample.hasMore ? (
+                    <p className="csv-review-helper" data-testid="csv-review-sample-more">
+                      {CSV_REVIEW_SAMPLE_MORE}
+                    </p>
+                  ) : null}
+                  <div className="csv-review-table-scroll">
+                    <table className="csv-review-table" data-testid="csv-review-sample-table">
+                      <caption className="csv-review-helper">
+                        {CSV_REVIEW_SAMPLE_TABLE_CAPTION}
+                      </caption>
+                      <thead>
+                        <tr>
+                          {state.view.sample.columns.map((column, index) => (
+                            <th key={`${String(index)}:${column.name}`} scope="col">
+                              <span data-testid="csv-review-sample-column-name">{column.name}</span>
+                              <span
+                                className="csv-review-type"
+                                data-testid="csv-review-sample-column-type"
+                                title={CSV_REVIEW_COLUMN_TYPE_TITLE}
+                              >
+                                {column.type ?? ''}
+                              </span>
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {state.view.sample.rows.map((row, rowIndex) => (
+                          // Rows are the engine's own order and the sample is
+                          // bounded, so a positional key is stable here.
+                          <tr key={String(rowIndex)} data-testid="csv-review-sample-row">
+                            {row.map((cell, cellIndex) => (
+                              <td key={String(cellIndex)} data-testid="csv-review-sample-cell">
+                                {cell}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </section>
+          </>
+        )}
+
         <section aria-labelledby="csv-review-options-heading" data-testid="csv-review-options">
           <h3 id="csv-review-options-heading" className="csv-review-heading">
             {CSV_REVIEW_OPTIONS_HEADING}
@@ -823,100 +917,6 @@ export function CsvReviewDialog({
             {CSV_REVIEW_UPDATE_SAMPLE}
           </button>
         </section>
-
-        {state.failure === null ? null : (
-          <p role="alert" className="csv-review-failure" data-testid="csv-review-failure">
-            {state.failure}
-          </p>
-        )}
-
-        {state.view === null ? (
-          <p className="csv-review-helper" data-testid="csv-review-sample-loading">
-            {state.loading ? CSV_REVIEW_SAMPLE_LOADING : CSV_REVIEW_SAMPLE_MISSING}
-          </p>
-        ) : (
-          <>
-            {state.loading ? (
-              <p className="csv-review-helper" data-testid="csv-review-sample-loading">
-                {CSV_REVIEW_SAMPLE_LOADING}
-              </p>
-            ) : null}
-            {stale ? (
-              <p role="status" className="csv-review-stale" data-testid="csv-review-stale">
-                {CSV_REVIEW_SAMPLE_STALE}
-              </p>
-            ) : null}
-            <EffectiveOptions options={state.view.effectiveOptions} />
-            <SniffDisclosure
-              sniff={state.view.sniff}
-              effectiveOptions={state.view.effectiveOptions}
-            />
-            <section aria-labelledby="csv-review-sample-heading" data-testid="csv-review-sample">
-              <h3 id="csv-review-sample-heading" className="csv-review-heading">
-                {CSV_REVIEW_SAMPLE_HEADING}
-              </h3>
-              {state.view.sampleMismatch ? (
-                <p role="alert" data-testid="csv-review-sample-mismatch">
-                  {CSV_REVIEW_COLUMN_MISMATCH}
-                </p>
-              ) : state.view.sample === null ? (
-                <p className="csv-review-helper" data-testid="csv-review-sample-missing">
-                  {CSV_REVIEW_SAMPLE_MISSING}
-                </p>
-              ) : (
-                <>
-                  <p className="csv-review-helper" data-testid="csv-review-sample-cap">
-                    {csvReviewSampleCap(state.view.sample.rowCap)}
-                  </p>
-                  <p className="csv-review-helper" data-testid="csv-review-sample-scope">
-                    {CSV_REVIEW_SAMPLE_SCOPE}
-                  </p>
-                  {state.view.sample.hasMore ? (
-                    <p className="csv-review-helper" data-testid="csv-review-sample-more">
-                      {CSV_REVIEW_SAMPLE_MORE}
-                    </p>
-                  ) : null}
-                  <div className="csv-review-table-scroll">
-                    <table className="csv-review-table" data-testid="csv-review-sample-table">
-                      <caption className="csv-review-helper">
-                        {CSV_REVIEW_SAMPLE_TABLE_CAPTION}
-                      </caption>
-                      <thead>
-                        <tr>
-                          {state.view.sample.columns.map((column, index) => (
-                            <th key={`${String(index)}:${column.name}`} scope="col">
-                              <span data-testid="csv-review-sample-column-name">{column.name}</span>
-                              <span
-                                className="csv-review-type"
-                                data-testid="csv-review-sample-column-type"
-                                title={CSV_REVIEW_COLUMN_TYPE_TITLE}
-                              >
-                                {column.type ?? ''}
-                              </span>
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {state.view.sample.rows.map((row, rowIndex) => (
-                          // Rows are the engine's own order and the sample is
-                          // bounded, so a positional key is stable here.
-                          <tr key={String(rowIndex)} data-testid="csv-review-sample-row">
-                            {row.map((cell, cellIndex) => (
-                              <td key={String(cellIndex)} data-testid="csv-review-sample-cell">
-                                {cell}
-                              </td>
-                            ))}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
-              )}
-            </section>
-          </>
-        )}
 
         <section aria-labelledby="csv-review-meaning-heading" data-testid="csv-review-meanings">
           <h3 id="csv-review-meaning-heading" className="csv-review-heading">
