@@ -340,14 +340,61 @@ This table is the matrix of record. A runtime dispatch extends the brief's named
 `tests/e2e/{nested-grid,nested-decimal,record-inspector,sql-editor,temporal-display}.spec.ts`) and
 adds §7.2's fixture; it does not restate the matrix in a second place.
 
-### 7.5 Residual — no engine-produced union coverage
+### 7.5 Union coverage — synthetic shape and rendering rules COVERED, engine payloads NOT
 
 `u UNION(a DATE, b TIMESTAMP)` cannot be a Parquet fixture (Parquet has no union type; CLI 1.5.5
 flattens it to `STRUCT(utinyint, date, timestamp)` on round-trip, which `fixtures/parquet/generate.sh`
-records). A real substitute needs a SQL-path test that runs a union-producing statement through the
-browser engine and asserts the rendered value — it is not committed. Until it is, union child-type
-ownership is **specified and shape-tested, not proven**, and no document may describe union parity as
-covered.
+records). The residual this section used to describe — no union coverage at all — is now narrowed, not
+closed. Both halves are stated here so no reader can mistake one for the other.
+
+#### Covered — SYNTHETIC Arrow union shape, and the member-value rendering rules
+
+The coverage is a **synthetic** shape built in-test: a result field whose Arrow type is `Union<…>`
+(`arrowTypeId` 14, children carrying the member types — the shape the probe record §5 case 12
+measured) plus the member's bare payload as the cell value. No fixture and no engine run is involved.
+
+| Where                                                                                                   | What it proves                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/web/src/sql/paged-query.test.ts` — `union member types — SYNTHETIC Arrow union shapes (R-5 §7.5)` | The union label stays truthful (`UNION("a" DATE)`, never rewritten); `unionMemberType`/`resultDisplayType` resolve the live member; **values** are decoded per member type (DATE, TIMESTAMP, TIMESTAMP_S, TIMESTAMP_MS, TIMESTAMP WITH TIME ZONE, TIME, DECIMAL, and a STRUCT member whose own children then decode) with byte-parity against the same value rendered from a scalar cell; a `TIMESTAMP_NS` member stays raw; a two-member union keeps the raw payload; an all-unmapped/empty union has no declared type; a non-union column type is passed through untouched; a payload contradicting its member type renders raw. |
+| `apps/web/src/sql/SqlPanel.union.test.tsx`                                                              | The pane itself renders that way: a single-member synthetic union cell shows the scalar `DATE` text, an undecidable two-member union cell shows the raw payload.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+
+**The rendering rules** (implemented at the SQL result path, `resultDisplayType` + the existing
+`formatCell`), for any union value that renders:
+
+1. **The declared field owns the member type, and the engine narrows.** The probe measured
+   `UNION(a DATE, b TIMESTAMP)` carrying a member-`a` value arriving as the declared `UNION(a DATE)`
+   with the member's bare payload. A **single-member** declared union therefore identifies the live
+   member, and the value renders by that member's **scalar** rules — the same text a scalar cell of the
+   same type renders, never a union-specific fork.
+2. **No tag ⇒ no guess.** A union with **zero or two-plus members** carries no tag in the delivered
+   payload, so no member is chosen: the field's own (union) type is passed through and the cell keeps
+   the raw payload. Selecting a member from the payload's shape would be the inference §3.3/§5.4
+   forbid and could render a plausible-but-wrong instant.
+3. **`TIMESTAMP_NS` inside a union stays raw**, exactly as §3.4 requires everywhere: its declared
+   precision does not survive the Arrow→rows projection.
+4. **An unmapped member is never invented.** `namedChildrenLabel` omits an unmapped child (§5.3), so a
+   union whose members are all unmapped has **no declared type** and renders raw; a payload that
+   contradicts its member type makes the scalar decoder return `null`, so the raw payload stands.
+5. **Depth is inherited, not re-specified.** A nested member (e.g. a STRUCT) becomes the column type for
+   that cell, so its children decode through §3.1's ownership rule — the union adds no second rule at
+   depth.
+
+#### NOT covered — engine-produced union payloads
+
+- **No committed test runs a union-producing statement through the browser engine** and asserts the
+  rendered value. The synthetic cases pin the Arrow shape the engine was _observed_ to deliver; they
+  are not evidence that a live engine union round trip renders correctly. Still unmeasured: the
+  engine's own union narrowing on a multi-member expression, `tableToIPC`/`tableFromIPC` of a union
+  batch, and any union produced by a real query over a real table.
+- **No union column can exist in a fixture**, so there is no e2e or CLI-agreement test for unions and
+  none can be added without a SQL-path harness.
+- **This section says nothing about the grid, nested previews or the Record tree.** Their union
+  behaviour is §3.1/§4's (named-child ownership); the rendering rules above are the SQL result path,
+  and the grid path is unchanged by them.
+
+Until an engine-produced union test exists, no document may describe union parity as covered. Union
+member-type ownership is **specified, shape-tested and render-tested synthetically — still not proven
+against the engine**.
 
 ## 8. Decided vs undecided
 

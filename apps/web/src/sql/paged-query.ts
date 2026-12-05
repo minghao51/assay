@@ -333,6 +333,41 @@ export function resultColumnTypes(batch: QueryBatchLike): (DuckDbType | null)[] 
   return types
 }
 
+/**
+ * The declared type of a union value's **live member**, or `null` when the
+ * delivered union does not decide one (R-5 / WF-O2 contract §7.5).
+ *
+ * The engine narrows a union to the member it actually carries — the R-5 probe
+ * record §5 measured `UNION(a DATE, b TIMESTAMP)` arriving as the declared
+ * `UNION(a DATE)` with the member's bare payload — so a **single-member**
+ * declared union identifies the member type, and the value may render by that
+ * member's scalar rules. A union with zero or two-plus members carries no tag
+ * in the delivered payload (the projection hands over the member value alone),
+ * and choosing a member from the payload's shape would be exactly the guess
+ * §3.3/§5.4 forbid — the answer is `null`, i.e. raw.
+ *
+ * One level only: a member that is itself a union is equally untagged and
+ * stays undecided rather than resolved from an assumption.
+ */
+export function unionMemberType(type: DuckDbType | null): DuckDbType | null {
+  if (type === null || type.kind !== 'union') return null
+  const members = type.fields
+  if (members.length !== 1) return null
+  const member = members[0]?.type ?? null
+  if (member === null || member.kind === 'union') return null
+  return member
+}
+
+/**
+ * The parsed type a SQL result cell renders under: a union's decided live
+ * member type (see `unionMemberType`) when one exists, else the field's own
+ * declared type — unchanged. Never a new label: the member type comes from the
+ * same parsed tree the field declared (§5.4's only authority).
+ */
+export function resultDisplayType(type: DuckDbType | null): DuckDbType | null {
+  return unionMemberType(type) ?? type
+}
+
 /** What the pane shows for one delivered page. */
 export interface PageSummary {
   /** A previous page exists (the pane offers "back"). */

@@ -16,6 +16,7 @@ import {
   composePageQuery,
   resultColumnNames,
   resultColumnTypes,
+  resultDisplayType,
   summarizePage,
 } from './paged-query'
 import type { DuckDbType } from '../schema/parseType'
@@ -433,7 +434,15 @@ export function SqlPanel({ tableId, runRequest, claimRequest }: SqlPanelProps) {
                     <tr key={rowIndex} data-testid="sql-result-row">
                       {row.map((cell, columnIndex) => (
                         <td key={columnIndex} data-testid="sql-result-cell">
-                          {formatCell(cell, undefined, page.columnTypes[columnIndex] ?? null)}
+                          {/* R-5 §7.5: a union column's decided live member type
+                              renders by the scalar rules; an undecided union
+                              (multi/zero member) keeps the field's own type and
+                              therefore the raw payload. */}
+                          {formatCell(
+                            cell,
+                            undefined,
+                            resultDisplayType(page.columnTypes[columnIndex] ?? null),
+                          )}
                         </td>
                       ))}
                     </tr>
