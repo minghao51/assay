@@ -24,6 +24,16 @@
       "description": "Nested structs/lists with nullable inner fields (50 rows)"
     },
     {
+      "name": "r19-dim.parquet",
+      "sha256": "9cceaa9b298ed7db94d3be986a9f1c0dd10eb6bc6349f073830da0e9d3061747",
+      "description": "R-19 12-row dimension (customer_id, region, tier); customer_id 99999 is deliberately absent"
+    },
+    {
+      "name": "r19-orders.parquet",
+      "sha256": "6726893397a97ae71b3b60aecb8a534960285462b3df747b5a94b081a7741a57",
+      "description": "R-19 synthetic fact table: 50,000 deterministic rows; DATE/DECIMAL/STRUCT/LIST/TIMESTAMP/UHUGEINT (Parquet downcasts UHUGEINT to DOUBLE), with three duplicate keys, a broken dimension key, a temporal outlier, a 90%-NULL column, three non-numeric reference strings and one out-of-vocabulary status"
+    },
+    {
       "name": "temporal-infinity.parquet",
       "sha256": "2a16c5da7e460723d4d317ea36893a8352cbe3f0c8a42e8bd9dceeecec09fd0f",
       "description": "DuckDB ±infinity TIMESTAMP sentinels (the int64 extremes) with finite µs negative controls and a TIMESTAMP_NS raw-class column incl. ns infinity (4 rows)"
@@ -37,6 +47,33 @@
       "name": "wide.parquet",
       "sha256": "8a4adbdf7dcbfc56ca4654aa0a9b92d3af4aa053a17f01ce25bb77d3bb6e116c",
       "description": "Multi-row-group (10 x 100), nulls, low-cardinality bucket column"
+    }
+  ],
+  "sidecarFiles": [
+    {
+      "name": "r19-j2-contract.yaml",
+      "sha256": "95fd83b6167322208ac90df9ac9bc3a525182be4e919a268d23896303c7b7966",
+      "description": "R-21/J2 native contract: one scalar rule, amount >= 0, failing only on dataset row 2"
+    },
+    {
+      "name": "r19-j2-dataset.csv",
+      "sha256": "c031c50a384ff7ab22266c25831bb140db85c3f13daa172cf91433fbdd31beb0",
+      "description": "R-21/J2 study dataset A: four rows, one failing scalar rule (negative amount on row 2)"
+    },
+    {
+      "name": "r19-j3-a.csv",
+      "sha256": "b78917770903ba4aeac362216f45ee17313f2373acc9ba082da54ed41ad8c0d1",
+      "description": "R-21/J3 comparison side A: three rows with confirmed key order_id"
+    },
+    {
+      "name": "r19-j3-b.csv",
+      "sha256": "0c7572730f3f16a34ad371874c0a6cc8d796dd40cb40674fa23c7cfad82a2ce2",
+      "description": "R-21/J3 comparison side B: one changed row, one removed row and one added row against side A"
+    },
+    {
+      "name": "r19-orders.jsonl",
+      "sha256": "f4c4755cf6e5130c4402ce469d6c87c4baa62dc64d7485d28d281c33ce5003e5",
+      "description": "R-19 flat JSONL sibling: the first 200 r19-orders rows, generated without a reader dependency"
     }
   ]
 }

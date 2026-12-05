@@ -1,0 +1,6 @@
+format: v1
+name: r19-j2-amount-nonnegative
+version: 1
+columns:
+  - name: amount
+    min: 0

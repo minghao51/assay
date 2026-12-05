@@ -170,6 +170,77 @@ COPY (
       (NULL, NULL, NULL, NULL)
   ) AS t(s, l, m, nulls)
 ) TO 'nested-temporal.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
+
+-- 8. R-19 deterministic synthetic demo/study set (successor queue §15.4).
+--    No unseeded randomness and no wall-clock values: every flaw is a
+--    deterministic expression of the range index. The committed fact table is
+--    a bounded study set, NOT the 1+ GB performance artefact in the demo
+--    scenario (that is generated on demand and never committed).
+--    Injected flaws: order_id collisions at i=5/6, 11/12 and 19/20; a broken
+--    customer_id at the last row; a 2099 temporal outlier one row earlier;
+--    discount_pct NULL for 90% of rows; three non-numeric external_ref values;
+--    one out-of-vocabulary status sentinel.
+CREATE OR REPLACE TEMP VIEW r19_orders AS
+SELECT
+  CASE WHEN i IN (6, 12, 20) THEN i::BIGINT ELSE (i + 1)::BIGINT END AS order_id,
+  CASE WHEN i = 49999 THEN 99999::BIGINT ELSE (1 + (i % 12))::BIGINT END AS customer_id,
+  CASE WHEN i = 49998 THEN DATE '2099-12-31'
+       ELSE DATE '2024-01-01' + (i % 366)::INTEGER END AS order_date,
+  CAST((i % 9000) + 10 AS DECIMAL(12,2)) AS amount,
+  CASE WHEN i = 404 THEN 'pending-review'
+       ELSE ['paid','pending','shipped','cancelled'][(i % 4) + 1] END AS status,
+  CASE WHEN i % 10 = 0 THEN CAST((i % 25) AS DECIMAL(5,2))
+       ELSE NULL END AS discount_pct,
+  CASE WHEN i = 101 THEN 'N/A' WHEN i = 202 THEN 'unknown'
+       WHEN i = 303 THEN 'n/a' ELSE CAST(100000 + i AS VARCHAR) END AS external_ref,
+  {'channel': ['web','api','partner'][(i % 3) + 1],
+   'warehouse': 'wh-' || ((i % 4) + 1)} AS payload,
+  CASE WHEN i % 3 = 0 THEN ['new']
+       WHEN i % 3 = 1 THEN ['new','priority']
+       ELSE ['new','priority','audit'] END AS tags,
+  CAST(i + 1 AS UHUGEINT) * CAST(1000000000000 AS UHUGEINT) AS account_ref,
+  TIMESTAMP '2024-01-01 00:00:00' + (i % 86400)::INTEGER * INTERVAL 1 SECOND AS event_ts
+FROM range(50000) t(i);
+
+COPY (SELECT * FROM r19_orders)
+  TO 'r19-orders.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
+
+-- Flat JSONL sibling: first 200 rows, no reader/extension dependency.
+COPY (SELECT * FROM r19_orders LIMIT 200)
+  TO 'r19-orders.jsonl' (FORMAT JSON);
+
+-- 12-row dimension; customer_id 99999 above deliberately has no match.
+COPY (
+  SELECT i AS customer_id, ['SG','US','DE'][(i % 3) + 1] AS region,
+         ['gold','silver','bronze'][(i % 3) + 1] AS tier
+  FROM range(1, 13) t(i)
+) TO 'r19-dim.parquet' (FORMAT PARQUET, COMPRESSION ZSTD);
+
+-- J2 study pair: dataset A with ONE failing scalar rule (negative amount).
+COPY (
+  SELECT * FROM (VALUES
+    (1, 1, CAST(10.00 AS DECIMAL(12,2)), 'paid'),
+    (2, 2, CAST(-5.00 AS DECIMAL(12,2)), 'paid'),
+    (3, 3, CAST(7.50 AS DECIMAL(12,2)), 'paid'),
+    (4, 4, CAST(12.25 AS DECIMAL(12,2)), 'cancelled')
+  ) AS t(order_id, customer_id, amount, status)
+) TO 'r19-j2-dataset.csv' (HEADER, DELIMITER ',');
+
+-- J3 study pair: confirmed key order_id; one changed and one added row.
+COPY (
+  SELECT * FROM (VALUES
+    (1, 1, CAST(12.00 AS DECIMAL(12,2)), 'paid'),
+    (2, 2, CAST(8.00 AS DECIMAL(12,2)), 'paid'),
+    (3, 3, CAST(5.00 AS DECIMAL(12,2)), 'cancelled')
+  ) AS t(order_id, customer_id, amount, status)
+) TO 'r19-j3-a.csv' (HEADER, DELIMITER ',');
+COPY (
+  SELECT * FROM (VALUES
+    (1, 1, CAST(12.50 AS DECIMAL(12,2)), 'paid'),
+    (3, 3, CAST(5.00 AS DECIMAL(12,2)), 'cancelled'),
+    (4, 4, CAST(9.00 AS DECIMAL(12,2)), 'paid')
+  ) AS t(order_id, customer_id, amount, status)
+) TO 'r19-j3-b.csv' (HEADER, DELIMITER ',');
 SQL
 
 DUCKDB_VERSION="$("$DUCKDB" --version)"
@@ -179,6 +250,18 @@ import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 
 const duckdbVersion = process.env.DUCKDB_VERSION.trim().split(/\s+/)[0]
+
+// J2's contract is a literal, so regeneration is byte-identical. One scalar
+// rule fails on r19-j2-dataset.csv row 2 (amount = -5.00).
+const r19J2Contract = `format: v1
+name: r19-j2-amount-nonnegative
+version: 1
+columns:
+  - name: amount
+    min: 0
+`
+writeFileSync('r19-j2-contract.yaml', r19J2Contract)
+
 const descriptions = {
   'customers.parquet': 'Typed CSV import incl. NULL income value',
   'nested.parquet': 'Nested structs/lists with nullable inner fields (50 rows)',
@@ -190,23 +273,54 @@ const descriptions = {
     'DuckDB ±infinity TIMESTAMP sentinels (the int64 extremes) with finite µs negative controls and a TIMESTAMP_NS raw-class column incl. ns infinity (4 rows)',
   'nested-temporal.parquet':
     'Declared temporal children: STRUCT(t TIMESTAMP, ns TIMESTAMP_NS, tm TIME, d DATE, dec DECIMAL(10,2)), its list-of-struct form, MAP(VARCHAR, TIMESTAMP), and a NULL-child/NULL-container struct (4 rows)',
+  'r19-orders.parquet':
+    'R-19 synthetic fact table: 50,000 deterministic rows; DATE/DECIMAL/STRUCT/LIST/TIMESTAMP/UHUGEINT (Parquet downcasts UHUGEINT to DOUBLE), with three duplicate keys, a broken dimension key, a temporal outlier, a 90%-NULL column, three non-numeric reference strings and one out-of-vocabulary status',
+  'r19-dim.parquet':
+    'R-19 12-row dimension (customer_id, region, tier); customer_id 99999 is deliberately absent',
 }
-const files = Object.entries(descriptions)
-  .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-  .map(([name, description]) => ({
-    name,
-    sha256: createHash('sha256').update(readFileSync(name)).digest('hex'),
-    description,
-  }))
+
+// The bidirectional fixture test compares `files` against every *.parquet on
+// disk, so non-Parquet sidecars get their own checksum array in the SAME
+// manifest rather than being smuggled into `files`.
+const sidecarDescriptions = {
+  'r19-orders.jsonl':
+    'R-19 flat JSONL sibling: the first 200 r19-orders rows, generated without a reader dependency',
+  'r19-j2-dataset.csv':
+    'R-21/J2 study dataset A: four rows, one failing scalar rule (negative amount on row 2)',
+  'r19-j2-contract.yaml':
+    'R-21/J2 native contract: one scalar rule, amount >= 0, failing only on dataset row 2',
+  'r19-j3-a.csv':
+    'R-21/J3 comparison side A: three rows with confirmed key order_id',
+  'r19-j3-b.csv':
+    'R-21/J3 comparison side B: one changed row, one removed row and one added row against side A',
+}
+
+const checksumEntries = (entries) =>
+  Object.entries(entries)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([name, description]) => ({
+      name,
+      sha256: createHash('sha256').update(readFileSync(name)).digest('hex'),
+      description,
+    }))
+const files = checksumEntries(descriptions)
+const sidecarFiles = checksumEntries(sidecarDescriptions)
 
 const manifest = {
   generator: 'fixtures/parquet/generate.sh (ADR 0038)',
   duckdb_version: duckdbVersion,
   policy: 'Small canonical fixtures are committed. Large performance fixtures are generated on demand and never committed. Regeneration changes checksums by design; commit the updated manifest deliberately.',
   files,
+  sidecarFiles,
 }
 writeFileSync('manifest.json', JSON.stringify(manifest, null, 2) + '\n')
-console.log('manifest.json written for', files.length, 'fixtures')
+console.log(
+  'manifest.json written for',
+  files.length,
+  'parquet fixtures and',
+  sidecarFiles.length,
+  'sidecars',
+)
 JS
 
 echo "done: $(ls *.parquet | wc -l) parquet fixtures + manifest.json"
