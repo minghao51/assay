@@ -99,6 +99,14 @@ jobs:
 
       - run: pnpm build
 
+      # R-11: the bundle budgets, checked against the build that was just made.
+      # Deliberately HERE and not inside `pnpm test`: the measurement reads an
+      # existing dist/ and fails safe ("run pnpm build first") rather than
+      # building, so a test-suite step would be red on any machine that had not
+      # built. `measure:bundle` is deterministic for a fixed build (two runs
+      # produced byte-identical raw figures), which is what makes a ratchet safe.
+      - run: pnpm budgets:check
+
       # ar-5's done-when "enforcement" leg — previously manual-only (audit
       # au2-1): proves the publishable tsc artifacts and the CLI bin install
       # and run from packed tarballs under plain node (~8 s locally).

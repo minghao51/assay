@@ -383,15 +383,18 @@ describe('R-11 adopted budgets', () => {
   const bucket = (target, id, raw) => ({ target, id, totals: { raw } })
 
   it('reports every adopted bucket as within when it sits under its limit', () => {
+    // Derived from the adopted ceilings (a ratchet, doc 10 §12): retyping
+    // numbers here would fail every time a budget is deliberately re-based.
+    const under = (id) => BUDGETS.find((budget) => budget.id === id).limit - 1
     const checks = checkBudgets(
       report(
         [
-          bucket('web', 'static-entry', 1_000_000),
-          bucket('web', 'lazy-chunk', 70_000),
-          bucket('desktop', 'host-bundle', 60_000),
-          bucket('desktop', 'webview-script', 3_200_000),
+          bucket('web', 'static-entry', under('static-entry')),
+          bucket('web', 'lazy-chunk', under('lazy-chunk')),
+          bucket('desktop', 'host-bundle', under('host-bundle')),
+          bucket('desktop', 'webview-script', under('webview-script')),
         ],
-        500_000,
+        under('cli-files'),
       ),
     )
     expect(checks.map((check) => check.verdict)).toEqual(Array(5).fill('within'))
@@ -405,15 +408,18 @@ describe('R-11 adopted budgets', () => {
   })
 
   it('treats exactly the limit as within, and one byte over as over', () => {
+    // Read the adopted ceilings rather than retyping them: a re-based budget
+    // (they are a ratchet, see doc 10 §12) must not break this boundary case.
+    const limit = (id) => BUDGETS.find((budget) => budget.id === id).limit
     const atLimit = checkBudgets(
       report(
         [
-          bucket('web', 'static-entry', 1_034_900),
-          bucket('web', 'lazy-chunk', 75_400),
-          bucket('desktop', 'host-bundle', 60_100),
-          bucket('desktop', 'webview-script', 3_235_200),
+          bucket('web', 'static-entry', limit('static-entry')),
+          bucket('web', 'lazy-chunk', limit('lazy-chunk')),
+          bucket('desktop', 'host-bundle', limit('host-bundle')),
+          bucket('desktop', 'webview-script', limit('webview-script')),
         ],
-        510_200,
+        limit('cli-files'),
       ),
     )
     expect(atLimit.every((check) => check.verdict === 'within')).toBe(true)
@@ -421,7 +427,7 @@ describe('R-11 adopted budgets', () => {
     const over = checkBudgets(
       report(
         [
-          bucket('web', 'static-entry', 1_034_901),
+          bucket('web', 'static-entry', limit('static-entry') + 1),
           bucket('web', 'lazy-chunk', 1),
           bucket('desktop', 'host-bundle', 1),
           bucket('desktop', 'webview-script', 1),

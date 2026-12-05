@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Assay — the local-first data workbench (monorepo root)",
+  "description": "Assay \u2014 the local-first data workbench (monorepo root)",
   "license": "AGPL-3.0-or-later",
   "packageManager": "pnpm@11.26.0",
   "engines": {
@@ -30,7 +30,8 @@
     "dev": "pnpm --filter @assay/web dev",
     "changeset": "changeset",
     "version-packages": "changeset version",
-    "collector:build": "node scripts/build-collector.mjs"
+    "collector:build": "node scripts/build-collector.mjs",
+    "budgets:check": "node scripts/measure-bundle.mjs --check"
   },
   "devDependencies": {
     "@assay/telemetry": "workspace:*",

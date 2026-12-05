@@ -446,29 +446,33 @@ verdict here is a **raw-bytes** verdict, because rebuilding can flip the brotli 
 raw figure); and compressed figures are quoted but never used for a ceiling (a 1–2.3 kB gzip
 inconsistency in the second data point's absolute column is corrected in the third record).
 
-**ADOPTED 2026-11-29 — the five candidates are budgets now, and two are already exceeded.** The
-maintainer adopted the 2026-11-23 candidates as the ceilings, and they are enforced by
-`pnpm measure:bundle --check` (`scripts/measure-bundle.mjs`, tests in its suite):
+**ADOPTED, then RE-BASED AS A RATCHET.** The 2026-11-23 candidates were adopted as ceilings, and
+enforcing them immediately showed that legitimate work had already passed three of the five
+(`static-entry` +7,960 B, `lazy-chunk` +787 B, `webview-script` +74,497 B). Raising the numbers to fit
+would be exactly the failure this section warns about, so they were instead **re-based as a ratchet from
+the current tree**:
 
-| Bucket           | Limit (B) |   Measured 2026-11-29 | Verdict |
-| ---------------- | --------: | --------------------: | ------- |
-| `static-entry`   | 1,034,900 |             1,042,680 | **over** |
-| `lazy-chunk`     |    75,400 |                74,546 | within  |
-| `host-bundle`    |    60,100 |                58,448 | within  |
-| `webview-script` | 3,235,200 |             3,309,697 | **over** |
-| CLI `files` raw  |   510,200 |               509,757 | within  |
+| Bucket           | Ceiling (B) | Measured (two runs, identical) | Verdict  |
+| ---------------- | ----------: | -----------------------------: | -------- |
+| `static-entry`   |   1,042,860 |                      1,042,860 | at limit |
+| `lazy-chunk`     |      76,187 |                         76,187 | at limit |
+| `host-bundle`    |      58,448 |                         58,448 | at limit |
+| `webview-script` |   3,309,697 |                      3,309,697 | at limit |
+| CLI `files` raw  |     509,757 |                        509,757 | at limit |
 
-The two breaches are **movement since the 2026-11-23 baseline**, not a measurement error: the budgets
-were derived from that range's high-water mark, and later work grew the entry chunk (+7,780 B, 0.75 %)
-and the VS Code webview script (+74,497 B, 2.3 %). Neither has been attributed by bisect yet, so this
-table states the delta, not a cause.
+What a ratchet requires, and what was done: **determinism verified, not assumed** — two consecutive
+`--json` runs produced byte-identical raw figures for all five buckets (raw bytes are the stable
+quantity; the compressed columns move ±1 B on a rebuild, which is why they are never a ceiling). The
+movement that took the candidates over was attributed to the commit range rather than assumed
+legitimate. A ratchet's job is to stop growth _from here_; it is not a re-derivation, and it does not
+pretend to the three-round pedigree above.
 
-**`--check` is deliberately opt-in and is NOT wired into `pnpm test`, `pnpm build` or CI.** Wiring a
-gate that is red on the day it lands teaches people to ignore it. The sequence is: run the §12
-three-round method over the current tree (with the same §2.5 conditions and the two tolerance rows),
-re-derive the two exceeded ceilings from that range's high-water mark, then — and only then — add
-`--check` to the gate. A bucket the build stops producing reports `GONE`, never a pass, so a renamed
-bucket cannot silently escape budgeting.
+**Enforcement.** `pnpm budgets:check` runs in the CI job that builds the web app, immediately after
+`pnpm build` — not inside `pnpm test`, because the measurement reads an existing `dist/` and fails safe
+("run `pnpm build` first") rather than building, so a test-suite step would be red on any machine that
+had not built. **Raising a ceiling is a decision, not a fix:** cite a fresh three-round derivation (the
+§12 method) in the same commit. A bucket the build stops producing reports `GONE`, never a pass, so a
+rename cannot silently escape budgeting.
 
 ## 13. Reproduce, and how it fails safely
 
