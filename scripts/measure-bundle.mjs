@@ -841,7 +841,8 @@ export function formatReport(report) {
  * measurement which justified it (the three-round method in doc 10 §12), never to make a red run pass.
  * The 2026-12-05 R-7 re-base is the fourth data point in doc 10 §12: a fresh three-round derivation
  * with byte-identical two-run raw figures, doc-only/source commit attribution, and a ratchet set at
- * the newly measured values (the three other buckets unchanged).
+ * the newly measured values (the three other buckets unchanged). The 2026-12-05 R-5 re-base is the
+ * fifth data point: +195 B on `lazy-chunk` only, again with two-run determinism and source attribution.
  */
 export const BUDGETS = [
   {
@@ -852,7 +853,7 @@ export const BUDGETS = [
   },
   {
     id: 'lazy-chunk',
-    limit: 82130,
+    limit: 82325,
     target: 'web',
     read: (report) => bucketRaw(report, 'web', 'lazy-chunk'),
   },

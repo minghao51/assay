@@ -507,6 +507,23 @@ rename cannot silently escape budgeting.
 > a waiver**: `pnpm budgets:check` is expected to read `at limit` for all five buckets from the re-base
 > commit onward, and any future breach still requires a fresh three-round derivation in the same commit.
 
+> **Fifth data point (2026-12-05) — R-5 union slice, another fresh derivation and ratchet re-base.**
+> Three rounds were measured on isolated worktrees at `06ccfc1` (post-R-7 baseline, two consecutive
+> `--json` captures with `pnpm build --force`), at the same tree with the R-5 union patch applied
+> (two captures), then again after a second forced rebuild of that patched tree (third capture). All
+> three captures on a given tree were byte-identical as whole JSON; the only drift across rebuilds is
+> the already-documented ±1 B compressed `spike-artifacts.json`, so the verdict is again a **raw-bytes**
+> verdict. Attribution is by changed source: only `apps/web/src/sql/paged-query.ts` (the member-type
+> decision) and `apps/web/src/sql/SqlPanel.tsx` (the render call site) are product code; the other
+> patched paths are tests, the regenerated dependency manifest and contract prose. Movement: `lazy-chunk`
+> 82,130 → 82,325 B (+195), `static-entry` 1,048,919 B unchanged, and the desktop/CLI buckets unmoved.
+> The ceiling for `lazy-chunk` is therefore re-based **at the newly measured 82,325 B**, the other four
+> unchanged — a ratchet re-base under §12 with a fresh three-round derivation, not a waiver to make a
+> red check pass. The increment is the decided synthetic member-type rule and its render call site in
+> the panel chunk; no new dependency and no engine/wire/projection change. This is the second re-base in
+> two days, which is worth stating plainly: the ratchet stops growth until a change is measured and
+> attributed, but it does not by itself make growth free.
+
 ## 13. Reproduce, and how it fails safely
 
 ```bash
