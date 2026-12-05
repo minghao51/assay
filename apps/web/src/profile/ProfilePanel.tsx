@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react'
 import type {
   EngineCategoricalTopKEntry,
   EngineNumericColumnStats,
+  EngineOverlay,
   EngineProfileColumn,
   EngineTableHandle,
 } from '@assay/engine-duckdb'
@@ -13,10 +14,13 @@ import type { FilterFailureRecovery } from '../grid/filter-failure'
 import { engineClient } from '../lib/engine'
 import { runGuarded } from '../sql/guarded-run'
 import { RunGuard } from '../sql/run-guard'
+import { loadCurrentViewProfile } from './current-view-profile'
 import { formatStat, quantileStripLabel, topKChartLabel } from './format-stats'
 import { quantileStrip } from './quantile-strip'
-import type { ProfileData, ProfileState } from './profile-state'
+import type { ProfileData, ProfileRunRequest, ProfileState, ProfileStamp } from './profile-state'
 import { reduceProfileState } from './profile-state'
+import type { ProfileShownView, ProfileView } from './view-copy'
+import { profileLabelCopy } from './view-copy'
 import { scaleTopKBars } from './topk-bars'
 
 /**
@@ -67,10 +71,12 @@ interface ProfilePanelProps {
   /** Handle of the currently opened table (re-opens invalidate in-flight runs). */
   readonly handle: EngineTableHandle
   /**
-   * R-16 (ug-10): active history entries — `activeOps(history).length`, a
+   * R-7 (was R-16): active history entries — `activeOps(history).length`, a
    * count of staged operations, NOT a net-difference measure. A
    * cast-then-revert or delete-then-restore is legitimately > 0, which is why
-   * the copy below says "not reflected here" and never "differs".
+   * the copy never says "differs". It drives three things now: whether a
+   * current-view run needs the overlay at all, whether the other view is worth
+   * offering, and the note's staged count.
    */
   readonly stagedCount: number
   /**
@@ -111,28 +117,31 @@ interface ProfilePanelProps {
   readonly filterPending: boolean
   /** Clear both slots (another profile run; App also clears on click/undo/new data). */
   readonly onClearFilterFeedback: () => void
+  /**
+   * R-7: the **active overlay snapshot** — read synchronously at run time (the
+   * same posture the export path takes), so a run profiles the overlay the grid
+   * is showing, not one captured on an earlier render. `current` is `null`
+   * before a table is ready; a current-view run then falls back to the
+   * file-as-opened statistics and says so.
+   */
+  readonly overlayRef: { readonly current: EngineOverlay | null }
 }
 
 /**
- * R-16 standing hint — byte-exact copy, rendered in every expanded profile
- * state. The profile reads the opened file only: `profile(handle)` has no
- * overlay parameter, and refreshing could not include staged edits, so the
- * panel never claims staleness and never offers a refresh-for-edits control.
+ * R-7 (ADR 0012 amendment 2026-12-05): the copy that keeps the panel honest
+ * about which view the numbers belong to lives in `view-copy.ts` — the label
+ * follows the run's stamp, the staged-count sentence follows the live history,
+ * and the overlay-unavailable fallback is disclosed rather than hidden.
  */
-const STANDING_HINT = 'Statistics describe the file as opened — staged changes are not included.'
-
-/**
- * R-16 staged-changes note — byte-exact copy with singular/plural grammar.
- * `count` is the active-history entry count (see `stagedCount`).
- */
-function stagedChangesNote(count: number): string {
-  const noun = count === 1 ? 'staged change is' : 'staged changes are'
-  return `${String(count)} ${noun} not reflected here — the grid uses the edited view. Validation must be run explicitly against the edited view.`
-}
 
 function errorMessage(error: unknown): string {
   // UG-30: one framed, single-line message per failed profile run.
   return engineErrorMessage('profile', error)
+}
+
+/** The opposite view (`current` ⇄ `opened`). */
+function otherView(view: ProfileView): ProfileView {
+  return view === 'current' ? 'opened' : 'current'
 }
 
 /** Numeric stat rows in display order: label, value, per-stat test id. */
@@ -392,6 +401,34 @@ function ProfileColumnView({
   )
 }
 
+/**
+ * The other view's trigger: its accessible name states the view the click will
+ * describe, so the control can never be mistaken for a "refresh these numbers"
+ * affordance (R-16's rule, kept by R-7).
+ */
+function OtherViewButton({
+  view,
+  onRun,
+}: {
+  view: ProfileView
+  onRun: (view: ProfileView) => void
+}) {
+  return (
+    <button
+      type="button"
+      className="profile-run"
+      data-testid="profile-run-other"
+      onClick={() => {
+        onRun(view)
+      }}
+    >
+      {view === 'opened'
+        ? 'Compute for the file as opened'
+        : 'Compute for the current dataset view'}
+    </button>
+  )
+}
+
 function ProfileTable({
   profile,
   filterPending,
@@ -445,10 +482,17 @@ export function ProfilePanel({
   onFilterRecover,
   filterPending,
   onClearFilterFeedback,
+  overlayRef,
 }: ProfilePanelProps) {
   const telemetry = useTelemetry()
   const [open, setOpen] = useState(false)
   const [state, setState] = useState<ProfileState>({ kind: 'idle' })
+  /**
+   * The view the next run describes. R-7/ADR 0012: the **current (edited)
+   * dataset view** is the default, because that is the view the user is
+   * working on; the file as opened stays one click away and is always named.
+   */
+  const [selection, setSelection] = useState<ProfileView>('current')
   const guard = useRef(new RunGuard())
   const lastTableId = useRef<string | null>(null)
   const startedAtRef = useRef<number | null>(null)
@@ -472,17 +516,58 @@ export function ProfilePanel({
     setState({ kind: 'idle' })
   }, [handle.id])
 
-  const runProfile = (): void => {
+  /**
+   * Run one profile for the requested view (R-7).
+   *
+   * The view decision is made **once, at run time** and frozen into the
+   * result's stamp, so an edit staged afterwards cannot relabel numbers that
+   * describe an earlier state (and nothing recomputes on its own):
+   *
+   * - `opened` → the engine's base `profile(handle)` op, byte-identical to the
+   *   pre-R-7 request.
+   * - `current` with staged operations → the composed effective relation, read
+   *   through the existing `engine/query` op on the query lane (the engine's
+   *   own composers; see `current-view-profile.ts`). The overlay is read from
+   *   the synchronous ref *here*, so the run profiles the view the grid shows.
+   * - `current` with no staged operations → the current view *is* the file, so
+   *   the base op runs; sending an empty overlay through the composer would
+   *   spend a scan to prove an identity.
+   * - `current` with no overlay available (fail soft) → the base op runs and
+   *   the stamp records the fallback, which the label/note disclose. The panel
+   *   never shows nothing and never shows base numbers under a current label.
+   */
+  const runProfile = (view: ProfileView): void => {
     if (state.kind === 'running') return
     // ug-16: another profile run clears the click-to-act feedback (design §4.2).
     onClearFilterFeedback()
     startedAtRef.current = Date.now()
-    setState(reduceProfileState(state, { type: 'started' }))
-    runGuarded(guard.current, engineClient.profile(handle), {
+    setSelection(view)
+    const overlay = overlayRef.current
+    // The overlay is only *needed* when operations are staged: with none, the
+    // current view IS the file, so the base op answers the same question.
+    const needsOverlay = view === 'current' && stagedCount > 0
+    const useOverlay = needsOverlay && overlay !== null
+    const fellBackToOpened = needsOverlay && overlay === null
+    const request: ProfileRunRequest = { view, stagedCount }
+    const stamp: ProfileStamp = {
+      // A fallback describes the file; otherwise the stamp names the view the
+      // run was asked for (with no staged operations those views are equal).
+      view: fellBackToOpened ? 'opened' : view,
+      stagedCount,
+      fellBackToOpened,
+    }
+    setState(reduceProfileState(state, { type: 'started', request }))
+    const run =
+      useOverlay && overlay !== null
+        ? loadCurrentViewProfile(handle, overlay, (sql) =>
+            engineClient.query(sql).then((result) => result.batch),
+          )
+        : engineClient.profile(handle)
+    runGuarded(guard.current, run, {
       onResult: (profile) => {
-        setState((current) => reduceProfileState(current, { type: 'succeeded', profile }))
+        setState((current) => reduceProfileState(current, { type: 'succeeded', profile, stamp }))
         // `profile_run` (design §2/Appendix C): column-count/duration buckets
-        // and outcome only — no column names or statistics (ADR 0025).
+        // and outcome only — no column names, statistics or view (ADR 0025).
         telemetry.emit('profile_run', {
           column_count_bucket: bucketColumnCount(profile.columns.length),
           duration_bucket: durationSince(startedAtRef.current ?? Date.now()),
@@ -491,7 +576,11 @@ export function ProfilePanel({
       },
       onError: (cause: unknown) => {
         setState((current) =>
-          reduceProfileState(current, { type: 'failed', message: errorMessage(cause) }),
+          reduceProfileState(current, {
+            type: 'failed',
+            message: errorMessage(cause),
+            request,
+          }),
         )
         telemetry.emit('profile_run', {
           column_count_bucket: 'zero',
@@ -501,6 +590,22 @@ export function ProfilePanel({
       },
     })
   }
+
+  /**
+   * The one labeling contract (R-7): `shown` is the stamp of the numbers on
+   * screen (never live history); `selection` is what the next run would
+   * describe. Both sentences are plain text (ADR 0025: no values, no names).
+   */
+  const shown: ProfileShownView | null = state.kind === 'done' ? state.stamp : null
+  const labelCopy = profileLabelCopy({ shown, next: selection, stagedCount })
+  /**
+   * The other view is reachable exactly when the two views can differ — i.e.
+   * while staged operations are active. With none, the current view *is* the
+   * file, so a second control would be a duplicate, not a distinction.
+   */
+  const described: ProfileView = shown === null ? selection : shown.view
+  const canChooseView = stagedCount > 0
+  const alternateView: ProfileView | null = canChooseView ? otherView(described) : null
 
   return (
     <section
@@ -537,16 +642,18 @@ export function ProfilePanel({
           role="region"
           aria-label="Column profile results"
         >
-          {/* R-16: the standing hint is state-independent — it is the one
-              sentence that stays true in idle, running, error and results.
-              The staged note is additive and disappears at zero active ops
-              (undo back to 0), while the hint remains. */}
+          {/* R-7: one labeling contract, state-independent. The label names
+              the view the numbers on screen describe (or the view the next run
+              will describe, while there are none); the note states the staged
+              changes relative to those numbers and discloses an
+              overlay-unavailable fallback. Never both at once, never a
+              freshness/staleness claim, never a refresh-for-edits control. */}
           <p className="profile-standing-hint" data-testid="profile-standing-hint">
-            {STANDING_HINT}
+            {labelCopy.label}
           </p>
-          {stagedCount > 0 && (
+          {labelCopy.note !== null && (
             <p className="profile-staged-note" data-testid="profile-staged-note">
-              {stagedChangesNote(stagedCount)}
+              {labelCopy.note}
             </p>
           )}
           {/* ug-16 click-to-act feedback. Both slots are additive: they never
@@ -614,17 +721,23 @@ export function ProfilePanel({
                 type="button"
                 className="profile-run"
                 data-testid="profile-run"
-                onClick={runProfile}
+                onClick={() => {
+                  runProfile(selection)
+                }}
               >
                 Compute profile
               </button>
+              {/* The other view, offered only while it can differ (staged ops). */}
+              {alternateView !== null && (
+                <OtherViewButton view={alternateView} onRun={runProfile} />
+              )}
             </>
           )}
           {state.kind === 'running' && (
             <p className="profile-running" role="status" data-testid="profile-running">
               Profiling table <code>{handle.id}</code>… the profile may be queued behind an
-              in-flight engine operation and scans the whole file — this can take seconds on large
-              tables.
+              in-flight engine operation and scans the whole dataset view — this can take seconds on
+              large tables.
             </p>
           )}
           {state.kind === 'error' && (
@@ -636,19 +749,28 @@ export function ProfilePanel({
                 type="button"
                 className="profile-run"
                 data-testid="profile-retry"
-                onClick={runProfile}
+                onClick={() => {
+                  runProfile(state.request.view)
+                }}
               >
                 Retry
               </button>
             </>
           )}
           {state.kind === 'done' && (
-            <ProfileTable
-              profile={state.profile}
-              filterPending={filterPending}
-              onFilterValue={onFilterValue}
-              onFilterNull={onFilterNull}
-            />
+            <>
+              <ProfileTable
+                profile={state.profile}
+                filterPending={filterPending}
+                onFilterValue={onFilterValue}
+                onFilterNull={onFilterNull}
+              />
+              {/* The other view stays reachable from the results, labelled by
+                  the view it will describe. */}
+              {alternateView !== null && (
+                <OtherViewButton view={alternateView} onRun={runProfile} />
+              )}
+            </>
           )}
         </div>
       )}

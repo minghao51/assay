@@ -7,24 +7,28 @@ import { App } from './App'
 import type { ArrowTableLike } from './grid/provider'
 
 /**
- * R-16 (ug-10) wiring pins through the REAL App composition root with only the
+ * R-16/R-7 wiring pins through the REAL App composition root with only the
  * picker/engine boundaries faked (the `App.column-ops` posture). The real
  * `ProfilePanel` is loaded through `preloadBottomPanels`, so these tests prove
- * the `stagedCount` prop is actually wired — not just that the panel accepts
- * one:
+ * the `stagedCount` **and `overlayRef`** props are actually wired — not just
+ * that the panel accepts them:
  *
- * 1. staging a rename through the real editing path makes the singular note
- *    appear, panel Undo removes it, and the idle `profile-table-id` element
- *    survives throughout;
+ * 1. staging a rename through the real editing path makes the singular staged
+ *    sentence appear (and it says the edit *will be included*, because the
+ *    default subject is the current dataset view), panel Undo removes it, and
+ *    the idle `profile-table-id` element survives throughout;
  * 2. with results displayed, staging an edit neither flips the panel out of
- *    `done` nor issues another `engine/profile` request — the panel only adds
- *    the note (no stale banner, no auto-recompute).
+ *    `done` nor issues another engine request — the label keeps naming the view
+ *    the numbers describe and the note says those staged changes are not in
+ *    them (no stale banner, no auto-recompute, no edit-aware refresh control).
  *
  * Copy is byte-pinned as literals, never imported from the component.
  */
 
-const NOTE_ONE =
-  '1 staged change is not reflected here — the grid uses the edited view. Validation must be run explicitly against the edited view.'
+/** The staged sentence while the current view is the run's subject. */
+const PENDING_ONE = '1 staged change will be included in these statistics.'
+/** The staged sentence once the numbers on screen predate the staged edit. */
+const EXCLUDED_ONE = '1 staged change is not included in these statistics.'
 
 const FAKE_HANDLE: EngineTableHandle = { kind: 'table', id: 't1' }
 
@@ -138,21 +142,24 @@ async function renameCountry(to: string): Promise<void> {
   })
 }
 
-describe('R-16 — App wiring (real edit history → profile panel)', () => {
-  it('shows the singular note after a staged edit, removes it on undo, and keeps the idle table id', async () => {
+describe('R-16/R-7 — App wiring (real edit history → profile panel)', () => {
+  it('shows the singular staged sentence after an edit, removes it on undo, and keeps the idle table id', async () => {
     await openFixture()
     expandProfile()
 
-    // Idle, zero ops: the standing hint is present, the note is not.
+    // Idle, zero ops: the label names the view the next run describes (the
+    // current dataset view — the R-7 default); no staged sentence exists.
     expect(screen.getByTestId('profile-table-id').textContent).toBe(FAKE_HANDLE.id)
     expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics describe the file as opened — staged changes are not included.',
+      'Statistics will describe the current dataset view.',
     )
     expect(screen.queryByTestId('profile-staged-note')).toBeNull()
 
     await renameCountry('nation')
 
-    expect(screen.getByTestId('profile-staged-note').textContent).toBe(NOTE_ONE)
+    // The staged edit is now part of the current view, so the sentence says it
+    // will be included in the numbers rather than that it is missing from them.
+    expect(screen.getByTestId('profile-staged-note').textContent).toBe(PENDING_ONE)
     // The idle body (and its e2e-read element) is not displaced by the copy.
     expect(screen.getByTestId('profile-table-id').textContent).toBe(FAKE_HANDLE.id)
 
@@ -162,7 +169,7 @@ describe('R-16 — App wiring (real edit history → profile panel)', () => {
 
     expect(screen.queryByTestId('profile-staged-note')).toBeNull()
     expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics describe the file as opened — staged changes are not included.',
+      'Statistics will describe the current dataset view.',
     )
     expect(screen.getByTestId('profile-table-id').textContent).toBe(FAKE_HANDLE.id)
   })
@@ -181,11 +188,15 @@ describe('R-16 — App wiring (real edit history → profile panel)', () => {
     await renameCountry('nation')
 
     // No auto-recompute: results stay displayed, the request count is unchanged,
-    // and the panel simply adds the honest note.
+    // the label still names the view those numbers describe, and the note says
+    // the newly staged entry is not in them.
     expect(h.profile).toHaveBeenCalledTimes(1)
     expect(screen.getByTestId('profile-section').getAttribute('data-state')).toBe('done')
     expect(screen.getByTestId('profile-rowcount').textContent).toContain('1')
-    expect(screen.getByTestId('profile-staged-note').textContent).toBe(NOTE_ONE)
+    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
+      'Statistics describe the current dataset view.',
+    )
+    expect(screen.getByTestId('profile-staged-note').textContent).toBe(EXCLUDED_ONE)
     expect(screen.queryByRole('button', { name: /re-?run/i })).toBeNull()
     expect(screen.getByTestId('profile-panel').textContent).not.toMatch(/stale/i)
   })

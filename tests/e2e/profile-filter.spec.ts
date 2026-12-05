@@ -16,8 +16,10 @@ import { renameColumn } from './support/grid'
  *    renamed-column refusal renders, no chip is created and the grid stays
  *    unfiltered (no silent remap; design 20261030-ug16-renamed-column-design).
  *
- * Copy is byte-pinned (em dash U+2014, straight quotes). The profile itself is
- * base-derived (R-16) and stays untouched; `profile(handle)` is unchanged.
+ * Copy is byte-pinned (em dash U+2014, straight quotes). R-7 (ADR 0012
+ * amendment) changed only which view the panel names: the run here happens while
+ * nothing is staged, so the numbers describe the current dataset view, and an
+ * edit staged afterwards is reported as not included in them.
  */
 
 const CUSTOMERS_FIXTURE = path.join(process.cwd(), 'fixtures', 'parquet', 'customers.parquet')
@@ -92,15 +94,15 @@ test('a base-derived click on a renamed column refuses byte-exactly and applies 
   const refusal = page.getByTestId('profile-filter-refusal')
   await expect(refusal).toHaveAttribute('role', 'status')
   await expect(refusal).toHaveText(RENAMED)
-  // No filter applied, no chip, grid unchanged — and the R-16 hint/note and
+  // No filter applied, no chip, grid unchanged — and the R-7 label/note and
   // the idle table-id element survive.
   await expect(page.getByTestId('filter-chip')).toHaveCount(0)
   await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
   await expect(page.getByTestId('profile-standing-hint')).toHaveText(
-    'Statistics describe the file as opened — staged changes are not included.',
+    'Statistics describe the current dataset view.',
   )
   await expect(page.getByTestId('profile-staged-note')).toHaveText(
-    '1 staged change is not reflected here — the grid uses the edited view. Validation must be run explicitly against the edited view.',
+    '1 staged change is not included in these statistics.',
   )
   await expect(page.getByTestId('profile-section')).not.toContainText('customers.parquet')
 })

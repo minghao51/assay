@@ -2817,10 +2817,15 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
                       {panelModules === null ? null : (
                         <panelModules.ProfilePanel
                           handle={phase.handle}
-                          // R-16 (ug-10): active history entries (not a net
-                          // difference) — the panel labels staged changes as
-                          // not reflected in these base-view statistics.
+                          // R-7 (ADR 0012 amendment): active history entries
+                          // (an entry count, not a net difference) — the panel
+                          // decides which view a run describes from it and
+                          // states the staged count relative to the numbers.
                           stagedCount={activeOps(history).length}
+                          // R-7: the ACTIVE overlay snapshot, read at run time,
+                          // so a current-view profile describes the view the
+                          // grid is showing (the export path's posture).
+                          overlayRef={overlayRef}
                           // ug-16: base-derived statistic clicks go through
                           // the resolve-then-compile bridge above.
                           onFilterValue={(column, value) => {

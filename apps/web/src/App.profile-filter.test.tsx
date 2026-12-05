@@ -395,12 +395,14 @@ describe('ug-16 — base-derived stats refuse rather than remap', () => {
     const refusal = screen.getByTestId('profile-filter-refusal')
     expect(refusal.getAttribute('role')).toBe('status')
     expect(refusal.textContent).toBe(RENAMED)
-    // R-16 pins survive alongside the refusal.
+    // R-7 labeling pins survive alongside the refusal: the numbers on screen
+    // were computed before the rename, so they still describe the current
+    // dataset view as it was then, and the note says the rename is not in them.
     expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics describe the file as opened — staged changes are not included.',
+      'Statistics describe the current dataset view.',
     )
     expect(screen.getByTestId('profile-staged-note').textContent).toBe(
-      '1 staged change is not reflected here — the grid uses the edited view. Validation must be run explicitly against the edited view.',
+      '1 staged change is not included in these statistics.',
     )
     vi.restoreAllMocks()
   })

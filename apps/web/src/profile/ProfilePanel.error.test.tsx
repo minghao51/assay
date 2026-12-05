@@ -22,6 +22,9 @@ const FILTER_PROPS = {
   filterError: null,
   filterPending: false,
   onClearFilterFeedback: () => undefined,
+  // R-7: no active overlay snapshot in these unit renders (the base op path);
+  // the current-view path is pinned in ProfilePanel.view.test.tsx.
+  overlayRef: { current: null },
 } as const
 
 const HANDLE: EngineTableHandle = { kind: 'table', id: 't1' }

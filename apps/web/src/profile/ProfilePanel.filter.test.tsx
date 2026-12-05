@@ -77,6 +77,9 @@ const NOOP_PROPS = {
   filterError: null,
   filterPending: false,
   onClearFilterFeedback: () => undefined,
+  // R-7: no active overlay snapshot in these unit renders (the base op path);
+  // the current-view path is pinned in ProfilePanel.view.test.tsx.
+  overlayRef: { current: null },
 } as const
 
 type Props = Partial<ComponentProps<typeof ProfilePanel>>
@@ -213,13 +216,14 @@ describe('ug-16 — refusal and engine-rejection slots', () => {
     expect(refusal.textContent).toBe(RENAMED)
     expect(refusal.textContent).not.toMatch(/\r|\n/)
     expect(refusal.textContent).not.toContain('1 staged change')
-    // Additive: the R-16 hint/note and the idle element's results-time body
-    // survive, and the refusal sits inside the panel region.
+    // Additive: the R-7 label/note and the results-time body survive, and the
+    // refusal sits inside the panel region. This render has no overlay snapshot,
+    // so the run failed soft and the copy says the file as opened (R-7).
     expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics describe the file as opened — staged changes are not included.',
+      'Statistics describe the file as opened.',
     )
     expect(screen.getByTestId('profile-staged-note').textContent).toBe(
-      '1 staged change is not reflected here — the grid uses the edited view. Validation must be run explicitly against the edited view.',
+      'The current dataset view could not be profiled, so these statistics describe the file as opened. 1 staged change is not included in these statistics.',
     )
     expect(screen.getByTestId('profile-panel').contains(refusal)).toBe(true)
     expect(screen.getByTestId('profile-rowcount-value').textContent).toBe('5')
@@ -231,8 +235,9 @@ describe('ug-16 — refusal and engine-rejection slots', () => {
 
     expect(screen.getByTestId('profile-table-id').textContent).toBe(HANDLE.id)
     expect(screen.getByTestId('profile-filter-refusal').textContent).toBe(RENAMED)
+    // No run has happened, so the label names the view the next run describes.
     expect(screen.getByTestId('profile-standing-hint').textContent).toBe(
-      'Statistics describe the file as opened — staged changes are not included.',
+      'Statistics will describe the current dataset view.',
     )
   })
 

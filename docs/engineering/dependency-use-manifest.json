@@ -582,7 +582,7 @@
         "node": ">=20"
       },
       "peerDependencies": null,
-      "useSiteCount": 74,
+      "useSiteCount": 75,
       "useSites": [
         {
           "file": ".github/workflows/ci.yml",
@@ -3040,7 +3040,7 @@
       "workspaceTarget": "packages/domain",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 84,
+      "useSiteCount": 90,
       "useSites": [
         {
           "file": "apps/web/src/App.section-summaries.test.tsx",
@@ -3120,7 +3120,7 @@
       "workspaceTarget": "packages/engine-duckdb",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 91,
+      "useSiteCount": 98,
       "useSites": [
         {
           "file": "apps/web/src/App.column-ops.test.tsx",
@@ -3376,7 +3376,7 @@
         },
         {
           "file": "apps/web/src/profile/ProfilePanel.tsx",
-          "line": 10,
+          "line": 11,
           "via": "import",
           "symbols": ["bucketColumnCount"]
         },
@@ -3553,7 +3553,7 @@
         "react": "^18.0.0 || ^19.0.0",
         "react-dom": "^18.0.0 || ^19.0.0"
       },
-      "useSiteCount": 76,
+      "useSiteCount": 77,
       "useSites": [
         {
           "file": "apps/web/src/App.column-ops.test.tsx",
@@ -4016,7 +4016,7 @@
         "@vitest/coverage-istanbul": "4.1.11",
         "@vitest/ui": "4.1.11"
       },
-      "useSiteCount": 145,
+      "useSiteCount": 148,
       "useSites": [
         {
           "file": "apps/web/src/App.column-ops.test.tsx",
