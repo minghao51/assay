@@ -1,5 +1,10 @@
 # Project Handoff — Assay
 
+**Latest pickup — read [2026-12-05 next agent](handoff/20261205-next-agent.md) first.** It carries the
+findings closed after this section was written (panel action reachability, focus/contrast, R-5 temporal
+parity, R-11 budget adoption), the two open R-5 residuals, the ordered remaining queue, and the
+environment/process traps that cost time. The dated narrative below is retained as history.
+
 **Current state / next action (2026-11-21).** The post-R1 runtime wave is fully closed — **EW-02I**,
 **R2**, **U5**, **EW-03I-a**, **TB-1**, **EW-03I-b**, **EW-04I**, **TB-2**, **ENG-1** (ADR 0049
 option-C amendment) and **D3-1** — with **ADR 0049/0050/0051 Accepted**; authoritative closures are
