@@ -1362,7 +1362,7 @@ export function DataGrid({
                                 <select
                                   className="grid-editor-input"
                                   data-testid="grid-editor-boolean"
-                                  aria-label={`Edit ${column.name} on row ${String(item.index)}`}
+                                  aria-label={`Edit ${column.name} on row ${String(item.index + 1)}`}
                                   autoFocus
                                   value={editing.draft === '' ? '' : editing.draft}
                                   onChange={(event) => {
@@ -1417,7 +1417,7 @@ export function DataGrid({
                                 <input
                                   className="grid-editor-input"
                                   data-testid="grid-editor-input"
-                                  aria-label={`Edit ${column.name} on row ${String(item.index)}`}
+                                  aria-label={`Edit ${column.name} on row ${String(item.index + 1)}`}
                                   autoFocus
                                   spellCheck={false}
                                   autoComplete="off"

@@ -406,7 +406,7 @@ describe('WF-06 — clean session: choose, prepare, adopt once', () => {
       expect(screen.queryByTestId('record-inspector')).toBeNull()
     })
     expect(screen.getByTestId('record-hint').textContent).toBe(
-      'Select a row to inspect it here — press Enter or double-click a row.',
+      'Select a row to inspect it here — press Enter from row focus; in an editable cell, Enter opens the editor.',
     )
     expect(liveColumns()).toEqual(COLUMNS_B)
     // Exactly one completed open announcement for the adopted dataset.

@@ -151,6 +151,15 @@ describe('WF-06 DataGrid — text/number/temporal editor reporting', () => {
     expect(reports).toHaveLength(1)
   })
 
+  it('labels the editor with the 1-based row number shown in the gutter', () => {
+    mount()
+    fireEvent.doubleClick(cellEl(2))
+    expect(screen.getByTestId('grid-row-number').textContent).toBe('1')
+    expect(screen.getByTestId('grid-editor-input').getAttribute('aria-label')).toBe(
+      'Edit label on row 1',
+    )
+  })
+
   it('reports open+invalid when the commit is refused, and the editor stays open', () => {
     const { ref, reports } = mount()
     fireEvent.doubleClick(cellEl(0))

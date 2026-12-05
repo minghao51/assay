@@ -102,7 +102,7 @@ export const SECTION_PURPOSES = {
 
 /** ug-13 / R-14: the Record dock's closed-state hint (value-free, ADR 0025). */
 export const RECORD_CLOSED_HINT =
-  'Select a row to inspect it here — press Enter or double-click a row.'
+  'Select a row to inspect it here — press Enter from row focus; in an editable cell, Enter opens the editor.'
 
 /** Expand one shell-managed section (idempotent, task-aware). */
 export async function openSection(page: Page, id: string, task?: WorkbenchTask): Promise<void> {

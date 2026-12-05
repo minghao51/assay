@@ -4,7 +4,7 @@ import path from 'node:path'
 import { expect, test } from './support/fixture'
 import type { Page } from '@playwright/test'
 import { openFixture } from './support/fixtures'
-import { row, waitForReadyRow } from './support/grid'
+import { cell, row, waitForReadyRow } from './support/grid'
 
 /**
  * ux-a3 — the record inspector's keyboard opening loop, on the BUILT output in
@@ -43,6 +43,35 @@ test.beforeEach(async ({ page }) => {
 async function activeTag(page: Page): Promise<string | null> {
   return page.evaluate(() => document.activeElement?.tagName ?? null)
 }
+
+test('Enter inspects from row focus but edits from cell focus', async ({ page }) => {
+  await openFixture(page, FIXTURE)
+  await waitForReadyRow(page, 0)
+
+  await expect(page.getByTestId('record-hint')).toHaveText(
+    'Select a row to inspect it here — press Enter from row focus; in an editable cell, Enter opens the editor.',
+  )
+
+  const target = row(page, 0)
+  await target.focus()
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('record-inspector')).toBeVisible()
+  await expect(page.getByTestId('record-title-row')).toHaveText('1')
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('record-inspector')).toHaveCount(0)
+
+  const income = cell(page, 0, 2)
+  await income.focus()
+  await expect(income).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.getByTestId('grid-cell-editor')).toBeVisible()
+  await expect(page.getByTestId('record-inspector')).toHaveCount(0)
+  await expect(page.getByTestId('grid-editor-input')).toHaveAttribute(
+    'aria-label',
+    'Edit income on row 1',
+  )
+  await page.keyboard.press('Escape')
+})
 
 for (const scheme of ['light', 'dark'] as const) {
   test(`[${scheme}] Enter on a focused grid row moves focus into the inspector; Escape returns it to the row`, async ({

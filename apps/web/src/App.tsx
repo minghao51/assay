@@ -1154,13 +1154,12 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
    * work, and re-reads the live ref at event time; drafts/no-ops/undo-to-zero
    * stay clean with no custom modal and no persistence.
    */
-  const disposeRequested = useRef(false)
   /** Guards `app_boot` against React StrictMode's double mount effect. */
   const appBootEmittedRef = useRef(false)
   useEffect(() => {
     const disposeOnTerminalPageHide = (event: PageTransitionEvent): void => {
-      if (event.persisted || disposeRequested.current) return
-      disposeRequested.current = true
+      if (event.persisted) return
+      window.onpagehide = null
       void engineClient.dispose()
     }
     window.onpagehide = disposeOnTerminalPageHide
@@ -2966,7 +2965,8 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
                    */}
                   {recordRequest === null && (
                     <p className="record-closed-hint" data-testid="record-hint">
-                      Select a row to inspect it here — press Enter or double-click a row.
+                      Select a row to inspect it here — press Enter from row focus; in an editable
+                      cell, Enter opens the editor.
                     </p>
                   )}
                   <MemoRecordInspector

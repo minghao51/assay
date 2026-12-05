@@ -155,7 +155,8 @@ const MANAGED_SECTIONS = [
 ] as const
 
 /** The dock's closed-state hint (spec §2 R-14, verbatim). */
-const RECORD_CLOSED_HINT = 'Select a row to inspect it here — press Enter or double-click a row.'
+const RECORD_CLOSED_HINT =
+  'Select a row to inspect it here — press Enter from row focus; in an editable cell, Enter opens the editor.'
 
 beforeEach(() => {
   h.rows = [{ index: 0, key: 'row-0', start: 0, size: 28 }]

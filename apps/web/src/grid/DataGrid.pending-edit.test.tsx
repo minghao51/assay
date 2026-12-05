@@ -214,7 +214,7 @@ describe('DataGrid loading-row edit gesture (ug-19)', () => {
     // The editor opened on the CAPTURED row/column with the ready cell's draft.
     const input = screen.getByTestId('grid-editor-input')
     expect((input as HTMLInputElement).value).toBe('name-1')
-    expect(input.getAttribute('aria-label')).toBe('Edit name on row 1')
+    expect(input.getAttribute('aria-label')).toBe('Edit name on row 2')
     expect(screen.queryByTestId('grid-edit-error')).toBeNull()
   })
 
@@ -265,7 +265,7 @@ describe('DataGrid loading-row edit gesture (ug-19)', () => {
       model.setSlot(2, readyRow(2))
     })
     expect(screen.getByTestId('grid-editor-input').getAttribute('aria-label')).toBe(
-      'Edit name on row 2',
+      'Edit name on row 3',
     )
   })
 
