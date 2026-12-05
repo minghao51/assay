@@ -839,17 +839,20 @@ export function formatReport(report) {
  *
  * Raising a limit is a decision, not a fix: move the number in the same commit that records the
  * measurement which justified it (the three-round method in doc 10 §12), never to make a red run pass.
+ * The 2026-12-05 R-7 re-base is the fourth data point in doc 10 §12: a fresh three-round derivation
+ * with byte-identical two-run raw figures, doc-only/source commit attribution, and a ratchet set at
+ * the newly measured values (the three other buckets unchanged).
  */
 export const BUDGETS = [
   {
     id: 'static-entry',
-    limit: 1042860,
+    limit: 1048919,
     target: 'web',
     read: (report) => bucketRaw(report, 'web', 'static-entry'),
   },
   {
     id: 'lazy-chunk',
-    limit: 76187,
+    limit: 82130,
     target: 'web',
     read: (report) => bucketRaw(report, 'web', 'lazy-chunk'),
   },

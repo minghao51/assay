@@ -474,6 +474,39 @@ had not built. **Raising a ceiling is a decision, not a fix:** cite a fresh thre
 §12 method) in the same commit. A bucket the build stops producing reports `GONE`, never a pass, so a
 rename cannot silently escape budgeting.
 
+> **Fourth data point (2026-12-05) — fresh three-round derivation, ratchet re-based.** A new
+> three-round measurement was taken on three isolated worktrees at `526d100` (pre-R-7 baseline),
+> `1f3cfc6` (the ADR 0012 amendment) and `9634388` (R-7: profile the current dataset view), each built
+> with `pnpm build --force` (turbo `Cached: 0 cached, 12 total`) and measured with two consecutive
+> `--json` runs. Both runs are byte-identical per tree, and a second forced rebuild of `9634388` left
+> every raw figure identical (only `spike-artifacts.json`'s gzip moved 817 → 818, the ±1 B this section
+> already documents), so the determinism verdict is a **raw-bytes** verdict again; compressed columns are
+> quoted, never budgeted. Attribution is by commit, not by path: `1f3cfc6` is doc-only
+> (`docs/adr/0012-…md`, 1 file) and moved **0 B in every bucket**, and `9634388` — the only
+> source-touching commit in the range (`apps/web/src/App.tsx`, `profile/ProfilePanel.tsx`, and the new
+> `profile/current-view-profile.ts`, `profile/view-copy.ts`, `profile/profile-state.ts`, plus tests) —
+> owns 100% of the movement: `static-entry` 1,042,860 → 1,048,919 B (+6,059) and `lazy-chunk` 76,187 →
+> 82,130 B (+5,943), with `host-bundle` 58,448, `webview-script` 3,309,697 and the CLI `files` payload
+> 509,757 unmoved. The ceilings are therefore **re-based as a ratchet from the current tree**, not
+> raised to fit: `static-entry` ≤ 1,048,919 B, `lazy-chunk` ≤ 82,130 B, `host-bundle` ≤ 58,448 B,
+> `webview-script` ≤ 3,309,697 B, CLI `files` ≤ 509,757 B raw — three of five unchanged, and the two that
+> move are set _at_ the measured value with no margin, because §12's high-water-plus-margin rule exists
+> to absorb a routine round and this round is not one. The growth was attributed by module, not assumed
+> legitimate: the +5,943 B `lazy-chunk` delta is entirely new panel feature code in a chunk fetched only
+> when the panel opens (2,255 B `current-view-profile.ts`, 1,043 B `view-copy.ts`, 604 B `ProfilePanel.tsx`
+> and 1,945 B of _reused_ engine `profile-query.ts`/`profile-classify.ts` — no module is duplicated
+> across web chunks, in either tree), while 5,835 B of the +6,059 B `static-entry` delta is not new code
+> at all: `packages/engine-duckdb/src/overlay-query.ts` was already an eager module (778 B retained at
+> `526d100`), so R-7's lazy but correct `composeSourceSql` use (the ADR-mandated engine composer,
+> `current-view-profile.ts:115`) pulled `composeSourceSql` and its ~13 helpers into the boot chunk even
+> though they run only after the panel opens (the ProfilePanel chunk retains 0 B of that module and
+> imports the bindings from `index-*.js`). That ~5,835 B raw / ~1.85 kB gzip is a named, avoidable
+> placement artifact whose fix is a module split inside `overlay-query.ts`,
+> moving the bytes from boot cost to panel cost without changing the web total; it is recorded here as a
+> follow-up, not silently accepted as feature need. This paragraph is a ratchet re-base under §12, **not
+> a waiver**: `pnpm budgets:check` is expected to read `at limit` for all five buckets from the re-base
+> commit onward, and any future breach still requires a fresh three-round derivation in the same commit.
+
 ## 13. Reproduce, and how it fails safely
 
 ```bash
