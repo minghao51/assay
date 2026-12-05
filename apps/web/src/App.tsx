@@ -2026,7 +2026,12 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
     }
     const handleDrop = (event: DragEvent): void => {
       event.preventDefault()
-      if (phaseRef.current.kind !== 'idle') return
+      const phaseKind = phaseRef.current.kind
+      if (phaseKind !== 'idle') {
+        if (phaseKind === 'ready')
+          setDropNotice('Use Open a data file… to replace the current dataset')
+        return
+      }
       const file = event.dataTransfer?.files?.[0] ?? null
       if (file === null) {
         setDropNotice(DROP_WITHOUT_FILE)
@@ -2036,11 +2041,11 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
       pendingDropFileRef.current = file
       void openDataFile()
     }
-    window.addEventListener('dragover', handleDragOver)
-    window.addEventListener('drop', handleDrop)
+    window.ondragover = handleDragOver
+    window.ondrop = handleDrop
     return () => {
-      window.removeEventListener('dragover', handleDragOver)
-      window.removeEventListener('drop', handleDrop)
+      window.ondragover = null
+      window.ondrop = null
     }
   }, [openDataFile, phaseRef])
 
@@ -2305,7 +2310,7 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
             </>
           )}
           <span data-testid="open-status" data-phase={phase.kind}>
-            {openStatusCopy(phase.kind)}
+            {phase.kind === 'ready' ? dropNotice : openStatusCopy(phase.kind)}
           </span>
           {/*
            * C03b fail-closed recovery frame: exactly one, whenever the last

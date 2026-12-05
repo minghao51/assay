@@ -115,3 +115,39 @@ test('dropping a non-file payload shows readable copy and keeps the shell idle',
   await expect(page.getByTestId('idle-drop-hint')).toBeVisible()
   expect(choosers).toEqual([])
 })
+
+test('a drop on the ready shell explains the replacement path and changes nothing', async ({
+  page,
+}) => {
+  await page.goto('/')
+  await page.getByTestId('example-data-button').click()
+  await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'ready', {
+    timeout: 20_000,
+  })
+  await waitForReadyRow(page, 0)
+  const before = await cell(page, 0, 2).innerText()
+
+  const prevented = await page.evaluate((base64) => {
+    const binary = atob(base64)
+    const bytes = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index)
+    }
+    const file = new File([bytes], 'customers.parquet', { type: 'application/octet-stream' })
+    const dataTransfer = new DataTransfer()
+    dataTransfer.items.add(file)
+    const dragOver = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer })
+    window.dispatchEvent(dragOver)
+    const drop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer })
+    window.dispatchEvent(drop)
+    return { dragOver: dragOver.defaultPrevented, drop: drop.defaultPrevented }
+  }, CUSTOMERS_BASE64)
+
+  expect(prevented).toEqual({ dragOver: true, drop: true })
+  await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'ready')
+  await expect(page.getByTestId('open-status')).toHaveText(
+    'Use Open a data file… to replace the current dataset',
+  )
+  await expect(page.getByTestId('grid-total-rows')).toHaveText('12')
+  await expect(cell(page, 0, 2)).toHaveText(before)
+})

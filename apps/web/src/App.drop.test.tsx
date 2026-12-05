@@ -102,11 +102,24 @@ async function openThroughPicker(): Promise<void> {
   await screen.findByTestId('schema-section')
 }
 
+/** happy-dom does not dispatch window IDL handlers; invoke the installed one. */
+function fireWindowEvent(event: Event): void {
+  if (event.type === 'drop') {
+    const handler = window.ondrop as ((event: Event) => void) | null
+    handler?.(event)
+  } else if (event.type === 'dragover') {
+    const handler = window.ondragover as ((event: Event) => void) | null
+    handler?.(event)
+  } else {
+    fireWindowEvent(event)
+  }
+}
+
 /** Dispatch a drop carrying `files` (may be empty) and return the event. */
 async function dropFiles(files: File[]): Promise<Event> {
   const event = createEvent.drop(window, { dataTransfer: { files } })
   await act(async () => {
-    fireEvent(window, event)
+    fireWindowEvent(event)
   })
   return event
 }
@@ -117,7 +130,7 @@ describe('ug-15 — idle drag-and-drop open', () => {
 
     // `dragover` must cancel the browser default that would navigate away.
     const dragOver = createEvent.dragOver(window)
-    fireEvent(window, dragOver)
+    fireWindowEvent(dragOver)
     expect(dragOver.defaultPrevented).toBe(true)
 
     const dropped = new File(['customer_id\n1\n'], 'dropped.csv', { type: 'text/csv' })
@@ -145,7 +158,7 @@ describe('ug-15 — idle drag-and-drop open', () => {
       dataTransfer: { files: [new File(['id\n2\n'], 'second.jsonl')] },
     })
     await act(async () => {
-      fireEvent(window, drop)
+      fireWindowEvent(drop)
     })
 
     expect(drop.defaultPrevented).toBe(true)
@@ -153,6 +166,9 @@ describe('ug-15 — idle drag-and-drop open', () => {
     expect(h.pickerCalls).toBe(1)
     expect(h.openCalls).toHaveLength(1)
     expect(screen.queryByTestId('idle-drop-hint')).toBeNull()
+    expect(screen.getByTestId('open-status').textContent).toBe(
+      'Use Open a data file… to replace the current dataset',
+    )
     expect(screen.getByTestId('schema-section')).toBeTruthy()
   })
 
@@ -169,7 +185,7 @@ describe('ug-15 — idle drag-and-drop open', () => {
       dataTransfer: { files: [new File(['id\n2\n'], 'second.jsonl')] },
     })
     await act(async () => {
-      fireEvent(window, drop)
+      fireWindowEvent(drop)
     })
 
     expect(drop.defaultPrevented).toBe(true)
@@ -198,7 +214,7 @@ describe('ug-15 — idle drag-and-drop open', () => {
     // at the end of their own scope, so the drop is dispatched raw here).
     act(() => {
       screen.getByTestId('open-button').click()
-      window.dispatchEvent(drop)
+      fireWindowEvent(drop)
     })
 
     // The browser default is still cancelled in every phase.
@@ -250,7 +266,7 @@ describe('ug-15 — idle drag-and-drop open', () => {
       dataTransfer: { files: [new File(['not a dataset'], 'notes.txt', { type: 'text/plain' })] },
     })
     await act(async () => {
-      fireEvent(window, drop)
+      fireWindowEvent(drop)
     })
 
     expect(drop.defaultPrevented).toBe(true)

@@ -8,6 +8,12 @@ test('web app renders the scaffold landing page', async ({ page }) => {
   await expect(page.getByRole('heading', { level: 1 })).toContainText('Assay')
 })
 
+test('the static favicon is served', async ({ page }) => {
+  const response = await page.request.get('/favicon.svg')
+  expect(response.status()).toBe(200)
+  expect(response.headers()['content-type']).toContain('image/svg+xml')
+})
+
 test('cold start example CTA opens the bundled nested fixture through the ready path', async ({
   page,
 }) => {
