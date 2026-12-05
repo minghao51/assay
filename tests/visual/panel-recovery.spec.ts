@@ -12,6 +12,39 @@ const LOCAL_PORTS = new Set([
   Number(process.env['ASSAY_E2E_PORT_DS'] ?? 4480),
 ])
 
+/** Choose a real task radio; its sections are exposed and shell-opened by App. */
+async function selectTask(page: Page, task: 'explore' | 'change'): Promise<void> {
+  const choice = page.getByTestId(`task-${task}`)
+  await choice.click()
+  await expect(choice).toHaveAttribute('aria-checked', 'true')
+}
+
+/** Continuity visible in whichever task currently owns the faulted section. */
+async function expectVisibleSession(page: Page): Promise<void> {
+  await expect(page.getByTestId('grid')).toBeVisible()
+  await expect(page.getByTestId('grid-total-rows')).toBeVisible()
+  await expect(page.getByTestId('grid-total-rows')).toHaveText('7')
+  await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'ready')
+}
+
+/** The editing summary survives a History panel fault (it is another panel). */
+async function expectPendingChanges(page: Page): Promise<void> {
+  await expect(page.getByTestId('pending-changes')).toBeVisible()
+  await expect(page.getByTestId('pending-changes')).toHaveText('2 pending changes: 2 row inserts.')
+}
+
+/** The counter exists only while the History panel itself is healthy. */
+async function expectHistoryCounter(page: Page): Promise<void> {
+  await expect(page.locator('#section-history-content')).toBeVisible()
+  await expect(page.getByTestId('history-item')).toHaveCount(2)
+  await expect(page.getByTestId('history-item').first()).toBeVisible()
+}
+
+async function expectStagedSession(page: Page): Promise<void> {
+  await expectPendingChanges(page)
+  await expectHistoryCounter(page)
+}
+
 /** Open a committed synthetic fixture through App's real picker and stage real edits. */
 async function openWithStagedEdits(page: Page): Promise<void> {
   await page.goto('/')
@@ -23,12 +56,13 @@ async function openWithStagedEdits(page: Page): Promise<void> {
     timeout: 90_000,
   })
 
-  await page.getByTestId('section-toggle-editing').click()
-  await page.getByTestId('section-toggle-history').click()
+  await selectTask(page, 'change')
+  await expect(page.locator('#section-editing-content')).toBeVisible()
+  await expect(page.getByTestId('edit-insert-row')).toBeVisible()
   await page.getByTestId('edit-insert-row').click()
   await page.getByTestId('edit-insert-row').click()
-  await expect(page.getByTestId('pending-changes')).toHaveText('2 pending changes: 2 row inserts.')
-  await expect(page.getByTestId('history-item')).toHaveCount(2)
+  await expectStagedSession(page)
+  await expectVisibleSession(page)
 }
 
 /** Use native Tab navigation to reach retry after nav reopens a retained fallback. */
@@ -75,6 +109,17 @@ for (const scenario of [
   }) => {
     await openWithStagedEdits(page)
 
+    // Reach the faulted panel through its own task and section link. Filters
+    // is an inner disclosure owned by Explore; History stays under Change.
+    if (scenario.section === 'filters') {
+      await selectTask(page, 'explore')
+      await page.getByTestId('section-nav-filters').click()
+      await expect(page.locator('#section-filters-content')).toBeVisible()
+    } else {
+      await page.getByTestId('section-nav-history').click()
+      await expect(page.locator('#section-history-content')).toBeVisible()
+    }
+
     // Harness-only storage/event injection makes the REAL panel entry throw;
     // App, ErrorBoundary, section state, nav, grid and engine stay unmocked.
     await page.evaluate(
@@ -99,13 +144,8 @@ for (const scenario of [
     await expect(fallback).not.toContainText('test-only panel crash')
     await expect(page.getByTestId('error-boundary-app')).toHaveCount(0)
     await expect(targetPanel).toHaveCount(0)
-    await expect(page.getByTestId('grid')).toBeVisible()
-    await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'ready')
-    await expect(page.getByTestId('pending-changes')).toHaveText(
-      '2 pending changes: 2 row inserts.',
-    )
-    if (scenario.section !== 'history')
-      await expect(page.getByTestId('history-item')).toHaveCount(2)
+    await expectVisibleSession(page)
+    if (scenario.section === 'history') await expectPendingChanges(page)
     await expect(fallback).toBeFocused()
 
     const retry = fallback.getByTestId('error-boundary-retry')
@@ -126,6 +166,8 @@ for (const scenario of [
     await expect(body).toBeHidden()
     await expect(navLink).toBeFocused()
     await expect(fallback).toHaveCount(1)
+    await expectVisibleSession(page)
+    if (scenario.section === 'history') await expectPendingChanges(page)
 
     // Leave the crash persistent through close/reopen: nav activation must
     // reveal the same fallback, not silently retry it.
@@ -133,9 +175,8 @@ for (const scenario of [
     await expect(body).toBeVisible()
     await expect(fallback).toBeVisible()
     await expect(targetPanel).toHaveCount(0)
-    await expect(page.getByTestId('pending-changes')).toHaveText(
-      '2 pending changes: 2 row inserts.',
-    )
+    await expectVisibleSession(page)
+    if (scenario.section === 'history') await expectPendingChanges(page)
 
     // Clear only the injected fault, then reach the explicit retry through
     // actual Tab traversal from the existing nav link.
@@ -151,12 +192,16 @@ for (const scenario of [
 
     await expect(fallback).toHaveCount(0)
     await expect(targetPanel).toBeVisible()
-    await expect(page.getByTestId('grid')).toBeVisible()
-    await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'ready')
-    await expect(page.getByTestId('pending-changes')).toHaveText(
-      '2 pending changes: 2 row inserts.',
-    )
-    await expect(page.getByTestId('history-item')).toHaveCount(2)
+    await expectVisibleSession(page)
+    if (scenario.section === 'history') await expectStagedSession(page)
     await expect(navLink).toHaveAttribute('href', `#section-${scenario.section}`)
+
+    // Filters recovered while Explore was active: inspect the staged history
+    // again under its own Change task, without ever reading a hidden counter.
+    if (scenario.section === 'filters') {
+      await selectTask(page, 'change')
+      await expectStagedSession(page)
+      await expectVisibleSession(page)
+    }
   })
 }

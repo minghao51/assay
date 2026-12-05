@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import path from 'node:path'
+import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 // eslint-disable-next-line no-restricted-imports -- Authorized harness reuses stock web build definitions without changing them.
 import webConfig from '../../apps/web/vite.config.ts'
@@ -9,9 +10,16 @@ const repositoryRoot = fileURLToPath(new URL('../..', import.meta.url))
 const webRoot = path.join(repositoryRoot, 'apps/web')
 const webSource = path.join(webRoot, 'src')
 const fixtureRoot = path.join(repositoryRoot, 'tests/visual/panel-recovery')
-const outputDirectory =
-  process.env['ASSAY_PANEL_RECOVERY_OUT_DIR'] ??
-  '/tmp/assay-ux-ug7-followup-worker/panel-recovery-dist'
+// WA-02a: never fall back to a historical worker directory. A missing or
+// incorrect configured output must fail here, before a build or preview can
+// quietly serve a different checkout's artifact.
+const configuredOutputDirectory = process.env['ASSAY_PANEL_RECOVERY_OUT_DIR']?.trim()
+if (configuredOutputDirectory === undefined || configuredOutputDirectory === '') {
+  throw new Error(
+    'ASSAY_PANEL_RECOVERY_OUT_DIR must name an isolated build output; use tests/visual/run-panel-recovery.mjs',
+  )
+}
+const outputDirectory = configuredOutputDirectory
 const previewPort = Number(process.env['ASSAY_E2E_PORT_WEB'] ?? 4473)
 
 /**
