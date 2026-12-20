@@ -1,0 +1,1 @@
+function e(e,t,n){let r=e.begin();return t.then(t=>{e.isActive(r)&&n.onResult(t)}).catch(t=>{e.isActive(r)&&n.onError(t)}),r}export{e as t};
