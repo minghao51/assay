@@ -20,7 +20,7 @@ import { hasAppliedChanges } from '../edit/session'
 import type { ReplacementIntent } from './machine'
 
 /** The surfaces App arbitrates as modal owners (v5 §7 priority order). */
-export type OwnedModal = 'disclosure' | 'help' | 'replace' | 'export' | 'settings'
+export type OwnedModal = 'disclosure' | 'help' | 'tour' | 'replace' | 'export' | 'settings'
 
 /** The grid's in-flight query epoch (the existing `gridBusy` value). */
 export type ReadyGestureBusy = 'sorting' | 'filtering'

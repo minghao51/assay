@@ -134,6 +134,8 @@ import { TelemetryProvider } from './telemetry/TelemetryContext'
 import { TelemetryDisclosure } from './telemetry/TelemetryDisclosure'
 import { TelemetrySettings } from './telemetry/TelemetrySettings'
 import { WorkbenchHelp, WORKBENCH_HELP_OPEN_LABEL } from './help/WorkbenchHelp'
+import { CapabilityTour } from './showcase/CapabilityTour'
+import { CAPABILITY_TOUR_OPEN_LABEL } from './showcase/tour'
 import {
   demoComparisonFile,
   demoContractFile,
@@ -512,6 +514,12 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
    * would stop a second dialog opening on top of it).
    */
   const [helpOpen, setHelpOpen] = useState(false)
+  /**
+   * ADR 0057: the capability tour is component-local UI state exactly like the
+   * guide — no session, no engine, no telemetry event. It joins the same owned
+   * modal set so at most one surface is open at a time.
+   */
+  const [tourOpen, setTourOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   /**
    * UI-RD-01 app-local navigation state. Neither value is session data: the
@@ -1693,26 +1701,32 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
    */
   const otherModal: Exclude<OwnedModal, 'replace'> | null = helpOpen
     ? 'help'
-    : disclosureOpen
-      ? 'disclosure'
-      : exportOpen
-        ? 'export'
-        : settingsOpen
-          ? 'settings'
-          : null
+    : tourOpen
+      ? 'tour'
+      : disclosureOpen
+        ? 'disclosure'
+        : exportOpen
+          ? 'export'
+          : settingsOpen
+            ? 'settings'
+            : null
   const openModal: OwnedModal | null = helpOpen
     ? 'help'
-    : disclosureOpen
-      ? 'disclosure'
-      : intent.kind === 'guard'
-        ? 'replace'
-        : otherModal
+    : tourOpen
+      ? 'tour'
+      : disclosureOpen
+        ? 'disclosure'
+        : intent.kind === 'guard'
+          ? 'replace'
+          : otherModal
   /**
    * The guide's opener is disabled while a DIFFERENT surface owns the modal,
    * and stays enabled while the guide itself is open: it is the focus-return
    * target, and a disabled control cannot take focus back.
    */
   const helpBlocked = openModal !== null && openModal !== 'help'
+  /** The tour opener follows the same rule, one owned surface at a time. */
+  const tourBlocked = openModal !== null && openModal !== 'tour'
 
   /**
    * IC-01: the render-only editor-state mirror. The ref write alone cannot
@@ -2207,6 +2221,26 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
           >
             {WORKBENCH_HELP_OPEN_LABEL}
           </button>
+          {/*
+           * ADR 0057: the capability tour opener sits beside Help in the same
+           * header cluster, in every phase. It joins the existing modal
+           * ownership: disabled while another owned surface or a replacement
+           * intent owns the shell, enabled while the tour itself is open (it
+           * is the focus-return target). Opening it does nothing else.
+           */}
+          <button
+            type="button"
+            className="workbench-help-open"
+            data-testid="capability-tour-open"
+            aria-haspopup="dialog"
+            disabled={tourBlocked || intent.kind !== 'none'}
+            onClick={() => {
+              if (tourBlocked || intent.kind !== 'none') return
+              setTourOpen(true)
+            }}
+          >
+            {CAPABILITY_TOUR_OPEN_LABEL}
+          </button>
         </div>
         {disclosureOpen && (
           <TelemetryDisclosure
@@ -2223,6 +2257,26 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
           <WorkbenchHelp
             onClose={() => {
               setHelpOpen(false)
+            }}
+          />
+        )}
+        {/*
+         * ADR 0057: the capability tour is mounted only while open, so the
+         * closed state costs no DOM, no heading and no tab stop. It is a
+         * static overview: target buttons exist only in `ready`, and
+         * navigating closes the dialog and reveals the mapped section through
+         * the existing task-aware reveal path (no run, no focus move into a
+         * panel control).
+         */}
+        {tourOpen && (
+          <CapabilityTour
+            canNavigate={phase.kind === 'ready'}
+            onClose={() => {
+              setTourOpen(false)
+            }}
+            onNavigate={(target) => {
+              setTourOpen(false)
+              revealSectionFromNav(target, { scroll: true })
             }}
           />
         )}
@@ -2790,14 +2844,15 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
                           /* K17: an in-flight replacement owns the shell; the
                              ready region is also inert during its preparation,
                              so this only closes the programmatic path. */
-                          disabled={helpOpen || intent.kind !== 'none'}
+                          disabled={helpOpen || tourOpen || intent.kind !== 'none'}
                           onClick={() => {
                             // rd-7 modal ownership: the guide is a native modal,
                             // so this control is already inert behind it — the
                             // guard covers the programmatic paths (a dispatched
                             // activation, the context bar's export action)
-                            // without adding a trap.
-                            if (helpOpen || intent.kind !== 'none') return
+                            // without adding a trap. ADR 0057: the capability
+                            // tour is the same kind of owned native modal.
+                            if (helpOpen || tourOpen || intent.kind !== 'none') return
                             setExportOpen(true)
                           }}
                         >

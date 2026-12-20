@@ -3473,6 +3473,14 @@ h1 {
   cursor: pointer;
 }
 
+/* ADR 0057: a capability entry's target action reuses the Close control's
+ * neutral treatment and focus/hover rules; this rule only spaces it inside
+ * its list item. */
+.capability-tour-action {
+  margin-top: var(--space-1);
+  margin-bottom: var(--space-2);
+}
+
 /* ---- WF-06: replacement guard, progress and value-free notices ----------
  *
  * The guard reuses the guide's native modal sizing/typography (one dialog

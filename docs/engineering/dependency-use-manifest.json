@@ -582,7 +582,7 @@
         "node": ">=20"
       },
       "peerDependencies": null,
-      "useSiteCount": 76,
+      "useSiteCount": 77,
       "useSites": [
         {
           "file": ".github/workflows/ci.yml",
@@ -621,6 +621,12 @@
           "symbols": ["CDPSession", "Page"]
         },
         {
+          "file": "tests/e2e/capability-tour.spec.ts",
+          "line": 3,
+          "via": "import-type",
+          "symbols": ["Page"]
+        },
+        {
           "file": "tests/e2e/cell-copy.spec.ts",
           "line": 2,
           "via": "import-type",
@@ -637,12 +643,6 @@
           "line": 499,
           "via": "dynamic-import",
           "symbols": []
-        },
-        {
-          "file": "tests/e2e/diff-panel.spec.ts",
-          "line": 5,
-          "via": "import-type",
-          "symbols": ["Download", "Page"]
         }
       ],
       "useSitesTruncated": true,
@@ -662,7 +662,7 @@
       "workspaceTarget": null,
       "engines": null,
       "peerDependencies": {},
-      "useSiteCount": 191,
+      "useSiteCount": 192,
       "useSites": [
         {
           "file": "netlify/functions/collect.ts",
@@ -2868,7 +2868,7 @@
         },
         {
           "file": "apps/web/src/App.showcase.test.tsx",
-          "line": 208,
+          "line": 218,
           "via": "dynamic-import",
           "symbols": []
         },
@@ -3120,8 +3120,14 @@
       "workspaceTarget": "packages/engine-duckdb",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 99,
+      "useSiteCount": 100,
       "useSites": [
+        {
+          "file": "apps/web/src/App.capability-tour.test.tsx",
+          "line": 5,
+          "via": "import-type",
+          "symbols": ["EngineTableHandle"]
+        },
         {
           "file": "apps/web/src/App.column-ops.test.tsx",
           "line": 5,
@@ -3173,12 +3179,6 @@
         {
           "file": "apps/web/src/App.open-status.test.tsx",
           "line": 5,
-          "via": "import-type",
-          "symbols": ["EngineTableHandle"]
-        },
-        {
-          "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 9,
           "via": "import-type",
           "symbols": ["EngineTableHandle"]
         }
@@ -3553,8 +3553,14 @@
         "react": "^18.0.0 || ^19.0.0",
         "react-dom": "^18.0.0 || ^19.0.0"
       },
-      "useSiteCount": 79,
+      "useSiteCount": 81,
       "useSites": [
+        {
+          "file": "apps/web/src/App.capability-tour.test.tsx",
+          "line": 3,
+          "via": "import",
+          "symbols": ["act", "cleanup", "fireEvent", "render", "screen", "waitFor"]
+        },
         {
           "file": "apps/web/src/App.column-ops.test.tsx",
           "line": 3,
@@ -3608,12 +3614,6 @@
           "line": 3,
           "via": "import",
           "symbols": ["act", "cleanup", "fireEvent", "render", "screen", "waitFor"]
-        },
-        {
-          "file": "apps/web/src/App.open-status.test.tsx",
-          "line": 3,
-          "via": "import",
-          "symbols": ["act", "cleanup", "fireEvent", "render", "screen", "waitFor"]
         }
       ],
       "useSitesTruncated": true,
@@ -3633,7 +3633,7 @@
       "workspaceTarget": null,
       "engines": null,
       "peerDependencies": {},
-      "useSiteCount": 61,
+      "useSiteCount": 63,
       "useSites": [
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
@@ -3794,7 +3794,7 @@
         "node": ">=0.10.0"
       },
       "peerDependencies": null,
-      "useSiteCount": 61,
+      "useSiteCount": 63,
       "useSites": [
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
@@ -4016,8 +4016,14 @@
         "@vitest/coverage-istanbul": "4.1.11",
         "@vitest/ui": "4.1.11"
       },
-      "useSiteCount": 151,
+      "useSiteCount": 154,
       "useSites": [
+        {
+          "file": "apps/web/src/App.capability-tour.test.tsx",
+          "line": 4,
+          "via": "import",
+          "symbols": ["afterEach", "beforeEach", "describe", "expect", "it", "vi"]
+        },
         {
           "file": "apps/web/src/App.column-ops.test.tsx",
           "line": 4,
@@ -4068,12 +4074,6 @@
         },
         {
           "file": "apps/web/src/App.memo-probe.test.tsx",
-          "line": 4,
-          "via": "import",
-          "symbols": ["afterEach", "describe", "expect", "it", "vi"]
-        },
-        {
-          "file": "apps/web/src/App.open-status.test.tsx",
           "line": 4,
           "via": "import",
           "symbols": ["afterEach", "describe", "expect", "it", "vi"]

@@ -60,7 +60,14 @@ function input(overrides: Partial<ReadyGestureInput> = {}): ReadyGestureInput {
 
 describe('WF-06 gate — G1 modal arbitration', () => {
   it('refuses every owned modal kind with the modal reason and no dirty read', () => {
-    for (const openModal of ['help', 'disclosure', 'replace', 'export', 'settings'] as const) {
+    for (const openModal of [
+      'help',
+      'tour',
+      'disclosure',
+      'replace',
+      'export',
+      'settings',
+    ] as const) {
       expect(evaluateReadyGesture(input({ openModal, history: dirtyHistory() }))).toEqual({
         kind: 'refuse',
         reason: 'modal',

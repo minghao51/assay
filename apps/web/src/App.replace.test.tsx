@@ -1086,7 +1086,7 @@ describe('WF-06 — T5 closes the guard before the picker, and N9 provider rejec
  */
 describe('WF-06 — K17: no open path behind an owned modal (all phases)', () => {
   it('pins the predicate across every phase and owned surface', () => {
-    const modals = ['help', 'disclosure', 'replace', 'export', 'settings'] as const
+    const modals = ['help', 'tour', 'disclosure', 'replace', 'export', 'settings'] as const
     const phases = ['idle', 'opening', 'ready', 'error'] as const
     for (const phase of phases) {
       // No modal, no intent, not opening → usable.
