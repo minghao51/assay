@@ -3126,7 +3126,7 @@
           "file": "apps/web/src/App.capability-tour.test.tsx",
           "line": 5,
           "via": "import-type",
-          "symbols": ["EngineTableHandle"]
+          "symbols": ["EngineRangeResult", "EngineTableHandle"]
         },
         {
           "file": "apps/web/src/App.column-ops.test.tsx",

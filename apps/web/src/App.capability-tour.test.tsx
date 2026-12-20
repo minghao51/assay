@@ -2,9 +2,10 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { EngineTableHandle } from '@assay/engine-duckdb'
+import type { EngineRangeResult, EngineTableHandle } from '@assay/engine-duckdb'
 import { App } from './App'
 import type { ArrowTableLike } from './grid/provider'
+import { engineClient } from './lib/engine'
 import type { WebTelemetryRuntime } from './telemetry/runtime'
 import {
   CAPABILITY_TOUR_CLOSE_LABEL,
@@ -14,11 +15,12 @@ import {
 } from './showcase/tour'
 
 /**
- * ADR 0057 — the capability tour at the REAL App composition root. Only the
- * picker/engine boundaries are faked (the `App.task-switch` / `App.showcase`
- * posture); every panel, the modal arbitration and the task/section reveal are
- * the real wiring. The injected telemetry runtime is the App's own seam, so
- * the no-telemetry pins observe real calls instead of a mocked module.
+ * ADR 0057 — the capability tour at the REAL App composition root, with no
+ * module mocks: the real picker package runs against a stubbed
+ * `globalThis.showOpenFilePicker`, the real `engineClient` singleton has its
+ * methods spied on at the object seam (counted, never module-mocked), and the
+ * telemetry runtime is the App's own injected prop. Every panel, the modal
+ * arbitration and the task/section reveal are the real wiring.
  */
 
 const FAKE_HANDLE: EngineTableHandle = { kind: 'table', id: 't1' }
@@ -37,54 +39,20 @@ function fakeBatch(): ArrowTableLike {
   }
 }
 
-const h = vi.hoisted(() => ({
-  pickerCalls: 0,
-  openCalls: 0,
-  schemaCalls: 0,
-  rowCountCalls: 0,
-  fetchRangeCalls: 0,
-  pickDeferred: false,
-  pendingPickers: [] as Array<() => void>,
-}))
+/** A structural File System Access handle for the stubbed global picker. */
+function fileHandle(file: File): FileSystemFileHandle {
+  return {
+    kind: 'file',
+    name: file.name,
+    getFile: async () => file,
+    isSameEntry: async () => false,
+  } as unknown as FileSystemFileHandle
+}
 
-vi.mock('@assay/data-sources/browser', () => ({
-  pickDataFile: async (): Promise<{ source: { getFile: () => Promise<File> } }> => {
-    h.pickerCalls += 1
-    const result = {
-      source: { getFile: async () => new File(['id\n1\n'], 'tour.jsonl') },
-    }
-    if (h.pickDeferred) {
-      return await new Promise((resolve) => {
-        h.pendingPickers.push(() => {
-          resolve(result)
-        })
-      })
-    }
-    return result
-  },
-}))
-
-vi.mock('./lib/engine', () => ({
-  engineClient: {
-    open: async () => {
-      h.openCalls += 1
-      return FAKE_HANDLE
-    },
-    schema: async () => {
-      h.schemaCalls += 1
-      return FAKE_SCHEMA
-    },
-    rowCount: async () => {
-      h.rowCountCalls += 1
-      return 1
-    },
-    fetchRange: async () => {
-      h.fetchRangeCalls += 1
-      return { batch: fakeBatch(), hasMore: false }
-    },
-    dispose: async () => undefined,
-  },
-}))
+let pickerCalls = 0
+let pickerDeferred = false
+let pendingPickers: Array<() => void> = []
+let engineCallsCount = 0
 
 function fakeRuntime(overrides: Partial<WebTelemetryRuntime> = {}): WebTelemetryRuntime {
   return {
@@ -104,7 +72,7 @@ function fakeRuntime(overrides: Partial<WebTelemetryRuntime> = {}): WebTelemetry
 }
 
 function engineCalls(): number {
-  return h.openCalls + h.schemaCalls + h.rowCountCalls + h.fetchRangeCalls
+  return engineCallsCount
 }
 
 function tourOpener(): HTMLButtonElement {
@@ -132,17 +100,49 @@ async function openReady(): Promise<void> {
 }
 
 beforeEach(() => {
-  h.pickerCalls = 0
-  h.openCalls = 0
-  h.schemaCalls = 0
-  h.rowCountCalls = 0
-  h.fetchRangeCalls = 0
-  h.pickDeferred = false
-  h.pendingPickers = []
+  pickerCalls = 0
+  pickerDeferred = false
+  pendingPickers = []
+  engineCallsCount = 0
+  // The real `pickDataFile` takes its File System Access path when this global
+  // is a function; the handle is the public boundary the app already consumes.
+  vi.stubGlobal(
+    'showOpenFilePicker',
+    vi.fn(async () => {
+      pickerCalls += 1
+      if (pickerDeferred) {
+        await new Promise<void>((resolve) => {
+          pendingPickers.push(resolve)
+        })
+      }
+      return [fileHandle(new File(['id\n1\n'], 'tour.jsonl'))]
+    }),
+  )
+  vi.spyOn(engineClient, 'open').mockImplementation(async () => {
+    engineCallsCount += 1
+    return FAKE_HANDLE
+  })
+  vi.spyOn(engineClient, 'schema').mockImplementation(async () => {
+    engineCallsCount += 1
+    return [...FAKE_SCHEMA]
+  })
+  vi.spyOn(engineClient, 'rowCount').mockImplementation(async () => {
+    engineCallsCount += 1
+    return 1
+  })
+  vi.spyOn(engineClient, 'fetchRange').mockImplementation(async () => {
+    engineCallsCount += 1
+    return {
+      batch: fakeBatch() as unknown as EngineRangeResult['batch'],
+      hasMore: false,
+    }
+  })
 })
 
 afterEach(() => {
   cleanup()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
 describe('ADR 0057 capability tour — header entry', () => {
@@ -181,7 +181,7 @@ describe('ADR 0057 capability tour — idle opening is navigation only', () => {
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('idle')
 
     const callsBefore = engineCalls()
-    const picksBefore = h.pickerCalls
+    const picksBefore = pickerCalls
     const emitsBefore = emit.mock.calls.length
 
     const opener = tourOpener()
@@ -200,7 +200,7 @@ describe('ADR 0057 capability tour — idle opening is navigation only', () => {
     expect(screen.queryByTestId('capability-tour-action-validate-contract')).toBeNull()
 
     expect(engineCalls()).toBe(callsBefore)
-    expect(h.pickerCalls).toBe(picksBefore)
+    expect(pickerCalls).toBe(picksBefore)
     expect(emit.mock.calls.length).toBe(emitsBefore)
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('idle')
 
@@ -208,7 +208,7 @@ describe('ADR 0057 capability tour — idle opening is navigation only', () => {
     expect(screen.queryByTestId('capability-tour')).toBeNull()
     expect(document.activeElement).toBe(opener)
     expect(engineCalls()).toBe(callsBefore)
-    expect(h.pickerCalls).toBe(picksBefore)
+    expect(pickerCalls).toBe(picksBefore)
     expect(emit.mock.calls.length).toBe(emitsBefore)
   })
 
@@ -311,12 +311,12 @@ describe('ADR 0057 capability tour — modal arbitration (one owned surface at a
     await screen.findByTestId('sql-panel')
     expect(tourOpener().disabled).toBe(false)
 
-    h.pickDeferred = true
+    pickerDeferred = true
     await act(async () => {
       fireEvent.click(screen.getByTestId('open-button'))
     })
     await waitFor(() => {
-      expect(h.pendingPickers).toHaveLength(1)
+      expect(pendingPickers).toHaveLength(1)
     })
     // The replacement picker intent is in flight: no second surface opens.
     expect(tourOpener().disabled).toBe(true)
@@ -325,7 +325,7 @@ describe('ADR 0057 capability tour — modal arbitration (one owned surface at a
     expect(screen.queryByTestId('capability-tour')).toBeNull()
 
     await act(async () => {
-      for (const resolve of h.pendingPickers.splice(0)) resolve()
+      for (const resolve of pendingPickers.splice(0)) resolve()
     })
     await waitFor(() => {
       expect(tourOpener().disabled).toBe(false)
@@ -345,6 +345,7 @@ describe('ADR 0057 capability tour — ready-phase navigation', () => {
     await screen.findByTestId('diff-panel')
 
     const callsBefore = engineCalls()
+    const picksBefore = pickerCalls
     const emitsBefore = emit.mock.calls.length
     const infoBefore = screen.getByTestId('table-info').textContent
     expect(screen.getByTestId('task-explore').getAttribute('aria-checked')).toBe('true')
@@ -360,6 +361,7 @@ describe('ADR 0057 capability tour — ready-phase navigation', () => {
 
     // Opening the tour alone changes nothing about the session or engine.
     expect(engineCalls()).toBe(callsBefore)
+    expect(pickerCalls).toBe(picksBefore)
     expect(emit.mock.calls.length).toBe(emitsBefore)
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
     expect(screen.getByTestId('table-info').textContent).toBe(infoBefore)
@@ -379,6 +381,7 @@ describe('ADR 0057 capability tour — ready-phase navigation', () => {
     expect(screen.queryByTestId('validation-verdict')).toBeNull()
     expect(screen.queryByTestId('diff-result')).toBeNull()
     expect(engineCalls()).toBe(callsBefore)
+    expect(pickerCalls).toBe(picksBefore)
     expect(emit.mock.calls.length).toBe(emitsBefore)
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
     expect(screen.getByTestId('table-info').textContent).toBe(infoBefore)
