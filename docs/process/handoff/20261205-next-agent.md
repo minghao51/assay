@@ -11,6 +11,13 @@
 [web demo showcase](../../product/17-web-demo-showcase.md)); the collector remains on Netlify.
 The row below records the earlier measurement, not the current hosting state.
 
+**Update (2026-12-20) — built-in demo scenarios:** the web idle screen now ships five
+bundled synthetic demo scenarios with explicit no-auto-run follow-ups in Validation, Compare and
+Pipeline (ADR 0056, [web demo showcase](../../product/17-web-demo-showcase.md#built-in-demo-scenarios)).
+No engine/wire/edit/export semantics changed and the large R-19 orders artifacts stay unbundled;
+the R-11 web ceilings are re-based from a clean build (doc 10 §12 sixth data point:
+`static-entry` 1,054,949 B, `lazy-chunk` 83,805 B; the other three unchanged).
+
 Each was measured or decided here; re-deriving them wastes a day and has already produced two wrong
 conclusions in earlier threads.
 

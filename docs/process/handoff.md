@@ -10,6 +10,10 @@ environment/process traps that cost time. The dated narrative below is retained 
 [`scripts/publish-pages.mjs`](../../scripts/publish-pages.mjs), ADR 0055); the collector stays on
 Netlify. See [web demo showcase](../product/17-web-demo-showcase.md).
 
+**Built-in demo scenarios (2026-12-20):** the web idle screen ships five bundled synthetic demo
+scenarios with explicit no-auto-run follow-ups in Validation, Compare and Pipeline (ADR 0056,
+[web demo showcase](../product/17-web-demo-showcase.md#built-in-demo-scenarios)).
+
 **Current state / next action (2026-11-21).** The post-R1 runtime wave is fully closed — **EW-02I**,
 **R2**, **U5**, **EW-03I-a**, **TB-1**, **EW-03I-b**, **EW-04I**, **TB-2**, **ENG-1** (ADR 0049
 option-C amendment) and **D3-1** — with **ADR 0049/0050/0051 Accepted**; authoritative closures are

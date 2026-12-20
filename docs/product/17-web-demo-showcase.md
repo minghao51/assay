@@ -1,7 +1,8 @@
 # Web Demo Showcase (GitHub Pages)
 
-**Status:** current static demo hosting record (2026-12-20, ADR 0055). This document describes what
-is hosted and how it is published; the local rehearsal pack and its observed counts live in
+**Status:** current static demo hosting record (2026-12-20, ADR 0055; built-in demo scenarios
+2026-12-20, ADR 0056). This document describes what is hosted and how it is published; the local
+rehearsal pack and its observed counts live in
 [`10-ux-ui-demo-rehearsal.md`](10-ux-ui-demo-rehearsal.md).
 
 ## What is hosted
@@ -45,6 +46,37 @@ What a publish does:
 
 The GitHub Pages source setting (serve from the `gh-pages` branch root) is repository
 configuration outside this checkout.
+
+## Built-in demo scenarios
+
+The idle screen of the web workbench offers five **built-in demo scenarios**
+(ADR 0056). They are built only from existing committed small synthetic fixtures
+imported with Vite `?raw`; `fixtures/` is not modified and the large R-19
+`orders` Parquet/JSONL artifacts are deliberately not bundled.
+
+| Scenario                                          | Opens / prepares                                                                                                          | What it demonstrates                                                                                    |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Explore nested data (`explore-nested`)            | `fixtures/jsonl/nested.jsonl`                                                                                             | Nested schema inspection, generated SQL and an observable result on the existing synthetic example.     |
+| Check data against a contract (`validate-repair`) | `fixtures/parquet/r19-j2-dataset.csv`, with a Validation zero-state follow-up for `fixtures/parquet/r19-j2-contract.yaml` | Contract import and validation with exactly one failing scalar rule (`amount >= 0` on row 2).           |
+| Compare two versions (`compare-versions`)         | `fixtures/csv/customers.csv`, with a Compare zero-state follow-up for `fixtures/csv/customers-v2.csv`                     | Staging a second version and the schema/deltas/keyed row-diff flow.                                     |
+| Review CSV read options (`csv-review`)            | `fixtures/csv/semicolon.csv`                                                                                              | The existing non-adopting CSV review (dialect sniff, bounded sample, explicit Open this file adoption). |
+| Try a sample pipeline (`pipeline-demo`)           | `fixtures/csv/customers.csv`, with a Pipeline zero-state follow-up for `fixtures/pipeline/cli_run.yaml`                   | Loading a pipeline YAML, then the existing per-node binding and run controls.                           |
+
+**No-auto-run rule.** A scenario only opens or prepares: clicking one loads no
+contract, stages no comparison B side, binds no pipeline source, runs no
+validation/diff/pipeline, adopts no CSV review and exports nothing. The matching
+panel's zero state offers one explicit follow-up button, and Validate / Run row
+diff / Run pipeline each still require their own click. Opening any other
+dataset, replacing the session or hitting a session reset clears the scenario
+context so demo follow-ups never appear for an unrelated dataset.
+
+**Synthetic fixtures only.** Every scenario dataset and follow-up asset is a
+small committed synthetic fixture labelled as demo/synthetic in the UI. Demo
+copy avoids claim wording (validated, intuitive, easier, offline, instant,
+fastest) and makes no claim that data leaves the machine; the bundled dataset
+texts total a few KB and the CSV inputs use the statically linked CSV reader.
+Exact bundle movement and the R-11 ratchet re-base are recorded in
+[doc 10 §12](../engineering/10-dependency-and-bundle-measurements.md#12-budgets-deliberately-not-set).
 
 ## Honest scope notes
 
