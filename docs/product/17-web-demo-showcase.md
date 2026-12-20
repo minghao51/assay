@@ -1,8 +1,8 @@
 # Web Demo Showcase (GitHub Pages)
 
 **Status:** current static demo hosting record (2026-12-20, ADR 0055; built-in demo scenarios
-2026-12-20, ADR 0056). This document describes what is hosted and how it is published; the local
-rehearsal pack and its observed counts live in
+2026-12-20, ADR 0056; capability tour 2026-12-20, ADR 0057). This document describes what is hosted
+and how it is published; the local rehearsal pack and its observed counts live in
 [`10-ux-ui-demo-rehearsal.md`](10-ux-ui-demo-rehearsal.md).
 
 ## What is hosted
@@ -76,6 +76,36 @@ copy avoids claim wording (validated, intuitive, easier, offline, instant,
 fastest) and makes no claim that data leaves the machine; the bundled dataset
 texts total a few KB and the CSV inputs use the statically linked CSV reader.
 Exact bundle movement and the R-11 ratchet re-base are recorded in
+[doc 10 §12](../engineering/10-dependency-and-bundle-measurements.md#12-budgets-deliberately-not-set).
+
+## Capability tour
+
+A **Capability tour** control sits beside Help in the header in every phase
+(ADR 0057). It opens a native `<dialog>` with a static overview of the
+workbench's capabilities and the section where each lives: explore and inspect
+data (Schema, Grid, Record inspector), query with SQL, profile and filter,
+validate against a contract, stage repairs and export, compare two versions,
+prepare a pipeline, local-first and privacy, and the shared core across the
+CLI and desktop VS Code extension.
+
+**Navigation only.** Opening, reading or navigating from the tour never runs
+validation, diff or a pipeline, loads a file, calls the engine, emits
+telemetry, persists anything, alters the session/overlay, or reads or displays
+a dataset value, filename or row count. Section buttons appear only when the
+workbench is ready; in idle, opening and error the tour shows the capability
+list and a short hint instead of dead controls. Clicking a section button
+closes the tour and reveals the mapped section through the existing
+task-aware reveal path (activate task, expand and scroll) without running
+anything.
+
+**Honesty boundaries.** The copy describes shipped behaviour only and is
+scanned for forbidden claim words (validated, intuitive, easier, fastest,
+offline, seamless, instant and similar). It makes no offline promise: the
+local-first entry states that the browser app may download DuckDB's Parquet or
+JSON reader from `extensions.duckdb.org` on first use, mirroring Help. The
+tour adds no new section, does not change the approved Help copy, and is not a
+marketing landing page. Its bundle movement and the R-11 ratchet re-base are
+recorded in
 [doc 10 §12](../engineering/10-dependency-and-bundle-measurements.md#12-budgets-deliberately-not-set).
 
 ## Honest scope notes

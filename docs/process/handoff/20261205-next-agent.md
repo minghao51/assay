@@ -18,6 +18,14 @@ No engine/wire/edit/export semantics changed and the large R-19 orders artifacts
 the R-11 web ceilings are re-based from a clean build (doc 10 §12 sixth data point:
 `static-entry` 1,054,949 B, `lazy-chunk` 83,805 B; the other three unchanged).
 
+**Update (2026-12-20) — capability tour:** a Capabilities header control beside Help opens a
+static, navigation-only capability overview in a native dialog (ADR 0057,
+[web demo showcase](../../product/17-web-demo-showcase.md#capability-tour)). It shares the existing
+modal ownership, renders section buttons only in the ready phase, and never runs, loads, persists
+or emits anything; Help copy and the twelve-section task structure are unchanged. The R-11 web
+ceilings are re-based from a clean build (doc 10 §12 seventh data point: `static-entry` 1,061,276 B;
+`lazy-chunk` 83,805 B unchanged; the other three unchanged).
+
 Each was measured or decided here; re-deriving them wastes a day and has already produced two wrong
 conclusions in earlier threads.
 
