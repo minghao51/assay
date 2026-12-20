@@ -1,5 +1,6 @@
 import { expect, test } from './support/fixture'
 import { openSection } from './support/fixtures'
+import { pipelineNode } from './support/pipeline-panel'
 
 /**
  * ADR 0056 — built-in demo scenarios against the built REAL app in Chromium.
@@ -153,7 +154,7 @@ test('csv-review: the scenario opens the existing non-adopting review without a 
   await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'idle')
 })
 
-test('pipeline-demo: loading the bundled YAML does not bind or run the pipeline', async ({
+test('pipeline-demo: load → refused unbound run → explicit bind to open dataset → run completes', async ({
   page,
 }) => {
   test.setTimeout(120_000)
@@ -184,4 +185,45 @@ test('pipeline-demo: loading the bundled YAML does not bind or run the pipeline'
   // A run still needs its own click, and refuses while no source is bound.
   await page.getByTestId('pipeline-run').click()
   await expect(page.getByTestId('pipeline-run-refused')).toBeVisible()
+
+  // Bind the customers source node explicitly to the open customers.csv
+  // through the per-node primary control (no OS picker).
+  const customersNode = pipelineNode(page, 'customers')
+  const bindOpenDataset = customersNode.getByTestId('pipeline-bind-open-dataset')
+  await expect(bindOpenDataset).toHaveText('Use the open dataset')
+  await bindOpenDataset.click()
+  await expect(customersNode.getByTestId('pipeline-source-bound')).toBeVisible()
+  await expect(customersNode.getByTestId('pipeline-source-pending')).toHaveCount(0)
+  await expect(page.getByTestId('pipeline-summary')).not.toContainText('awaiting')
+
+  // The run control has its own explicit click and completes on the real
+  // engine: 5 source rows → 5 renamed → 2 SG → 1 aggregated country row.
+  await page.getByTestId('pipeline-run').click()
+  await expect(page.getByTestId('pipeline-run-status')).toHaveAttribute('data-state', 'completed', {
+    timeout: 60_000,
+  })
+  await expect(page.getByTestId('pipeline-run-status')).toHaveText(
+    'Completed — 4 of 4 nodes materialized.',
+  )
+  for (const [nodeId, statusText] of [
+    ['customers', 'Done · 5 rows'],
+    ['renamed', 'Done · 5 rows'],
+    ['sg_only', 'Done · 2 rows'],
+    ['by_country', 'Done · 1 row'],
+  ] as const) {
+    await expect(pipelineNode(page, nodeId).getByTestId('pipeline-node-status')).toHaveText(
+      statusText,
+    )
+  }
+
+  // The completed terminal SQL node opens a grid-native preview.
+  await pipelineNode(page, 'by_country').getByTestId('pipeline-preview-open').click()
+  const preview = page.getByTestId('pipeline-preview')
+  await expect(preview.getByTestId('pipeline-preview-meta')).toContainText('by_country', {
+    timeout: 20_000,
+  })
+  await expect(preview.getByTestId('pipeline-preview-sql')).toContainText('GROUP BY')
+  const previewGrid = preview.getByTestId('pipeline-preview-grid')
+  await expect(previewGrid.getByTestId('grid-header-name')).toHaveText(['country', 'customers'])
+  await expect(previewGrid.getByTestId('grid-cell')).toHaveText(['SG', '2'])
 })

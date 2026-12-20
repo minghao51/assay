@@ -97,6 +97,16 @@ const h = vi.hoisted(() => ({
   }>,
   pickerCalls: 0,
   pickName: 'replacement.csv',
+  pickDeferred: false,
+  pendingPickers: [] as Array<{
+    resolve: (value: { source: { getFile: () => Promise<File> } }) => void
+    reject: (reason?: unknown) => void
+  }>,
+  openDeferred: false,
+  pendingOpens: [] as Array<{
+    resolve: (value: { kind: 'table'; id: string }) => void
+    reject: (reason?: unknown) => void
+  }>,
   validateCalls: 0,
   stageComparisonCalls: 0,
   profileCalls: 0,
@@ -210,7 +220,19 @@ vi.mock('@assay/data-sources/browser', async (importOriginal) => {
     ...actual,
     pickDataFile: async (): Promise<{ source: { getFile: () => Promise<File> } }> => {
       h.pickerCalls += 1
-      const file = new File(['id,note\n1,one\n'], h.pickName)
+      const name = h.pickName
+      if (h.pickDeferred) {
+        return await new Promise((resolve, reject) => {
+          h.pendingPickers.push({
+            resolve: () =>
+              resolve({
+                source: { getFile: async () => new File(['id,note\n1,one\n'], name) },
+              }),
+            reject,
+          })
+        })
+      }
+      const file = new File(['id,note\n1,one\n'], name)
       return { source: { getFile: async () => file } }
     },
   }
@@ -228,6 +250,11 @@ vi.mock('./lib/engine', () => ({
       h.nextTableId += 1
       const handle: EngineTableHandle = { kind: 'table', id }
       h.tables[id] = SCHEMA_BY_FILE[source.name] ?? DEFAULT_TABLE
+      if (h.openDeferred) {
+        return await new Promise<EngineTableHandle>((resolve, reject) => {
+          h.pendingOpens.push({ resolve: () => resolve(handle), reject })
+        })
+      }
       return handle
     },
     schema: async (handle: EngineTableHandle) =>
@@ -290,6 +317,10 @@ beforeEach(() => {
   h.openCalls = []
   h.pickerCalls = 0
   h.pickName = 'replacement.csv'
+  h.pickDeferred = false
+  h.pendingPickers = []
+  h.openDeferred = false
+  h.pendingOpens = []
   h.validateCalls = 0
   h.stageComparisonCalls = 0
   h.profileCalls = 0
@@ -565,6 +596,122 @@ describe('lifecycle — a non-scenario replacement clears demo follow-ups', () =
     expect(screen.getByTestId('grid-column-count').textContent).toBe('2')
     // The reset cleared the scenario context: no stale demo follow-up remains.
     expect(screen.getByTestId('validation-contract-none')).toBeTruthy()
+    expect(screen.queryByTestId('validation-load-demo-contract')).toBeNull()
+    expect(screen.queryByTestId('diff-load-demo-comparison')).toBeNull()
+    expect(screen.queryByTestId('pipeline-load-demo')).toBeNull()
+  })
+})
+
+describe('lifecycle — a superseded open cannot clear or resurrect a scenario context', () => {
+  it('a stale open rejection does not clear a newer scenario demo follow-up', async () => {
+    render(<App />)
+    await waitForIdle()
+
+    // Start a normal idle open whose picker settles late.
+    h.pickDeferred = true
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('open-button'))
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('opening')
+    })
+    expect(h.pendingPickers).toHaveLength(1)
+    h.pickDeferred = false
+
+    // Cancel it, then activate a newer scenario on a fresh session.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('open-cancel'))
+    })
+    await waitForIdle()
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('demo-scenario-validate-repair'))
+    })
+    await waitForReady()
+    expect(screen.getByTestId('validation-load-demo-contract')).toBeTruthy()
+    expect(screen.getByTestId('grid-total-rows').textContent).toBe('4')
+
+    // The superseded picker rejects after the newer scenario is live: it must
+    // neither surface an error frame nor clear the new scenario context.
+    await act(async () => {
+      h.pendingPickers[0]?.reject(new Error('superseded picker rejected'))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
+    expect(screen.queryByTestId('open-error')).toBeNull()
+    expect(screen.getByTestId('grid-total-rows').textContent).toBe('4')
+    expect(screen.getByTestId('grid-column-count').textContent).toBe('4')
+    expect(screen.getByTestId('validation-contract-none')).toBeTruthy()
+    expect(screen.getByTestId('validation-load-demo-contract')).toBeTruthy()
+    expect(screen.queryByTestId('diff-load-demo-comparison')).toBeNull()
+    expect(screen.queryByTestId('pipeline-load-demo')).toBeNull()
+  })
+
+  it('a superseded scenario open resolving late cannot resurrect its demo follow-up', async () => {
+    render(<App />)
+    await waitForIdle()
+
+    // Start the pipeline-demo scenario open but hold its engine open.
+    h.openDeferred = true
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('demo-scenario-pipeline-demo'))
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('opening')
+    })
+    expect(h.pendingOpens).toHaveLength(1)
+    h.openDeferred = false
+
+    // Cancel and activate a different scenario before the first open resolves.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('open-cancel'))
+    })
+    await waitForIdle()
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('demo-scenario-validate-repair'))
+    })
+    await waitForReady()
+    expect(screen.getByTestId('validation-load-demo-contract')).toBeTruthy()
+    expect(screen.queryByTestId('pipeline-load-demo')).toBeNull()
+
+    // Resolve the superseded open: it must neither publish its dataset nor
+    // resurrect the stale pipeline-demo context over the newer scenario.
+    await act(async () => {
+      h.pendingOpens[0]?.resolve({ kind: 'table', id: 't1' })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
+    expect(screen.getByTestId('grid-total-rows').textContent).toBe('4')
+    expect(screen.getByTestId('grid-column-count').textContent).toBe('4')
+    expect(screen.getByTestId('validation-load-demo-contract')).toBeTruthy()
+    expect(screen.queryByTestId('pipeline-load-demo')).toBeNull()
+    expect(screen.getByTestId('pipeline-zero-state')).toBeTruthy()
+  })
+})
+
+describe('lifecycle — a failed scenario open leaves no demo follow-up', () => {
+  it('reaches the honest error frame with no demo follow-up visible', async () => {
+    render(<App />)
+    await waitForIdle()
+
+    h.openDeferred = true
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('demo-scenario-validate-repair'))
+    })
+    await waitFor(() => {
+      expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('opening')
+    })
+
+    await act(async () => {
+      h.pendingOpens[0]?.reject(new Error('synthetic scenario open failure'))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    await waitFor(() => {
+      expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('error')
+    })
+    expect(screen.getByTestId('open-error')).toBeTruthy()
     expect(screen.queryByTestId('validation-load-demo-contract')).toBeNull()
     expect(screen.queryByTestId('diff-load-demo-comparison')).toBeNull()
     expect(screen.queryByTestId('pipeline-load-demo')).toBeNull()
