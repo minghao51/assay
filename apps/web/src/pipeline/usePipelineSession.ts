@@ -120,6 +120,12 @@ export interface PipelineSession {
   readonly preview: PipelinePreviewState
   readonly dcrExport: DcrExportState
   readonly openPipelineFile: () => void
+  /**
+   * Built-in demo scenario follow-up (ADR 0056): load an already-constructed
+   * pipeline `File` through the same text parse → validate → compile path as
+   * the picker open, bypassing only the picker. Nothing is bound or run.
+   */
+  readonly loadPipelineFile: (file: File) => void
   readonly bindSourceDataset: (nodeId: string) => void
   readonly bindContract: (nodeId: string) => void
   /**
@@ -295,6 +301,66 @@ export function usePipelineSession(params: PipelineSessionParams): PipelineSessi
     return session.registerReset(reset)
   }, [session])
 
+  /**
+   * Shared tail of both open paths (picker and bundled demo file): read the
+   * File as text, parse → validate → compile the DATA subgraph, then publish
+   * the loaded state with clean bindings. The caller owns the `opening` state
+   * and the session-token checks around acquisition; this applies the same
+   * token guard after its own await.
+   */
+  const loadPipelineFileContents = useCallback(
+    (file: File, sessionId: number): void => {
+      void (async () => {
+        let text: string
+        try {
+          text = await file.text()
+        } catch {
+          if (session.tokenRef.current !== sessionId) return
+          setFileState({ kind: 'read-failed' })
+          return
+        }
+        if (session.tokenRef.current !== sessionId) return
+        const parsed = parsePipeline(text)
+        if (!parsed.ok) {
+          setFileState({ kind: 'parse-error', errors: parsed.errors })
+          return
+        }
+        const validation = validatePipeline(parsed.pipeline)
+        if (!validation.ok) {
+          setFileState({ kind: 'invalid', errors: validation.errors })
+          return
+        }
+        // Compile the DATA subgraph only: p2-3 refuses the reserved gate
+        // classes by design, and the p2-4 runner binds/executes them. The
+        // data subgraph is always a valid DAG on its own (a data node can
+        // never depend on a gated node — the port rule).
+        const compiled = compilePipeline(dataSubgraph(parsed.pipeline))
+        if (!compiled.ok) {
+          setFileState({ kind: 'invalid', errors: compiled.errors })
+          return
+        }
+        // A new pipeline supersedes any in-flight run of the previous one and
+        // starts with clean bindings (bindings are per-pipeline picks).
+        runTokenRef.current += 1
+        previewTokenRef.current += 1
+        guardRef.current?.invalidate()
+        guardRef.current = null
+        setBindings({})
+        setContractBindings({})
+        setRunState({ kind: 'idle' })
+        setPreview({ kind: 'closed' })
+        setDcrExport({ kind: 'idle' })
+        setFileState({
+          kind: 'loaded',
+          pipeline: parsed.pipeline,
+          plan: compiled.plan,
+          order: validation.order,
+        })
+      })()
+    },
+    [session],
+  )
+
   const openPipelineFile = useCallback((): void => {
     const sessionId = session.tokenRef.current
     void (async () => {
@@ -324,53 +390,18 @@ export function usePipelineSession(params: PipelineSessionParams): PipelineSessi
         return
       }
       if (session.tokenRef.current !== sessionId) return
-      let text: string
-      try {
-        text = await file.text()
-      } catch {
-        if (session.tokenRef.current !== sessionId) return
-        setFileState({ kind: 'read-failed' })
-        return
-      }
-      if (session.tokenRef.current !== sessionId) return
-      const parsed = parsePipeline(text)
-      if (!parsed.ok) {
-        setFileState({ kind: 'parse-error', errors: parsed.errors })
-        return
-      }
-      const validation = validatePipeline(parsed.pipeline)
-      if (!validation.ok) {
-        setFileState({ kind: 'invalid', errors: validation.errors })
-        return
-      }
-      // Compile the DATA subgraph only: p2-3 refuses the reserved gate
-      // classes by design, and the p2-4 runner binds/executes them. The
-      // data subgraph is always a valid DAG on its own (a data node can
-      // never depend on a gated node — the port rule).
-      const compiled = compilePipeline(dataSubgraph(parsed.pipeline))
-      if (!compiled.ok) {
-        setFileState({ kind: 'invalid', errors: compiled.errors })
-        return
-      }
-      // A new pipeline supersedes any in-flight run of the previous one and
-      // starts with clean bindings (bindings are per-pipeline picks).
-      runTokenRef.current += 1
-      previewTokenRef.current += 1
-      guardRef.current?.invalidate()
-      guardRef.current = null
-      setBindings({})
-      setContractBindings({})
-      setRunState({ kind: 'idle' })
-      setPreview({ kind: 'closed' })
-      setDcrExport({ kind: 'idle' })
-      setFileState({
-        kind: 'loaded',
-        pipeline: parsed.pipeline,
-        plan: compiled.plan,
-        order: validation.order,
-      })
+      loadPipelineFileContents(file, sessionId)
     })()
-  }, [session])
+  }, [session, loadPipelineFileContents])
+
+  const loadPipelineFile = useCallback(
+    (file: File): void => {
+      const sessionId = session.tokenRef.current
+      setFileState({ kind: 'opening' })
+      loadPipelineFileContents(file, sessionId)
+    },
+    [session, loadPipelineFileContents],
+  )
 
   const bindSourceDataset = useCallback(
     (nodeId: string): void => {
@@ -881,6 +912,7 @@ export function usePipelineSession(params: PipelineSessionParams): PipelineSessi
     runState,
     preview,
     openPipelineFile,
+    loadPipelineFile,
     bindSourceDataset,
     bindContract,
     bindOpenDataset,

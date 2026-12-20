@@ -21,7 +21,6 @@ import type { ColumnSchema } from '@assay/grid'
 import { pickDataFile } from '@assay/data-sources/browser'
 import type { PickedDataFile } from '@assay/data-sources/browser'
 import { detectFormatFromFileName } from '@assay/data-sources/browser'
-import nestedFixtureText from '../../../fixtures/jsonl/nested.jsonl?raw'
 import { DataGrid } from './grid/DataGrid'
 import type { EditorReportState, GridQueryBusy } from './grid/DataGrid'
 import { DuckDbGridProvider } from './grid/provider'
@@ -135,6 +134,18 @@ import { TelemetryProvider } from './telemetry/TelemetryContext'
 import { TelemetryDisclosure } from './telemetry/TelemetryDisclosure'
 import { TelemetrySettings } from './telemetry/TelemetrySettings'
 import { WorkbenchHelp, WORKBENCH_HELP_OPEN_LABEL } from './help/WorkbenchHelp'
+import {
+  demoComparisonFile,
+  demoContractFile,
+  demoPipelineFile,
+  scenarioDatasetFile,
+} from './showcase/assets'
+import {
+  SHOWCASE_SCENARIOS,
+  SHOWCASE_SECTION_ARIA_LABEL,
+  SHOWCASE_SECTION_LABEL,
+  type ScenarioId,
+} from './showcase/scenarios'
 
 /**
  * D02a seam. The three shell section summaries moved verbatim to
@@ -511,6 +522,22 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
    */
   const [activeTask, setActiveTask] = useState<WorkbenchTaskId>(DEFAULT_WORKBENCH_TASK)
   const [jumpOrigin, setJumpOrigin] = useState<'validation' | 'diff' | null>(null)
+  /**
+   * Built-in demo scenario context (ADR 0056). In-memory UI state only: it
+   * marks which bundled scenario opened the current dataset so the matching
+   * panel zero state may offer its one explicit follow-up button. The session
+   * reset clears it on every new open/adoption/cancel/fault, and a follow-up
+   * scenario open sets it only after the reset ran (the pending ref below).
+   */
+  const [scenarioContext, setScenarioContext] = useState<ScenarioId | null>(null)
+  const pendingScenarioRef = useRef<ScenarioId | null>(null)
+  useEffect(
+    () =>
+      datasetSession.registerReset(() => {
+        setScenarioContext(null)
+      }),
+    [datasetSession],
+  )
   useEffect(
     () =>
       datasetSession.registerReset(() => {
@@ -1525,6 +1552,21 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
     setRecordRequest(null)
   }, [])
 
+  /**
+   * ADR 0056: stable follow-up handlers for the three panel zero states. Each
+   * reuses the existing file-handling path unchanged — loading/staging only,
+   * never running, binding or adopting anything on its own.
+   */
+  const loadDemoContract = useCallback(() => {
+    handleContractFile(demoContractFile())
+  }, [handleContractFile])
+  const stageDemoComparison = useCallback(() => {
+    handleComparisonFile(demoComparisonFile())
+  }, [handleComparisonFile])
+  const loadDemoPipeline = useCallback(() => {
+    pipeline.loadPipelineFile(demoPipelineFile())
+  }, [pipeline])
+
   /** One-shot file source consumed by the normal open flow for the idle example action. */
   const exampleFileRef = useRef<File | null>(null)
 
@@ -1778,6 +1820,14 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
     // rather than clobbering the newer phase.
     const exampleFile = exampleFileRef.current
     exampleFileRef.current = null
+    /**
+     * ADR 0056: a scenario open consumes its pending context here, before the
+     * session reset runs, and re-installs it only after the reset succeeded
+     * (so the reset cannot race the activation and a regular open leaves no
+     * demo follow-up behind).
+     */
+    const pendingScenario = pendingScenarioRef.current
+    pendingScenarioRef.current = null
     const droppedFile = pendingDropFileRef.current
     pendingDropFileRef.current = null
     /**
@@ -1804,6 +1854,7 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
     const start = beginOpen()
     if (start.kind === 'faulted') return
     const session = start.token
+    if (pendingScenario !== null) setScenarioContext(pendingScenario)
     // au3-12: warm the below-fold panel chunks in parallel with the open flow
     // so they are resident by `ready` (see `lib/bottom-panels.ts`).
     // Swallow a warm-up rejection here: the awaited re-call below re-rejects
@@ -1933,7 +1984,10 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
     } catch (error) {
       // A stale chain must not surface its failure over the newer phase; the
       // owner emits the value-free `dataset_open_failed` reason enum and the
-      // terminal error frame only for the live session.
+      // terminal error frame only for the live session. A failed open leaves
+      // no active scenario context (only for the live session, so a superseded
+      // chain cannot clear a newer scenario).
+      if (isCurrentSession(session)) setScenarioContext(null)
       failOpen(session, error)
     }
   }, [beginOpen, clearReviewStopped, failOpen, grid, isCurrentSession, publishIdle, publishReady])
@@ -1950,6 +2004,40 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
    * session token and the phase, so a pick that resolves after a newer open is
    * dropped instead of resurrecting the review over the new dataset.
    */
+  /**
+   * ADR 0056: start one built-in demo scenario from the idle screen. Every
+   * scenario bypasses only the picker (its bundled synthetic `File` is built
+   * in memory) and rejoins an existing guarded path: the ordinary open chain
+   * for datasets, or the existing non-adopting CSV review for `csv-review`.
+   * Nothing is loaded, staged, bound, run or adopted automatically.
+   */
+  const startScenarioFromIdle = (id: ScenarioId): void => {
+    if (phaseRef.current.kind !== 'idle') return
+    if (
+      openControlBlocked({
+        phase: phase.kind,
+        intentActive: intent.kind !== 'none',
+        openModal,
+      })
+    ) {
+      return
+    }
+    if (id === 'csv-review') {
+      setScenarioContext('csv-review')
+      presentCsvReview({
+        mode: 'idle',
+        file: scenarioDatasetFile('csv-review'),
+        identity: null,
+        startPhase: phaseRef.current,
+        intentSeq: 0,
+      })
+      return
+    }
+    pendingScenarioRef.current = id
+    exampleFileRef.current = scenarioDatasetFile(id)
+    void openDataFile()
+  }
+
   const startCsvReviewFromIdle = (): void => {
     if (phaseRef.current.kind !== 'idle') return
     const session = currentToken()
@@ -2176,6 +2264,7 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
             }}
             onStop={() => {
               stopCsvReview(csvReview)
+              setScenarioContext((previous) => (previous === 'csv-review' ? null : previous))
             }}
           />
         )}
@@ -2299,13 +2388,45 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
                   className="example-button"
                   data-testid="example-data-button"
                   onClick={() => {
-                    exampleFileRef.current = new File([nestedFixtureText], 'nested.jsonl')
+                    exampleFileRef.current = scenarioDatasetFile('explore-nested')
                     void openDataFile()
                   }}
                 >
                   {IDLE_EXAMPLE_ACTION}
                 </button>
                 <p data-testid="example-data-helper">{IDLE_EXAMPLE_HELPER}</p>
+              </div>
+              <div className="demo-scenarios" data-testid="demo-scenarios">
+                <p className="demo-scenarios-label" data-testid="demo-scenarios-label">
+                  {SHOWCASE_SECTION_LABEL}
+                </p>
+                <ul className="demo-scenarios-list" aria-label={SHOWCASE_SECTION_ARIA_LABEL}>
+                  {SHOWCASE_SCENARIOS.map((scenario) => (
+                    <li key={scenario.id} className="demo-scenario">
+                      <button
+                        type="button"
+                        className="demo-scenario-button"
+                        data-testid={`demo-scenario-${scenario.id}`}
+                        disabled={openControlBlocked({
+                          phase: phase.kind,
+                          intentActive: intent.kind !== 'none',
+                          openModal,
+                        })}
+                        onClick={() => {
+                          startScenarioFromIdle(scenario.id)
+                        }}
+                      >
+                        {scenario.title}
+                      </button>
+                      <p
+                        className="demo-scenario-description"
+                        data-testid={`demo-scenario-${scenario.id}-description`}
+                      >
+                        {scenario.description}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
               </div>
             </>
           )}
@@ -2740,6 +2861,11 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
                           datasetColumns={schemaColumns}
                           activeFilterCount={modelFilters.length}
                           onContractFile={handleContractFile}
+                          onLoadDemoContract={
+                            scenarioContext === 'validate-repair' && contractState.kind === 'none'
+                              ? loadDemoContract
+                              : undefined
+                          }
                           onValidate={handleValidate}
                           onCancelValidate={handleCancelValidate}
                           onJumpToSample={handleJumpToSample}
@@ -2772,6 +2898,12 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
                           stale={diffStale}
                           jumpError={diffJumpError}
                           onComparisonFile={handleComparisonFile}
+                          onStageDemoComparison={
+                            scenarioContext === 'compare-versions' &&
+                            comparisonState.kind === 'none'
+                              ? stageDemoComparison
+                              : undefined
+                          }
                           onRunDiff={handleRunDiff}
                           onCancelDiff={handleCancelDiff}
                           onJumpToSample={handleJumpToDiffSample}
@@ -2879,6 +3011,12 @@ export function App({ telemetry: injectedTelemetry }: AppProps = {}) {
                           runState={pipeline.runState}
                           preview={pipeline.preview}
                           onOpenPipelineFile={pipeline.openPipelineFile}
+                          onLoadDemoPipeline={
+                            scenarioContext === 'pipeline-demo' &&
+                            pipeline.fileState.kind === 'none'
+                              ? loadDemoPipeline
+                              : undefined
+                          }
                           onBindSource={pipeline.bindSourceDataset}
                           onBindContract={pipeline.bindContract}
                           openDatasetAvailable={phase.kind === 'ready'}

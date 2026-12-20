@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DiffReport, KeyCandidate, KeyInferenceResult } from '@assay/diff'
 import type { ComparisonState, DiffRunState } from './DiffPanel'
@@ -50,7 +50,7 @@ const staged = (candidates: readonly KeyCandidate[]): ComparisonState => {
 
 const NOOP_RUN_STATE: DiffRunState = { kind: 'idle' }
 
-function renderPanel(comparison: ComparisonState): void {
+function renderPanel(comparison: ComparisonState, onStageDemoComparison?: () => void): void {
   render(
     <DiffPanel
       comparison={comparison}
@@ -58,6 +58,7 @@ function renderPanel(comparison: ComparisonState): void {
       stale={false}
       jumpError={null}
       onComparisonFile={() => {}}
+      onStageDemoComparison={onStageDemoComparison}
       onRunDiff={() => {}}
       onCancelDiff={() => {}}
       onJumpToSample={() => {}}
@@ -124,5 +125,40 @@ describe('DiffPanel A/B orientation copy (rd-5 D1)', () => {
     )
     expect(screen.getByTestId('diff-comparison-rows').textContent).toBe('3 rows')
     expect(screen.getByTestId('diff-comparison-columns').textContent).toBe('0')
+  })
+})
+
+/**
+ * ADR 0056 — the built-in demo scenario follow-up. The button renders only in
+ * the no-comparison zero state and only when App passed the handler (matching
+ * scenario active). Staging the demo B side is not running the diff.
+ */
+describe('demo scenario follow-up — comparison zero state', () => {
+  it('renders the explicit demo button and helper only when a handler is supplied', () => {
+    const onStage = vi.fn()
+    renderPanel({ kind: 'none' }, onStage)
+
+    const button = screen.getByTestId('diff-load-demo-comparison')
+    expect(button.textContent).toBe('Stage demo comparison')
+    expect(screen.getByTestId('diff-demo-comparison-helper').textContent).toContain(
+      'bundled synthetic second version',
+    )
+    fireEvent.click(button)
+    expect(onStage).toHaveBeenCalledTimes(1)
+    // Existing zero-state copy is unchanged beside it.
+    expect(screen.getByTestId('diff-comparison-none').textContent).toBe(
+      'No comparison staged. Open a second dataset version to compare against the open dataset (A).',
+    )
+  })
+
+  it('omits the demo button without a handler and outside the none state', () => {
+    renderPanel({ kind: 'none' })
+    expect(screen.queryByTestId('diff-demo-comparison')).toBeNull()
+    expect(screen.queryByTestId('diff-load-demo-comparison')).toBeNull()
+    cleanup()
+
+    renderPanel(staged([]), vi.fn())
+    expect(screen.queryByTestId('diff-load-demo-comparison')).toBeNull()
+    expect(screen.queryByTestId('diff-demo-comparison-helper')).toBeNull()
   })
 })

@@ -26,6 +26,7 @@ import type {
 import { sanitizePipelineText } from './sanitize'
 import { dcrExportableNodeIds } from './dcr-export'
 import { DataGrid } from '../grid/DataGrid'
+import { DEMO_PIPELINE_ACTION, DEMO_PIPELINE_HELPER } from '../showcase/scenarios'
 
 /**
  * The Pipeline workbench section body (p-5; p2-6 preview/gates/lineage).
@@ -66,6 +67,12 @@ export interface PipelinePanelProps {
   readonly runState: PipelineRunState
   readonly preview: PipelinePreviewState
   readonly onOpenPipelineFile: () => void
+  /**
+   * Built-in demo scenario follow-up (ADR 0056): supplied only while the
+   * matching scenario is active, and rendered only in the no-pipeline zero
+   * state. Loading is not binding or running — both still need their own click.
+   */
+  readonly onLoadDemoPipeline?: () => void
   readonly onBindSource: (nodeId: string) => void
   readonly onBindContract: (nodeId: string) => void
   /**
@@ -205,6 +212,7 @@ function useContractBindRevisions(
 
 export function PipelinePanel({
   fileState,
+  onLoadDemoPipeline,
   bindings,
   contractBindings,
   runState,
@@ -407,10 +415,27 @@ export function PipelinePanel({
       </div>
 
       {fileState.kind === 'none' && (
-        <p className="pipeline-zero-state" data-testid="pipeline-zero-state">
-          No pipeline open. Open a pipeline YAML (.yaml/.yml) to inspect its nodes, bind its source
-          datasets, and run it on the local engine.
-        </p>
+        <>
+          <p className="pipeline-zero-state" data-testid="pipeline-zero-state">
+            No pipeline open. Open a pipeline YAML (.yaml/.yml) to inspect its nodes, bind its
+            source datasets, and run it on the local engine.
+          </p>
+          {onLoadDemoPipeline !== undefined && (
+            <div className="demo-next-step" data-testid="pipeline-demo">
+              <button
+                type="button"
+                className="demo-next-step-button"
+                data-testid="pipeline-load-demo"
+                onClick={onLoadDemoPipeline}
+              >
+                {DEMO_PIPELINE_ACTION}
+              </button>
+              <p className="demo-next-step-helper" data-testid="pipeline-demo-helper">
+                {DEMO_PIPELINE_HELPER}
+              </p>
+            </div>
+          )}
+        </>
       )}
       {fileState.kind === 'opening' && (
         <p className="pipeline-opening" data-testid="pipeline-opening">

@@ -51,6 +51,7 @@ import {
 } from './report-export'
 import type { ReportExportFormat } from './report-export'
 import type { FilterFailureRecovery } from '../grid/filter-failure'
+import { DEMO_CONTRACT_ACTION, DEMO_CONTRACT_HELPER } from '../showcase/scenarios'
 import type {
   SaveDestination,
   SaveStrategy,
@@ -113,6 +114,13 @@ export interface ValidationPanelProps {
   readonly activeFilterCount: number
   /** A contract file was picked; the App reads + parses it. */
   readonly onContractFile: (file: File) => void
+  /**
+   * Built-in demo scenario follow-up (ADR 0056): supplied only while the
+   * matching scenario is active, and rendered only in the contract-none zero
+   * state. Loading is not validating — the Validate control still needs its
+   * own click.
+   */
+  readonly onLoadDemoContract?: () => void
   readonly onValidate: () => void
   readonly onCancelValidate: () => void
   /** Jump the grid + inspector to this sample's logical row. */
@@ -187,6 +195,7 @@ export function ValidationPanel({
   datasetColumns,
   activeFilterCount,
   onContractFile,
+  onLoadDemoContract,
   onValidate,
   onCancelValidate,
   onJumpToSample,
@@ -343,6 +352,21 @@ export function ValidationPanel({
               </p>
             )}
           </div>
+          {onLoadDemoContract !== undefined && (
+            <div className="demo-next-step" data-testid="validation-demo-contract">
+              <button
+                type="button"
+                className="demo-next-step-button"
+                data-testid="validation-load-demo-contract"
+                onClick={onLoadDemoContract}
+              >
+                {DEMO_CONTRACT_ACTION}
+              </button>
+              <p className="demo-next-step-helper" data-testid="validation-demo-contract-helper">
+                {DEMO_CONTRACT_HELPER}
+              </p>
+            </div>
+          )}
         </>
       )}
       {contractState.kind === 'too-large' && (

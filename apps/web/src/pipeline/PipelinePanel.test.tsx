@@ -427,3 +427,42 @@ describe('pipeline panel — EW-02D open-dataset scope sentence', () => {
     )
   })
 })
+
+/**
+ * ADR 0056 — the built-in demo scenario follow-up. The button renders only in
+ * the no-pipeline zero state and only when App passed the handler (matching
+ * scenario active). Loading a demo pipeline is not binding or running it.
+ */
+describe('demo scenario follow-up — pipeline zero state', () => {
+  it('renders the explicit demo button and helper only when a handler is supplied', () => {
+    const onLoad = vi.fn()
+    render(
+      <PipelinePanel
+        {...panelProps({
+          fileState: { kind: 'none' },
+          onLoadDemoPipeline: onLoad,
+        })}
+      />,
+    )
+
+    expect(screen.getByTestId('pipeline-zero-state')).toBeTruthy()
+    const button = screen.getByTestId('pipeline-load-demo')
+    expect(button.textContent).toBe('Load demo pipeline')
+    expect(screen.getByTestId('pipeline-demo-helper').textContent).toContain(
+      'bundled synthetic pipeline YAML',
+    )
+    fireEvent.click(button)
+    expect(onLoad).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('pipeline-open').textContent).toBe('Open a pipeline file…')
+  })
+
+  it('omits the demo button without a handler and outside the none state', () => {
+    const { rerender } = render(<PipelinePanel {...panelProps({ fileState: { kind: 'none' } })} />)
+    expect(screen.queryByTestId('pipeline-demo')).toBeNull()
+    expect(screen.queryByTestId('pipeline-load-demo')).toBeNull()
+
+    rerender(<PipelinePanel {...panelProps({ onLoadDemoPipeline: vi.fn() })} />)
+    expect(screen.queryByTestId('pipeline-load-demo')).toBeNull()
+    expect(screen.queryByTestId('pipeline-demo-helper')).toBeNull()
+  })
+})

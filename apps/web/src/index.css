@@ -4108,3 +4108,90 @@ h1 {
   flex: 1 1 18rem;
   margin: 0;
 }
+
+/* ---- ADR 0056: built-in demo scenarios -----------------------------------
+ *
+ * The idle scenario list sits under the existing open-flow controls and the
+ * matching panel zero-state follow-up reuses the same quiet secondary-control
+ * treatment. Both are presentation only: no palette, no motion, no global
+ * selector and no change to any ready-frame geometry.
+ */
+.demo-scenarios {
+  margin: var(--space-4) 0 0;
+  max-width: 52rem;
+}
+
+.demo-scenarios-label {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-size-metadata);
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+
+.demo-scenarios-list {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.demo-scenario {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.demo-scenario-description,
+.demo-next-step-helper {
+  margin: 0;
+  font-size: var(--font-size-metadata);
+  line-height: 1.35;
+  color: var(--color-text-muted);
+}
+
+.demo-next-step {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin: var(--space-2) 0;
+}
+
+.demo-scenario-button,
+.demo-next-step-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-alt);
+  color: var(--color-text);
+  font-family: var(--font-family-ui);
+  font-size: var(--font-size-ui);
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.demo-scenario-button:hover:not(:disabled),
+.demo-next-step-button:hover:not(:disabled) {
+  background: var(--color-hover);
+}
+
+.demo-scenario-button:disabled,
+.demo-next-step-button:disabled {
+  border-color: var(--color-border-muted);
+  background: var(--color-hover);
+  color: var(--color-text-muted);
+  cursor: not-allowed;
+}
+
+.demo-scenario-button:focus-visible,
+.demo-next-step-button:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}

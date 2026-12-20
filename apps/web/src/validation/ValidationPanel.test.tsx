@@ -76,6 +76,7 @@ interface Overrides {
   readonly filterError?: string | null
   readonly filterRecovery?: ValidationPanelProps['filterRecovery']
   readonly onFilterRecover?: ValidationPanelProps['onFilterRecover']
+  readonly onLoadDemoContract?: ValidationPanelProps['onLoadDemoContract']
 }
 
 function renderPanel(overrides: Overrides = {}): void {
@@ -93,6 +94,7 @@ function renderPanel(overrides: Overrides = {}): void {
       datasetColumns={overrides.datasetColumns ?? COLUMNS}
       activeFilterCount={overrides.activeFilterCount ?? 0}
       onContractFile={() => {}}
+      onLoadDemoContract={overrides.onLoadDemoContract}
       onValidate={() => {}}
       onCancelValidate={() => {}}
       onJumpToSample={() => {}}
@@ -410,5 +412,47 @@ describe('C02 parity — the recovery control beside the filter alert', () => {
     expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
     expect(screen.getByTestId('validation-filter-error').textContent).toBe(RELOAD)
     expect(onFilterRecover).not.toHaveBeenCalled()
+  })
+})
+
+/**
+ * ADR 0056 — the built-in demo scenario follow-up. The panel only renders the
+ * button in its contract-none zero state and only when App passed the handler
+ * (which it does only while the matching scenario context is active). Loading
+ * the demo contract is not validating: nothing here calls onValidate.
+ */
+describe('demo scenario follow-up — contract zero state', () => {
+  it('renders the explicit demo button and helper only when a handler is supplied', () => {
+    const onLoad = vi.fn()
+    renderPanel({ onLoadDemoContract: onLoad })
+
+    expect(screen.getByTestId('validation-contract-none')).toBeTruthy()
+    const button = screen.getByTestId('validation-load-demo-contract')
+    expect(button.textContent).toBe('Load demo contract')
+    expect(screen.getByTestId('validation-demo-contract-helper').textContent).toContain(
+      'bundled synthetic contract',
+    )
+    fireEvent.click(button)
+    expect(onLoad).toHaveBeenCalledTimes(1)
+    // The existing starter-contract control is untouched beside it.
+    expect(screen.getByTestId('validation-starter-contract').textContent).toBe(
+      'Download a starter contract',
+    )
+  })
+
+  it('omits the demo button when no handler is supplied', () => {
+    renderPanel()
+    expect(screen.queryByTestId('validation-demo-contract')).toBeNull()
+    expect(screen.queryByTestId('validation-load-demo-contract')).toBeNull()
+  })
+
+  it('omits the demo button outside the contract-none zero state', () => {
+    renderPanel({
+      contractState: { kind: 'loaded', contract: CONTRACT },
+      onLoadDemoContract: vi.fn(),
+    })
+    expect(screen.getByTestId('validation-contract-info')).toBeTruthy()
+    expect(screen.queryByTestId('validation-load-demo-contract')).toBeNull()
+    expect(screen.queryByTestId('validation-demo-contract-helper')).toBeNull()
   })
 })

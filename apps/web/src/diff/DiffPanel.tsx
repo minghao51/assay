@@ -75,6 +75,7 @@ import type {
   SaveStrategy,
   WritableSaveDestination,
 } from '../export/save-destination'
+import { DEMO_COMPARISON_ACTION, DEMO_COMPARISON_HELPER } from '../showcase/scenarios'
 
 /** One column as the panel shows the two staged schemas. */
 export interface DiffColumn {
@@ -126,6 +127,12 @@ export interface DiffPanelProps {
   readonly jumpError: string | null
   /** A comparison file was picked; the App stages it. */
   readonly onComparisonFile: (file: File) => void
+  /**
+   * Built-in demo scenario follow-up (ADR 0056): supplied only while the
+   * matching scenario is active, and rendered only in the no-comparison zero
+   * state. Staging is not running the diff — Run row diff needs its own click.
+   */
+  readonly onStageDemoComparison?: () => void
   /**
    * Compile + run the row diff with the confirmed keys. `keySource` records
    * how they were chosen; `inference` is the verbatim C2 disclosure for an
@@ -328,6 +335,7 @@ export function DiffPanel({
   stale,
   jumpError,
   onComparisonFile,
+  onStageDemoComparison,
   onRunDiff,
   onCancelDiff,
   onJumpToSample,
@@ -435,10 +443,27 @@ export function DiffPanel({
       </div>
 
       {comparison.kind === 'none' && (
-        <p className="diff-zero-state" data-testid="diff-comparison-none">
-          No comparison staged. Open a second dataset version to compare against the open dataset
-          (A).
-        </p>
+        <>
+          <p className="diff-zero-state" data-testid="diff-comparison-none">
+            No comparison staged. Open a second dataset version to compare against the open dataset
+            (A).
+          </p>
+          {onStageDemoComparison !== undefined && (
+            <div className="demo-next-step" data-testid="diff-demo-comparison">
+              <button
+                type="button"
+                className="demo-next-step-button"
+                data-testid="diff-load-demo-comparison"
+                onClick={onStageDemoComparison}
+              >
+                {DEMO_COMPARISON_ACTION}
+              </button>
+              <p className="demo-next-step-helper" data-testid="diff-demo-comparison-helper">
+                {DEMO_COMPARISON_HELPER}
+              </p>
+            </div>
+          )}
+        </>
       )}
       {comparison.kind === 'staging' && (
         <p className="diff-status" role="status" data-testid="diff-status">

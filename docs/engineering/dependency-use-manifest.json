@@ -2852,7 +2852,7 @@
       "workspaceTarget": "packages/data-sources",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 10,
+      "useSiteCount": 11,
       "useSites": [
         {
           "file": "apps/web/src/App.csv-review.test.tsx",
@@ -2863,6 +2863,12 @@
         {
           "file": "apps/web/src/App.repair.test.tsx",
           "line": 128,
+          "via": "dynamic-import",
+          "symbols": []
+        },
+        {
+          "file": "apps/web/src/App.showcase.test.tsx",
+          "line": 208,
           "via": "dynamic-import",
           "symbols": []
         },
@@ -2907,15 +2913,9 @@
           "line": 61,
           "via": "import",
           "symbols": ["detectFormatFromFileName"]
-        },
-        {
-          "file": "apps/web/src/replace/useReplacementController.ts",
-          "line": 62,
-          "via": "import-type",
-          "symbols": ["PickedDataFile", "ShowOpenFilePickerOptions"]
         }
       ],
-      "useSitesTruncated": false,
+      "useSitesTruncated": true,
       "kind": "workspace",
       "rationale": "internal workspace link (dependencies); the importer consumes TypeScript source through the package `exports` field and the apps → ui/core → domain direction is lint-enforced",
       "pinRationale": null
@@ -3120,7 +3120,7 @@
       "workspaceTarget": "packages/engine-duckdb",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 98,
+      "useSiteCount": 99,
       "useSites": [
         {
           "file": "apps/web/src/App.column-ops.test.tsx",
@@ -3553,7 +3553,7 @@
         "react": "^18.0.0 || ^19.0.0",
         "react-dom": "^18.0.0 || ^19.0.0"
       },
-      "useSiteCount": 78,
+      "useSiteCount": 79,
       "useSites": [
         {
           "file": "apps/web/src/App.column-ops.test.tsx",
@@ -4016,7 +4016,7 @@
         "@vitest/coverage-istanbul": "4.1.11",
         "@vitest/ui": "4.1.11"
       },
-      "useSiteCount": 149,
+      "useSiteCount": 151,
       "useSites": [
         {
           "file": "apps/web/src/App.column-ops.test.tsx",
