@@ -22,7 +22,23 @@ function readAppVersion(): string {
 
 const noTelemetry = process.env['ASSAY_NO_TELEMETRY']
 
+/**
+ * Static-hosting base path (ADR 0055). Defaults to `/` so every existing build
+ * and test stays root-based; `ASSAY_WEB_BASE` is normalised to a leading and
+ * trailing slash (e.g. `assay` or `/assay` → `/assay/`) because Vite expects
+ * the public path prefix in that shape.
+ */
+export function normalizeWebBase(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? ''
+  if (trimmed === '' || trimmed === '/') return '/'
+  const leading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+  return leading.endsWith('/') ? leading : `${leading}/`
+}
+
+const webBase = normalizeWebBase(process.env['ASSAY_WEB_BASE'])
+
 export default defineConfig({
+  base: webBase,
   plugins: [react()],
   define: {
     __ASSAY_TELEMETRY_ENDPOINT__: JSON.stringify(process.env['ASSAY_TELEMETRY_ENDPOINT'] ?? ''),
