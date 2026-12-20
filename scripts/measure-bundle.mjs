@@ -848,11 +848,16 @@ export function formatReport(report) {
  * 1,054,949 B and `lazy-chunk` to 83,805 B; the desktop and CLI buckets are unchanged. The growth is
  * the bundled tiny synthetic fixture texts (4,074 B of raw fixture source) plus the scenario
  * registry/UI copy and the three panel zero-state follow-ups — no dependency change.
+ * The 2026-12-20 capability tour slice is the seventh data point (ADR 0057, doc 10 §12): a clean
+ * `pnpm build --force` measured twice with byte-identical raw figures re-bases `static-entry` to
+ * 1,061,276 B; `lazy-chunk` (83,805 B), the desktop buckets and the CLI bucket are unchanged. The
+ * growth is the new static tour content module and native dialog component (both imported by App,
+ * so they compile into the entry chunk) plus one small scoped CSS rule — no dependency change.
  */
 export const BUDGETS = [
   {
     id: 'static-entry',
-    limit: 1054949,
+    limit: 1061276,
     target: 'web',
     read: (report) => bucketRaw(report, 'web', 'static-entry'),
   },

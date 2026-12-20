@@ -546,6 +546,24 @@ total`) and measured with two consecutive `node scripts/measure-bundle.mjs --jso
 > 83,805 B, the desktop and CLI ceilings unchanged — a ratchet re-base under §12 with a clean build
 > and two-run determinism, not a waiver; any future breach still requires its own fresh derivation.
 
+> **Seventh data point (2026-12-20) — capability tour slice, ratchet re-base.** A clean web build
+> was produced with `rm -rf apps/web/dist && pnpm build --force` (turbo `Cached: 0 cached, 12 total`)
+> and measured with two consecutive `node scripts/measure-bundle.mjs --json` runs. The two runs are
+> byte-identical as whole JSON, including every raw figure for the five budgeted buckets, so the
+> verdict is a **raw-bytes** verdict. Attribution is by changed source, not assumed: the slice adds
+> the pure capability tour content module (`apps/web/src/showcase/tour.ts`, 5,496 B source) and the
+> native dialog component (`apps/web/src/showcase/CapabilityTour.tsx`, 6,469 B source), both
+> statically imported by `apps/web/src/App.tsx` and therefore compiled into the entry chunk
+> (`assets/index-*.js`), plus one small scoped CSS rule in `index.css`; it also adds one header
+> control, the `tour` owned-modal value and the reveal wiring in `App.tsx`. No dependency change,
+> no panel code change and no engine/wire/projection/edit/export change. Movement: `static-entry`
+> 1,054,949 → 1,061,276 B (+6,327 B), with `lazy-chunk` unchanged at 83,805 B, `host-bundle`
+> 58,448 B, `webview-script` 3,309,697 B and the CLI `files` payload 509,757 B all unmoved. The
+> `static-entry` ceiling is therefore re-based as a ratchet **at the measured value** with no margin —
+> `static-entry` ≤ 1,061,276 B, the other four ceilings unchanged — a ratchet re-base under §12 with
+> a clean build and two-run determinism, not a waiver; any future breach still requires its own fresh
+> derivation.
+
 ## 13. Reproduce, and how it fails safely
 
 ```bash
