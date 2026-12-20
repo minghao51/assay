@@ -662,7 +662,7 @@
       "workspaceTarget": null,
       "engines": null,
       "peerDependencies": {},
-      "useSiteCount": 181,
+      "useSiteCount": 191,
       "useSites": [
         {
           "file": "netlify/functions/collect.ts",
@@ -1085,7 +1085,7 @@
         "@vitest/coverage-istanbul": "4.1.11",
         "@vitest/ui": "4.1.11"
       },
-      "useSiteCount": 12,
+      "useSiteCount": 13,
       "useSites": [
         {
           "file": "netlify/functions/collect.test.ts",

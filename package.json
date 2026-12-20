@@ -31,6 +31,8 @@
     "changeset": "changeset",
     "version-packages": "changeset version",
     "collector:build": "node scripts/build-collector.mjs",
+    "demo:build": "node scripts/publish-pages.mjs --build-only",
+    "demo:publish": "node scripts/publish-pages.mjs",
     "budgets:check": "node scripts/measure-bundle.mjs --check"
   },
   "devDependencies": {
