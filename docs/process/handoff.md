@@ -5,6 +5,11 @@ findings closed after this section was written (panel action reachability, focus
 parity, R-11 budget adoption), the two open R-5 residuals, the ordered remaining queue, and the
 environment/process traps that cost time. The dated narrative below is retained as history.
 
+**Web demo (2026-12-20):** the static web app is hosted on GitHub Pages at
+<https://minghao51.github.io/assay/> (`gh-pages` branch, single writer
+[`scripts/publish-pages.mjs`](../../scripts/publish-pages.mjs), ADR 0055); the collector stays on
+Netlify. See [web demo showcase](../product/17-web-demo-showcase.md).
+
 **Current state / next action (2026-11-21).** The post-R1 runtime wave is fully closed — **EW-02I**,
 **R2**, **U5**, **EW-03I-a**, **TB-1**, **EW-03I-b**, **EW-04I**, **TB-2**, **ENG-1** (ADR 0049
 option-C amendment) and **D3-1** — with **ADR 0049/0050/0051 Accepted**; authoritative closures are

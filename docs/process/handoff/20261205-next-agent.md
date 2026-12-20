@@ -6,6 +6,11 @@
 
 ## 0. Do not re-derive these
 
+**Update (2026-12-20):** the web app is now hosted as a static demo on GitHub Pages at
+<https://minghao51.github.io/assay/> (ADR 0055,
+[web demo showcase](../../product/17-web-demo-showcase.md)); the collector remains on Netlify.
+The row below records the earlier measurement, not the current hosting state.
+
 Each was measured or decided here; re-deriving them wastes a day and has already produced two wrong
 conclusions in earlier threads.
 

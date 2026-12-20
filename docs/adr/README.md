@@ -62,6 +62,7 @@ New ADRs are created from [`template.md`](template.md); see `../process/contribu
 | 0052 | Cancel is an out-of-band query-lane op that settles the parked op as a typed `cancelled` outcome                      |
 | 0053 | Collector Hosted on Netlify Functions                                                                                 |
 | 0054 | One writer to the collector site, and a standing production probe                                                     |
+| 0055 | Static Web Demo on GitHub Pages                                                                                       |
 
 ## Proposed
 

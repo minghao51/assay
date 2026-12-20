@@ -22,6 +22,14 @@ Next: human-gated launch readiness (G0); current push and remote-CI observations
 [execution roadmap](docs/product/03-execution-roadmap.md) and the
 [post-MVP track](docs/product/04-post-mvp-track.md).
 
+## Live demo
+
+A static demo build of the web app is hosted on GitHub Pages at
+<https://minghao51.github.io/assay/>. It is the stock endpoint-free build (telemetry inert; the
+collector is not hosted there), and Parquet/JSON reader extensions are fetched from
+`extensions.duckdb.org` on first use — not an offline build. See the
+[web demo showcase](docs/product/17-web-demo-showcase.md).
+
 **Picking the project up (handoff/onboarding)? Start with the
 [project handoff](docs/process/handoff.md)** — current state, decisions,
 environment setup (including quirks), and the concrete next tasks.
