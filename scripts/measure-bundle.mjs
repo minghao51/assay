@@ -843,17 +843,22 @@ export function formatReport(report) {
  * with byte-identical two-run raw figures, doc-only/source commit attribution, and a ratchet set at
  * the newly measured values (the three other buckets unchanged). The 2026-12-05 R-5 re-base is the
  * fifth data point: +195 B on `lazy-chunk` only, again with two-run determinism and source attribution.
+ * The 2026-12-20 built-in demo scenarios slice is the sixth data point (ADR 0056, doc 10 §12): a clean
+ * `pnpm build --force` measured twice with byte-identical raw figures re-bases `static-entry` to
+ * 1,054,949 B and `lazy-chunk` to 83,805 B; the desktop and CLI buckets are unchanged. The growth is
+ * the bundled tiny synthetic fixture texts (4,074 B of raw fixture source) plus the scenario
+ * registry/UI copy and the three panel zero-state follow-ups — no dependency change.
  */
 export const BUDGETS = [
   {
     id: 'static-entry',
-    limit: 1048919,
+    limit: 1054949,
     target: 'web',
     read: (report) => bucketRaw(report, 'web', 'static-entry'),
   },
   {
     id: 'lazy-chunk',
-    limit: 82325,
+    limit: 83805,
     target: 'web',
     read: (report) => bucketRaw(report, 'web', 'lazy-chunk'),
   },

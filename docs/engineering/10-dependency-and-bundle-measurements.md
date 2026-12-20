@@ -524,6 +524,28 @@ rename cannot silently escape budgeting.
 > two days, which is worth stating plainly: the ratchet stops growth until a change is measured and
 > attributed, but it does not by itself make growth free.
 
+> **Sixth data point (2026-12-20) — built-in demo scenarios slice, ratchet re-base.** A clean web
+> build was produced with `rm -rf apps/web/dist && pnpm build --force` (turbo `Cached: 0 cached, 12
+total`) and measured with two consecutive `node scripts/measure-bundle.mjs --json` runs. The two
+> runs are byte-identical as whole JSON, including every raw figure for the five budgeted buckets, so
+> the verdict is a **raw-bytes** verdict. Attribution is by changed source, not assumed: the slice
+> adds the built-in demo scenario registry and assets (`apps/web/src/showcase/scenarios.ts`,
+> `showcase/assets.ts`), the idle scenario list in `apps/web/src/App.tsx`, one optional explicit
+> follow-up prop/button in `ValidationPanel`, `DiffPanel` and `PipelinePanel`, a file-accepting
+> `loadPipelineFile` in `usePipelineSession.ts`, and scoped styles in `index.css` — no dependency
+> change and no engine/wire/projection/edit/export change. The bundled texts are the seven existing
+> tiny synthetic fixtures imported with Vite `?raw` (4,074 B of fixture source in total:
+> `nested.jsonl`, `r19-j2-dataset.csv`, `r19-j2-contract.yaml`, `customers.csv`,
+> `customers-v2.csv`, `semicolon.csv`, `cli_run.yaml`); the 586 KB `r19-orders.parquet` and 54 KB
+> `r19-orders.jsonl` are not imported. Movement: `static-entry` 1,048,919 → 1,054,949 B (+6,030 B;
+> the `scenarios-*.js` static module is 4,058 B raw plus the idle App wiring/UI markup), `lazy-chunk`
+> 82,325 → 83,805 B (+1,480 B; the three panel zero-state follow-up buttons/helpers in the
+> Validation, Diff and Pipeline panel chunks), with `host-bundle` 58,448 B, `webview-script`
+> 3,309,697 B and the CLI `files` payload 509,757 B unmoved. The ceilings are therefore re-based as a
+> ratchet **at the measured values** with no margin — `static-entry` ≤ 1,054,949 B, `lazy-chunk` ≤
+> 83,805 B, the desktop and CLI ceilings unchanged — a ratchet re-base under §12 with a clean build
+> and two-run determinism, not a waiver; any future breach still requires its own fresh derivation.
+
 ## 13. Reproduce, and how it fails safely
 
 ```bash
