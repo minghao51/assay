@@ -20,6 +20,10 @@ navigation-only overview of what the workbench can do and where each capability 
 modal ownership, offers section buttons only in the ready phase, and never runs, loads, persists
 or emits anything; Help copy and the twelve-section structure are unchanged.
 
+**Web audit follow-up:** [new-thread pickup and dispatch queue](handoff/20261205-web-audit-pickup.md)
+records the findings at `f088dd5`, the proposed reliability and UX specifications, and a paste-ready
+first assignment. It supplements the existing queue; it does not claim or authorize runtime work.
+
 **Current state / next action (2026-11-21).** The post-R1 runtime wave is fully closed — **EW-02I**,
 **R2**, **U5**, **EW-03I-a**, **TB-1**, **EW-03I-b**, **EW-04I**, **TB-2**, **ENG-1** (ADR 0049
 option-C amendment) and **D3-1** — with **ADR 0049/0050/0051 Accepted**; authoritative closures are
