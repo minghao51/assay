@@ -564,6 +564,22 @@ total`) and measured with two consecutive `node scripts/measure-bundle.mjs --jso
 > a clean build and two-run determinism, not a waiver; any future breach still requires its own fresh
 > derivation.
 
+> **Eighth data point (2026-12-20) — web cleanup batch rebased onto the showcase branch, ratchet
+> re-base.** The pending web cleanup (`App.tsx` dataset-count pluralization and the nested-action
+> unknown-kind refusal, with the rest of the batch test-only and the already tree-shaken dead
+> decimal helpers removed) was rebased onto the showcase branch. A clean build was produced with
+> `rm -rf apps/web/dist && pnpm build --force` (turbo `Cached: 0 cached, 12 total`) and measured with
+> two consecutive `node scripts/measure-bundle.mjs --json` runs; the two runs are byte-identical as
+> whole JSON, including every raw figure for the five budgeted buckets. Movement: `static-entry`
+> 1,061,276 → 1,061,395 B (+119 B; the pluralization markup in `App.tsx` and the nested-action
+> default refusal compiled into the entry chunk), with `lazy-chunk` 83,805 B, `host-bundle`
+> 58,448 B, `webview-script` 3,309,697 B and the CLI `files` payload 509,757 B all unmoved. No
+> dependency change and no engine/wire/projection/edit/export/telemetry runtime change. The
+> `static-entry` ceiling is therefore re-based as a ratchet **at the measured value** with no margin
+> — `static-entry` ≤ 1,061,395 B, the other four ceilings unchanged — a ratchet re-base under §12
+> with a clean build and two-run determinism, not a waiver; any future breach still requires its own
+> fresh derivation.
+
 ## 13. Reproduce, and how it fails safely
 
 ```bash

@@ -857,7 +857,7 @@ export function formatReport(report) {
 export const BUDGETS = [
   {
     id: 'static-entry',
-    limit: 1061276,
+    limit: 1061395,
     target: 'web',
     read: (report) => bucketRaw(report, 'web', 'static-entry'),
   },
