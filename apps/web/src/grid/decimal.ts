@@ -40,7 +40,6 @@
  * Text-only, total: unknown shapes/lengths return `null` and the caller keeps
  * its existing formatting path. No dataset value is ever logged (ADR 0025).
  */
-import { parseDuckDbType } from '../schema/parseType'
 import type { DuckDbType } from '../schema/parseType'
 
 /** The declared precision/scale of a decimal-like column. */
@@ -84,17 +83,6 @@ function decimalSpecForLabel(label: string): DecimalSpec | null {
 }
 
 /**
- * Recognize the column types whose Arrow value is a 128-bit decimal payload.
- * Uses the m1-6 parser so whitespace/quoting differences in the engine's
- * DESCRIBE string do not matter. Returns `null` for every other type.
- */
-export function decimalSpecForType(type: string): DecimalSpec | null {
-  const parsed = parseDuckDbType(type)
-  if (parsed.kind !== 'primitive') return null
-  return decimalSpecForLabel(parsed.label)
-}
-
-/**
  * Render an unscaled signed integer at the given decimal scale. The value is
  * `unscaled / 10^scale`; the fraction is zero-padded and never rounded, so no
  * precision is lost. `scale <= 0` (or a non-integer) renders the integer
@@ -125,8 +113,7 @@ export function decimalSpecForParsedType(type: DuckDbType | null): DecimalSpec |
 /**
  * Format a value when the *parsed* type at its position is decimal-like.
  * Returns `null` for unrelated types or unrecognized value shapes so callers
- * keep their existing path (mirrors `formatDecimalValue`, which takes the raw
- * type string).
+ * keep their existing path.
  */
 export function formatDecimalForParsedType(value: unknown, type: DuckDbType | null): string | null {
   const spec = decimalSpecForParsedType(type)
@@ -154,18 +141,4 @@ export function decodeDecimal128(view: ArrayBufferView, scale: number): string |
   }
   if ((value & (1n << 127n)) !== 0n) value -= 1n << 128n
   return formatUnscaledDecimal(value, scale)
-}
-
-/**
- * Format a cell value when the column's declared type is decimal-like
- * (`DECIMAL`/`NUMERIC`/`HUGEINT`). Returns `null` for unrelated types or
- * unrecognized value shapes, so `formatCell` falls back unchanged.
- */
-export function formatDecimalValue(value: unknown, type: string): string | null {
-  const spec = decimalSpecForType(type)
-  if (spec === null) return null
-  if (ArrayBuffer.isView(value)) return decodeDecimal128(value, spec.scale)
-  // Defensive: a future/other Arrow path could deliver the integer directly.
-  if (typeof value === 'bigint') return formatUnscaledDecimal(value, spec.scale)
-  return null
 }

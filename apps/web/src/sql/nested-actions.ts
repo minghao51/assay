@@ -19,6 +19,8 @@
  * a readable message. Security posture is inherited from the composer: every
  * identifier passes the engine's `quotedIdentifier`, path field names enter
  * as escaped single-quoted literals — hostile names stay in SQL context.
+ * An action kind the dispatcher does not know is refused with a reason rather
+ * than composed, so a stale switch can never surface as a crash.
  */
 
 import { explodeColumnSql, flattenColumnSql, pathExtractSql } from './nested-compose'
@@ -46,6 +48,19 @@ export function composeNestedAction(
       return explodeColumnSql(viewName, columns, action.column)
     case 'extract':
       return pathExtractSql(viewName, action.path)
+    default: {
+      // Exhaustiveness guard: `never` makes a newly added action kind a
+      // compile error here, and the runtime branch keeps a stale switch from
+      // returning `undefined` into the App's `.ok` read (a click-handler crash).
+      // `unknownKind` is `never` only to the type checker — at run time it is the
+      // unhandled action object — so its kind is read back through the union to
+      // name it in the reason.
+      const unknownKind: never = action
+      return {
+        ok: false,
+        reason: `unknown nested action ${String((unknownKind as NestedAction).kind)}`,
+      }
+    }
   }
 }
 

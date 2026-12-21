@@ -214,10 +214,14 @@ export function createSqlRequestLedger(): SqlRequestLedger {
  */
 function LiveTableInfo({ model }: { model: GridViewportModel }) {
   useSyncExternalStore(model.subscribe, model.getVersion)
+  const totalRows = model.totalRows ?? 0
+  const columnCount = model.schema?.length ?? 0
   return (
     <p className="workbench-table-info" data-testid="table-info">
-      Dataset · <span data-testid="grid-total-rows">{model.totalRows ?? 0}</span> rows ·{' '}
-      <span data-testid="grid-column-count">{model.schema?.length ?? 0}</span> columns
+      Dataset · <span data-testid="grid-total-rows">{totalRows}</span>{' '}
+      {totalRows === 1 ? 'row' : 'rows'} ·{' '}
+      <span data-testid="grid-column-count">{columnCount}</span>{' '}
+      {columnCount === 1 ? 'column' : 'columns'}
     </p>
   )
 }
