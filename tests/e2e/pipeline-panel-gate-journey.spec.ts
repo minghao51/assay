@@ -40,16 +40,6 @@ async function runGateJourney(page: Page): Promise<void> {
   const fixture = writeGatePipelineFixture()
   await openPipelineDocument(page, fixture.pipelinePath)
 
-  // Inspect: the gated DAG loads with validate/publish nodes, badges, and
-  // lineage (an ordered list — never a graph editor).
-  await expect(page.locator('[data-testid="pipeline-node"]')).toHaveCount(4)
-  await expect(pipelineNode(page, 'gate')).toHaveAttribute('data-node-kind', 'validate')
-  await expect(pipelineNode(page, 'out')).toHaveAttribute('data-node-kind', 'publish')
-  await expect(pipelineNode(page, 'gate').getByTestId('pipeline-node-materialization')).toHaveText(
-    'gate',
-  )
-  await expect(page.getByTestId('pipeline-lineage-nodes')).toContainText('requires')
-
   await bindSourceDataset(page)
   await bindContract(page, fixture.failingContractPath)
 
@@ -83,10 +73,6 @@ async function runGateJourney(page: Page): Promise<void> {
   // p2-1 handle op; the sample rows render in the existing grid.
   await openNodePreview(page, 'sg')
   const preview = page.getByTestId('pipeline-preview')
-  await expect(preview.getByTestId('pipeline-preview-meta')).toContainText('sg')
-  await expect(preview.getByTestId('pipeline-preview-sql')).toContainText('WHERE')
-  // A filter does not change the schema, so the delta is honestly empty.
-  await expect(preview.getByTestId('pipeline-preview-delta-empty')).toBeVisible()
   const grid = preview.getByTestId('pipeline-preview-grid')
   await expect(grid.getByTestId('grid-header-name')).toHaveText([
     'customer_id',

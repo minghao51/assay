@@ -75,28 +75,45 @@ describe('quantileStrip', () => {
     })
   })
 
-  it('a null interior quantile is skipped, its neighbors merge, and the skip is annotated', () => {
-    const strip = quantileStrip(stats(0, 10, 5, null, 8, 9))
-    expect(strip.skipped).toEqual(['p90'])
-    expect(strip.segments.map((segment) => segment.name)).toEqual([
-      'min–p50',
-      'p50–p95', // p90 skipped: the segment spans straight across it
-      'p95–p99',
-      'p99–max',
-    ])
-    expect(strip.segments[1]).toEqual({
-      name: 'p50–p95',
-      from: 5,
-      to: 8,
-      fromFraction: 0.5,
-      toFraction: 0.8,
-    })
-  })
-
-  it('multiple null interior quantiles are all skipped and annotated', () => {
-    const strip = quantileStrip(stats(0, 10, null, null, 8, null))
-    expect(strip.skipped).toEqual(['p50', 'p90', 'p99'])
-    expect(strip.segments.map((segment) => segment.name)).toEqual(['min–p95', 'p95–max'])
+  it.each<
+    [
+      string,
+      EngineNumericColumnStats,
+      string[],
+      string[],
+      { index: number; segment: unknown } | null,
+    ]
+  >([
+    [
+      'a null interior quantile is skipped, its neighbors merge, and the skip is annotated',
+      stats(0, 10, 5, null, 8, 9),
+      ['p90'],
+      ['min–p50', 'p50–p95', 'p95–p99', 'p99–max'],
+      {
+        index: 1,
+        segment: {
+          name: 'p50–p95', // p90 skipped: the segment spans straight across it
+          from: 5,
+          to: 8,
+          fromFraction: 0.5,
+          toFraction: 0.8,
+        },
+      },
+    ],
+    [
+      'multiple null interior quantiles are all skipped and annotated',
+      stats(0, 10, null, null, 8, null),
+      ['p50', 'p90', 'p99'],
+      ['min–p95', 'p95–max'],
+      null,
+    ],
+  ])('%s', (_label, input, skipped, names, detail) => {
+    const strip = quantileStrip(input)
+    expect(strip.skipped).toEqual(skipped)
+    expect(strip.segments.map((segment) => segment.name)).toEqual(names)
+    if (detail !== null) {
+      expect(strip.segments[detail.index]).toEqual(detail.segment)
+    }
   })
 
   it('is defensive against out-of-span boundaries: positions clamp to [0,1]', () => {

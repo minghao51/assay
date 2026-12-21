@@ -22,12 +22,16 @@ import type { ArrowTableLike } from './grid/provider'
  * 3. **Record closed-state hint, full lifecycle.** While no record is
  *    requested the dock shows the value-free hint; once a row opens through
  *    the real grid gesture the hint is absent (no duplicate guidance beside
- *    the inspector), and it returns — with byte-exact copy — when the
- *    inspector is closed and when an epoch shift opens a new dataset. The
- *    shell already owns both clears (`onClosed`, the open flow's
- *    `setRecordRequest(null)`); these pins prove it, they add no logic.
- * 4. **No Record rename.** Nav link, section heading and inspector label all
- *    agree on "Record" (R-14 keeps the name; the hint disambiguates).
+ *    the inspector), and it returns, visible, when the inspector's own close
+ *    control is clicked. (The adoption-time hint/retire claim lives at the
+ *    same App level in `App.replace.test.tsx`; the hint copy is pinned here
+ *    once, in the initial-state block.) The shell already owns both clears
+ *    (`onClosed`, the open flow's `setRecordRequest(null)`); these pins prove
+ *    it, they add no logic.
+ * 4. **No Record rename.** The section nav link keeps the name "Record"
+ *    (R-14 keeps the name; the hint disambiguates). The heading and inspector
+ *    label renderings are owned by `App.headings.test.tsx` and
+ *    `App.record-step.test.tsx` respectively.
  *
  * Environment scoping mirrors `App.headings.test.tsx`: the virtualizer is
  * faked so one grid row renders under happy-dom and the row gesture is
@@ -57,10 +61,6 @@ interface VirtualItem {
 
 const h = vi.hoisted(() => ({
   rows: [] as VirtualItem[],
-  /** Pick count — a re-open must resolve a genuinely different dataset. */
-  picks: 0,
-  /** Engine opens — the observable completion signal of an adoption. */
-  opens: 0,
 }))
 
 vi.mock('@tanstack/react-virtual', () => ({
@@ -72,41 +72,17 @@ vi.mock('@tanstack/react-virtual', () => ({
 }))
 
 vi.mock('@assay/data-sources/browser', () => ({
-  pickDataFile: async (): Promise<{ source: { getFile: () => Promise<File> } }> => {
-    h.picks += 1
-    const name = `purposes-pin-${String(h.picks)}.jsonl`
-    return { source: { getFile: async () => new File(['id\n1\n'], name) } }
-  },
+  pickDataFile: async (): Promise<{ source: { getFile: () => Promise<File> } }> => ({
+    source: { getFile: async () => new File(['id\n1\n'], 'purposes-pin.jsonl') },
+  }),
 }))
 
 vi.mock('./lib/engine', () => ({
   engineClient: {
-    // WF-06 (amendment A1, setup only): a replacement's candidate open is
-    // counted and gets its own engine id, so the helper below has a real
-    // adoption signal now that a ready frame no longer dips through `opening`.
-    open: async () => {
-      h.opens += 1
-      return { kind: 'table' as const, id: `t${String(h.opens)}` }
-    },
-    // WF-06 (amendment A1, setup only): the replacement is a genuinely
-    // different dataset shape, which is what "an epoch shift to a new dataset"
-    // means for the dock's structural-shift rule. The first session's schema
-    // is unchanged.
-    schema: async (handle: { id: string }) =>
-      handle.id === 't1'
-        ? FAKE_SCHEMA
-        : [
-            { name: 'order_id', type: 'BIGINT' },
-            { name: 'region', type: 'VARCHAR' },
-          ],
+    open: async () => ({ kind: 'table' as const, id: 't1' }),
+    schema: async () => FAKE_SCHEMA,
     rowCount: async () => 1,
-    // WF-06 (amendment A1, setup only): the second session's window carries a
-    // distinguishable first cell, so the helper below can wait for the ADOPTED
-    // grid instead of the outgoing one. The first session's data is unchanged.
-    fetchRange: async (handle: { id: string }) => ({
-      batch: fakeBatch(handle.id === 't1' ? 1 : 2),
-      hasMore: false,
-    }),
+    fetchRange: async () => ({ batch: fakeBatch(1), hasMore: false }),
   },
 }))
 
@@ -160,8 +136,6 @@ const RECORD_CLOSED_HINT =
 
 beforeEach(() => {
   h.rows = [{ index: 0, key: 'row-0', start: 0, size: 28 }]
-  h.picks = 0
-  h.opens = 0
 })
 
 afterEach(() => {
@@ -194,59 +168,6 @@ async function openRecord(): Promise<void> {
     fireEvent.click(row())
   })
   await screen.findByTestId('record-inspector', {}, { timeout: 5_000 })
-}
-
-/**
- * Open a second, different dataset through the app's normal open path (the
- * picker fake hands back a new filename per pick). `openDataFile` bumps the
- * dataset-session epoch, which is the shell's stated close-on-epoch-shift
- * rule for the record dock.
- */
-async function openDifferentDataset(): Promise<void> {
-  const picksBefore = h.picks
-  await act(async () => {
-    fireEvent.click(screen.getByTestId('open-button'))
-  })
-  // The fake picker really ran again: this is a session bump, not a no-op.
-  expect(h.picks).toBe(picksBefore + 1)
-  await waitFor(
-    () => {
-      expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
-    },
-    { timeout: 5_000 },
-  )
-  await screen.findByTestId('schema-section')
-  // The new session's grid must be live before the dock state is meaningful.
-  await waitFor(
-    () => {
-      expect(screen.getByTestId('grid-row').getAttribute('data-status')).toBe('ready')
-    },
-    { timeout: 5_000 },
-  )
-  // WF-06 (amendment A1, setup only): a replacement keeps the phase at
-  // `ready` while the candidate is prepared, so the checks above can pass on
-  // the OUTGOING session. Wait for the candidate's engine open, then drain the
-  // remaining resolved-promise hops so adoption has completed before the
-  // caller asserts.
-  await waitFor(
-    () => {
-      expect(h.opens).toBeGreaterThanOrEqual(2)
-    },
-    { timeout: 5_000 },
-  )
-  // The OUTGOING grid was `ready` a moment ago, so wait for the ADOPTED
-  // session's own first window (the second session's marker cell) before the
-  // caller asserts; the adoption's remaining promise hops and the dock's
-  // context-shift effect then commit.
-  await waitFor(
-    () => {
-      expect(screen.getAllByTestId('grid-cell')[0]?.textContent).toBe('2')
-    },
-    { timeout: 5_000 },
-  )
-  await act(async () => {
-    for (let tick = 0; tick < 16; tick += 1) await Promise.resolve()
-  })
 }
 
 describe('ug-13 — section purpose subtitles (R-14)', () => {
@@ -328,11 +249,10 @@ describe('ug-13 — Record dock closed-state hint (R-14)', () => {
     expect(screen.queryAllByTestId('record-hint')).toHaveLength(0)
   })
 
-  it('restores the hint with byte-exact copy once the inspector is closed', async () => {
+  it('restores the hint once the inspector is closed', async () => {
     await open()
 
     await openRecord()
-    expect(screen.queryAllByTestId('record-hint')).toHaveLength(0)
 
     // Close through the inspector's own close control (not a shell hack).
     await act(async () => {
@@ -342,51 +262,18 @@ describe('ug-13 — Record dock closed-state hint (R-14)', () => {
       expect(screen.queryByTestId('record-inspector')).toBeNull()
     })
 
+    // The hint comes back, visible. Its copy and the pre-open count are
+    // owned by the initial-state block above (and `App.replace.test.tsx`).
     const hint = screen.getByTestId('record-hint')
-    expect(hint.textContent).toBe(RECORD_CLOSED_HINT)
     expect(hint.closest('[hidden]')).toBeNull()
   })
 
-  it('restores the hint and drops the stale inspector on an epoch shift to a new dataset', async () => {
+  it('keeps the name "Record" on the section nav link', async () => {
     await open()
 
-    await openRecord()
-    // Stale-inspector guard: the open record belongs to the OLD dataset.
-    // ug-11: the dock's title/label numbers are 1-based (they agree with the
-    // grid's row-number gutter); row index 0 is displayed as row 1.
-    expect(screen.getByTestId('record-inspector').getAttribute('aria-label')).toBe(
-      'Record inspector — row 1',
-    )
-    expect(screen.queryAllByTestId('record-hint')).toHaveLength(0)
-
-    await openDifferentDataset()
-
-    // No stale inspector survives the session bump, and the dock is back to
-    // its closed state with the same copy.
-    expect(screen.queryByTestId('record-inspector')).toBeNull()
-    const hint = screen.getByTestId('record-hint')
-    expect(hint.textContent).toBe(RECORD_CLOSED_HINT)
-    expect(hint.closest('[hidden]')).toBeNull()
-  })
-
-  it('keeps the name "Record" across nav link, section heading and inspector label', async () => {
-    await open()
-
+    // Only RTL owner of the nav link's text (the heading and inspector label
+    // are owned by `App.headings.test.tsx` and `App.record-step.test.tsx`).
     const nav = screen.getByTestId('section-nav-record')
     expect(nav.textContent).toBe('Record')
-
-    // The dock has no shell toggle (deliberate: it is grid-linked state), so
-    // there is no second toggle label that could drift from the agreed name.
-    expect(screen.queryByTestId('section-toggle-record')).toBeNull()
-
-    await openRecord()
-
-    const section = document.getElementById('section-record')
-    expect(section).not.toBeNull()
-    const heading = section?.querySelector('h2')
-    expect(heading?.textContent).toBe('Record')
-
-    const inspector = screen.getByTestId('record-inspector')
-    expect(inspector.getAttribute('aria-label')).toBe('Record inspector — row 1')
   })
 })

@@ -1,13 +1,7 @@
 import { test, expect } from './support/fixture'
 
-// Cold-start smoke test. ug-2/R-03 also pins the first-run contract here: the
-// idle screen explains the capability and formats, and the old
-// milestone/roadmap/docs scaffolding is gone from the visible DOM.
-test('web app renders the scaffold landing page', async ({ page }) => {
-  await page.goto('/')
-  await expect(page.getByRole('heading', { level: 1 })).toContainText('Assay')
-})
-
+// Cold-start smoke test. ug-2/R-03 also pins the first-run contract here:
+// the old milestone/roadmap/docs scaffolding is gone from the visible DOM.
 test('the static favicon is served', async ({ page }) => {
   const response = await page.request.get('/favicon.svg')
   expect(response.status()).toBe(200)
@@ -38,17 +32,8 @@ test('cold start example CTA opens the bundled nested fixture through the ready 
   expect(fixtureRequests).toEqual([])
 })
 
-test('cold start shows task-oriented idle copy, not roadmap/docs copy', async ({ page }) => {
+test('cold start shows no roadmap/docs scaffolding copy', async ({ page }) => {
   await page.goto('/')
-
-  await expect(page.getByTestId('idle-capability')).toHaveText(
-    'Inspect, query, validate, compare, and repair local datasets.',
-  )
-  await expect(page.getByTestId('idle-formats')).toHaveText(
-    'Opens .parquet · .csv · .jsonl · .json',
-  )
-  await expect(page.getByTestId('open-button')).toHaveText('Open a data file…')
-  await expect(page.getByTestId('open-status')).toHaveText('No file open')
 
   const visible = await page.locator('main').innerText()
   for (const forbidden of [

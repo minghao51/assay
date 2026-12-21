@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { baseRowId, effectiveRowIds, overlayEdit } from '@assay/domain'
+import { baseRowId } from '@assay/domain'
 import type { OverlayBase, TransformationHistory } from '@assay/domain'
 import { describe, expect, it, vi } from 'vitest'
 import { EditController } from './edit-controller'
@@ -58,6 +58,19 @@ describe('EditController', () => {
     expect(activation).not.toHaveBeenCalled()
     expect(controller.snapshot.error).toContain('cast rejected')
     expect(controller.snapshot.error).not.toContain('private SQL details')
+  })
+
+  it('deletes a row by recording a row-delete op in history and publishing it', async () => {
+    const { controller, seen } = harness()
+    await controller.deleteRow(first)
+    expect(controller.snapshot.history.entries.map(({ op }) => op)).toEqual([
+      { kind: 'row-delete', rowId: first },
+    ])
+    expect(controller.currentHistory.entries[0]?.op).toEqual({
+      kind: 'row-delete',
+      rowId: first,
+    })
+    expect(seen).toHaveLength(1)
   })
 
   it('records an honest no-op outcome without inventing a value change', async () => {
@@ -129,7 +142,7 @@ describe('EditController', () => {
     expect(controller.snapshot.history.cursor).toBe(2)
   })
 
-  it('orders a queued commit before undo and fences midflight disposal', async () => {
+  it('orders a queued commit before undo and fences midflight and post-disposal work', async () => {
     const { controller } = harness()
     await Promise.all([
       controller.commitCell(first, 'label', { kind: 'string', value: 'one' }),
@@ -153,25 +166,11 @@ describe('EditController', () => {
     release?.()
     await operation
     expect(delayed.snapshot.history.entries).toHaveLength(0)
-  })
 
-  it('fences queued work after disposal', async () => {
-    const { controller } = harness()
-    controller.dispose()
-    await controller.commitCell(first, 'label', { kind: 'string', value: 'ignored' })
-    expect(controller.snapshot.history.entries).toHaveLength(0)
-  })
-
-  it('maintains domain overlay identity and reports outcomes without storing failed edits', async () => {
-    const { controller } = harness()
-    await controller.insertRow()
-    const history = controller.snapshot.history
-    const state = (await import('@assay/domain')).stateAtCursor(base, history)
-    expect(effectiveRowIds(base, state)).toHaveLength(4)
-    expect([...state.inserts.keys()][0]).toBe('ins:session-one#0')
-    await controller.commitCell(first, 'missing-column', { kind: 'null' })
-    expect(controller.snapshot.history).toBe(history)
-    expect(controller.snapshot.error).toMatch(/unknown-column/)
-    expect(overlayEdit(state, first, 'label')).toBeNull()
+    // A controller disposed BEFORE work is queued never records the op either.
+    const fenced = harness()
+    fenced.controller.dispose()
+    await fenced.controller.commitCell(first, 'label', { kind: 'string', value: 'ignored' })
+    expect(fenced.controller.snapshot.history.entries).toHaveLength(0)
   })
 })

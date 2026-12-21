@@ -295,6 +295,128 @@ async function runOne(
   return { passed: result.passed, detail: result.detail }
 }
 
+const MUTATION_CASES: ReadonlyArray<{
+  name: string
+  mutations: FakeMutations
+  scenario: DataSourceBehaviorScenarioName
+  formatByExtension?: Readonly<Record<string, string>>
+  details: readonly string[]
+}> = [
+  {
+    name: 'identity-idempotency: detects a fresh unfrozen handle per open()',
+    mutations: { newHandleEachOpen: true },
+    scenario: 'identity-idempotency',
+    details: ['idempotent'],
+  },
+  {
+    name: 'identity-idempotency: detects an identity that changes across operations',
+    mutations: { identityMutates: true },
+    scenario: 'identity-idempotency',
+    details: ['identity must not change'],
+  },
+  {
+    name: 'one-shot-file: detects a source that re-acquires the handle',
+    mutations: { sourceReacquiresHandle: true },
+    scenario: 'one-shot-file',
+    details: ['exactly once'],
+  },
+  {
+    name: 'metadata-contract: detects extra engine-owned/content fields',
+    mutations: { metadataAddsFields: true },
+    scenario: 'metadata-contract',
+    details: ['exactly {format, sizeBytes}'],
+  },
+  {
+    name: 'metadata-contract: detects a lying sizeBytes',
+    mutations: { metadataLiesAboutSize: true },
+    scenario: 'metadata-contract',
+    details: ['sizeBytes'],
+  },
+  {
+    // au3-11 de-hardening: the probe set is derived from the subject's own
+    // detect map, so a format the adapter can detect can only escape the
+    // same-suite if the matrix gate misses it — this pin proves the gate
+    // bites (a subject declaring `avro` fails before any probe runs).
+    name: 'metadata-contract: fails loudly when a declared format has no behavior slot',
+    mutations: {},
+    scenario: 'metadata-contract',
+    formatByExtension: { ...FAKE_FORMATS, avro: 'avro' },
+    details: ['no slot for it', 'avro'],
+  },
+  {
+    name: 'cancel-semantics: detects an AbortError surfaced as a rejection',
+    mutations: { cancelRejects: true },
+    scenario: 'cancel-semantics',
+    details: ['must resolve null'],
+  },
+  {
+    name: 'cancel-semantics: detects swallowed non-abort picker failures',
+    mutations: { swallowsNonAbortErrors: true },
+    scenario: 'cancel-semantics',
+    details: ['must reject'],
+  },
+  {
+    name: 'cancel-semantics: detects an input cancel surfaced as a rejection',
+    mutations: { inputCancelRejects: true },
+    scenario: 'cancel-semantics',
+    details: ['must resolve null'],
+  },
+  {
+    name: 'capability-matrix: detects detection that conflates the two members',
+    mutations: { capabilitiesConflated: true },
+    scenario: 'capability-matrix',
+    details: ['members are independent'],
+  },
+  {
+    name: 'capability-matrix: detects truthy non-boolean flags',
+    mutations: { capabilitiesNonBoolean: true },
+    scenario: 'capability-matrix',
+    details: ['real booleans'],
+  },
+  {
+    name: 'fallback-order: detects the fallback running despite an available picker',
+    mutations: { routesFallbackWhenPickerAvailable: true },
+    scenario: 'fallback-order',
+    details: ['via tag on the FSA branch'],
+  },
+  {
+    name: 'fallback-order: detects swapped via tags',
+    mutations: { viaTagsSwapped: true },
+    scenario: 'fallback-order',
+    details: ['via tag'],
+  },
+  {
+    name: 'fallback-order: detects a multi-file picker request',
+    mutations: { pickerMultipleTrue: true },
+    scenario: 'fallback-order',
+    details: ['{multiple: false}'],
+  },
+  {
+    name: 'acquisition-retry: detects a failed attempt that is cached forever',
+    mutations: { keepsFailedAttempt: true },
+    scenario: 'acquisition-retry',
+    details: ['must acquire exactly once more'],
+  },
+  {
+    name: 'acquisition-retry: detects a late identity-blind clear of a newer attempt',
+    mutations: { lateUnconditionalClear: true },
+    scenario: 'acquisition-retry',
+    details: ['must not clear the newer attempt'],
+  },
+  {
+    name: 'acquisition-retry: detects an immediate identity-blind retirement of a superseded attempt',
+    mutations: { immediateUnconditionalClear: true },
+    scenario: 'acquisition-retry',
+    details: ['must not retire the cached attempt'],
+  },
+  {
+    name: 'acquisition-retry: detects a synchronous handle throw escaping the attempt',
+    mutations: { syncThrowEscapes: true },
+    scenario: 'acquisition-retry',
+    details: ['not a synchronous throw'],
+  },
+]
+
 describe('data-source behavior suite (compliant fake source)', () => {
   it('runs every scenario green against a contract-compliant in-memory source', async () => {
     const report = await runDataSourceBehaviorScenarios(makeSubject())
@@ -307,20 +429,22 @@ describe('data-source behavior suite (compliant fake source)', () => {
       expect(result.detail).toBe('passed')
       expect(Object.keys(result.facts).length).toBeGreaterThan(0)
     }
-  })
 
-  it('exposes scenario-level evidence (call counts, key sets, branch flags)', async () => {
-    const subject = makeSubject()
-    const oneShot = await runDataSourceBehaviorScenario(subject, 'one-shot-file')
+    const resultFor = (name: DataSourceBehaviorScenarioName) => {
+      const result = report.results.find((candidate) => candidate.name === name)
+      if (result === undefined) throw new Error(`missing scenario result: ${name}`)
+      return result
+    }
+    const oneShot = resultFor('one-shot-file')
     expect(oneShot.facts['handleGetFileCalls']).toBe(1)
     expect(oneShot.facts['fileSeam']).toBe('shared')
     expect(oneShot.facts['fallbackSnapshotExact']).toBe(true)
-    const metadata = await runDataSourceBehaviorScenario(subject, 'metadata-contract')
+    const metadata = resultFor('metadata-contract')
     // 6 subject-declared formats + one case-insensitive probe + unknown + the
     // fallback = 9 (the count is derived from the adapter's detect map).
     expect(metadata.facts['casesProbed']).toBe(9)
     expect(metadata.facts['keyCount']).toBe(2)
-    const capabilities = await runDataSourceBehaviorScenario(subject, 'capability-matrix')
+    const capabilities = resultFor('capability-matrix')
     expect(capabilities.facts['scopesProbed']).toBe(5)
   })
 
@@ -335,125 +459,11 @@ describe('data-source behavior suite (compliant fake source)', () => {
 })
 
 describe('data-source behavior suite (detects non-compliant sources)', () => {
-  it('identity-idempotency: detects a fresh unfrozen handle per open()', async () => {
-    const { passed, detail } = await runOne({ newHandleEachOpen: true }, 'identity-idempotency')
+  it.each(MUTATION_CASES)('$name', async ({ mutations, scenario, formatByExtension, details }) => {
+    const { passed, detail } = await runOne(mutations, scenario, formatByExtension)
     expect(passed).toBe(false)
-    expect(detail).toContain('idempotent')
-  })
-
-  it('identity-idempotency: detects an identity that changes across operations', async () => {
-    const { passed, detail } = await runOne({ identityMutates: true }, 'identity-idempotency')
-    expect(passed).toBe(false)
-    expect(detail).toContain('identity must not change')
-  })
-
-  it('one-shot-file: detects a source that re-acquires the handle', async () => {
-    const { passed, detail } = await runOne({ sourceReacquiresHandle: true }, 'one-shot-file')
-    expect(passed).toBe(false)
-    expect(detail).toContain('exactly once')
-  })
-
-  it('metadata-contract: detects extra engine-owned/content fields', async () => {
-    const { passed, detail } = await runOne({ metadataAddsFields: true }, 'metadata-contract')
-    expect(passed).toBe(false)
-    expect(detail).toContain('exactly {format, sizeBytes}')
-  })
-
-  it('metadata-contract: detects a lying sizeBytes', async () => {
-    const { passed, detail } = await runOne({ metadataLiesAboutSize: true }, 'metadata-contract')
-    expect(passed).toBe(false)
-    expect(detail).toContain('sizeBytes')
-  })
-
-  it('metadata-contract: fails loudly when a declared format has no behavior slot', async () => {
-    // au3-11 de-hardening: the probe set is derived from the subject's own
-    // detect map, so a format the adapter can detect can only escape the
-    // same-suite if the matrix gate misses it — this pin proves the gate
-    // bites (a subject declaring `avro` fails before any probe runs).
-    const { passed, detail } = await runOne({}, 'metadata-contract', {
-      ...FAKE_FORMATS,
-      avro: 'avro',
-    })
-    expect(passed).toBe(false)
-    expect(detail).toContain('no slot for it')
-    expect(detail).toContain('avro')
-  })
-
-  it('cancel-semantics: detects an AbortError surfaced as a rejection', async () => {
-    const { passed, detail } = await runOne({ cancelRejects: true }, 'cancel-semantics')
-    expect(passed).toBe(false)
-    expect(detail).toContain('must resolve null')
-  })
-
-  it('cancel-semantics: detects swallowed non-abort picker failures', async () => {
-    const { passed, detail } = await runOne({ swallowsNonAbortErrors: true }, 'cancel-semantics')
-    expect(passed).toBe(false)
-    expect(detail).toContain('must reject')
-  })
-
-  it('cancel-semantics: detects an input cancel surfaced as a rejection', async () => {
-    const { passed, detail } = await runOne({ inputCancelRejects: true }, 'cancel-semantics')
-    expect(passed).toBe(false)
-    expect(detail).toContain('must resolve null')
-  })
-
-  it('capability-matrix: detects detection that conflates the two members', async () => {
-    const { passed, detail } = await runOne({ capabilitiesConflated: true }, 'capability-matrix')
-    expect(passed).toBe(false)
-    expect(detail).toContain('members are independent')
-  })
-
-  it('capability-matrix: detects truthy non-boolean flags', async () => {
-    const { passed, detail } = await runOne({ capabilitiesNonBoolean: true }, 'capability-matrix')
-    expect(passed).toBe(false)
-    expect(detail).toContain('real booleans')
-  })
-
-  it('fallback-order: detects the fallback running despite an available picker', async () => {
-    const { passed, detail } = await runOne(
-      { routesFallbackWhenPickerAvailable: true },
-      'fallback-order',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('via tag on the FSA branch')
-  })
-
-  it('fallback-order: detects swapped via tags', async () => {
-    const { passed, detail } = await runOne({ viaTagsSwapped: true }, 'fallback-order')
-    expect(passed).toBe(false)
-    expect(detail).toContain('via tag')
-  })
-
-  it('fallback-order: detects a multi-file picker request', async () => {
-    const { passed, detail } = await runOne({ pickerMultipleTrue: true }, 'fallback-order')
-    expect(passed).toBe(false)
-    expect(detail).toContain('{multiple: false}')
-  })
-
-  it('acquisition-retry: detects a failed attempt that is cached forever', async () => {
-    const { passed, detail } = await runOne({ keepsFailedAttempt: true }, 'acquisition-retry')
-    expect(passed).toBe(false)
-    expect(detail).toContain('must acquire exactly once more')
-  })
-
-  it('acquisition-retry: detects a late identity-blind clear of a newer attempt', async () => {
-    const { passed, detail } = await runOne({ lateUnconditionalClear: true }, 'acquisition-retry')
-    expect(passed).toBe(false)
-    expect(detail).toContain('must not clear the newer attempt')
-  })
-
-  it('acquisition-retry: detects an immediate identity-blind retirement of a superseded attempt', async () => {
-    const { passed, detail } = await runOne(
-      { immediateUnconditionalClear: true },
-      'acquisition-retry',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('must not retire the cached attempt')
-  })
-
-  it('acquisition-retry: detects a synchronous handle throw escaping the attempt', async () => {
-    const { passed, detail } = await runOne({ syncThrowEscapes: true }, 'acquisition-retry')
-    expect(passed).toBe(false)
-    expect(detail).toContain('not a synchronous throw')
+    for (const expected of details) {
+      expect(detail).toContain(expected)
+    }
   })
 })

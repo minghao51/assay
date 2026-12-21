@@ -3,7 +3,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
-  DISCLOSURE_REVISION,
   WEB_DISCLOSURE_BODY,
   WEB_DISCLOSURE_KEEP_ON_LABEL,
   WEB_DISCLOSURE_TURN_OFF_LABEL,
@@ -47,19 +46,6 @@ describe('TelemetryDisclosure — byte-exact §6.3 render + consent actions', ()
     expect(screen.getByText(WEB_DISCLOSURE_TURN_OFF_LABEL)).toBeTruthy()
   })
 
-  it('records the disclosure shown and emits disclosure_shown once', () => {
-    const runtime = fakeRuntime()
-    render(
-      <TelemetryProvider runtime={runtime}>
-        <TelemetryDisclosure onDismiss={() => undefined} />
-      </TelemetryProvider>,
-    )
-    expect(runtime.markDisclosureShown).toHaveBeenCalledTimes(1)
-    expect(runtime.emit).toHaveBeenCalledWith('disclosure_shown', {
-      disclosure_revision: DISCLOSURE_REVISION,
-    })
-  })
-
   it('does not re-emit when the disclosure was already recorded', () => {
     const runtime = fakeRuntime({ shouldShowDisclosure: () => false })
     render(
@@ -70,20 +56,27 @@ describe('TelemetryDisclosure — byte-exact §6.3 render + consent actions', ()
     expect(runtime.emit).not.toHaveBeenCalled()
   })
 
-  it('"Turn it off" flips the preference and dismisses', () => {
-    const runtime = fakeRuntime()
-    const onDismiss = vi.fn()
-    render(
-      <TelemetryProvider runtime={runtime}>
-        <TelemetryDisclosure onDismiss={onDismiss} />
-      </TelemetryProvider>,
-    )
-    fireEvent.click(screen.getByTestId('telemetry-turn-off'))
-    expect(runtime.setPreference).toHaveBeenCalledWith('off')
-    expect(onDismiss).toHaveBeenCalledTimes(1)
-  })
+  // The two explicit consent choices: each row names itself and pins whether
+  // the choice writes the preference. The StrictMode once-only record/emit
+  // assertion lives with the keyboard-lifecycle suite.
+  const CONSENT_ROWS: readonly {
+    readonly name: string
+    readonly testId: string
+    readonly expectedPreference: 'off' | null
+  }[] = [
+    {
+      name: '"Turn it off" flips the preference and dismisses',
+      testId: 'telemetry-turn-off',
+      expectedPreference: 'off',
+    },
+    {
+      name: '"Keep anonymous usage on" dismisses without flipping the preference',
+      testId: 'telemetry-keep-on',
+      expectedPreference: null,
+    },
+  ]
 
-  it('"Keep anonymous usage on" dismisses without flipping the preference', () => {
+  it.each(CONSENT_ROWS)('$name', (row) => {
     const runtime = fakeRuntime()
     const onDismiss = vi.fn()
     render(
@@ -91,8 +84,12 @@ describe('TelemetryDisclosure — byte-exact §6.3 render + consent actions', ()
         <TelemetryDisclosure onDismiss={onDismiss} />
       </TelemetryProvider>,
     )
-    fireEvent.click(screen.getByTestId('telemetry-keep-on'))
-    expect(runtime.setPreference).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByTestId(row.testId))
+    if (row.expectedPreference === null) {
+      expect(runtime.setPreference).not.toHaveBeenCalled()
+    } else {
+      expect(runtime.setPreference).toHaveBeenCalledWith(row.expectedPreference)
+    }
     expect(onDismiss).toHaveBeenCalledTimes(1)
   })
 })

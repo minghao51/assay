@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest'
-import type { EngineCsvPreviewResult, EngineCsvSniff } from '@assay/engine-duckdb'
+import type {
+  EngineCsvEffectiveOptions,
+  EngineCsvPreviewResult,
+  EngineCsvSniff,
+} from '@assay/engine-duckdb'
 import type { ArrowTableLike } from '../grid/provider'
 import {
   disclosureColumns,
@@ -10,6 +14,7 @@ import {
   projectSampleBatch,
   toPreviewView,
 } from './preview'
+import type { CsvSampleColumn } from './preview'
 
 /**
  * EW-03I-b — the preview projection.
@@ -86,34 +91,54 @@ function result(patch: Partial<EngineCsvPreviewResult> = {}): EngineCsvPreviewRe
   }
 }
 
-describe('disclosureColumns', () => {
-  it('uses the sniff payload columns when nothing is declared', () => {
-    expect(disclosureColumns(SNIFF, {})).toEqual([
+const DISCLOSURE_CASES: readonly (readonly [
+  string,
+  EngineCsvEffectiveOptions,
+  readonly CsvSampleColumn[],
+])[] = [
+  [
+    'uses the sniff payload columns when nothing is declared',
+    {},
+    [
       { name: 'id', type: 'BIGINT' },
       { name: 'note', type: 'VARCHAR' },
       { name: 'amount', type: 'DOUBLE' },
-    ])
-  })
+    ],
+  ],
+  [
+    'prefers a declared columns map, because that IS the scan naming',
+    { columns: { a: 'VARCHAR' } },
+    [{ name: 'a', type: 'VARCHAR' }],
+  ],
+]
 
-  it('prefers a declared columns map, because that IS the scan naming', () => {
-    expect(disclosureColumns(SNIFF, { columns: { a: 'VARCHAR' } })).toEqual([
-      { name: 'a', type: 'VARCHAR' },
-    ])
+describe('disclosureColumns', () => {
+  it.each(DISCLOSURE_CASES)('%s', (_label, effectiveOptions, expected) => {
+    expect(disclosureColumns(SNIFF, effectiveOptions)).toEqual(expected)
   })
 })
+
+const FORMAT_CELL_CASES: readonly (readonly [string, unknown, string, string])[] = [
+  ['renders NULL as the literal NULL, never a blank', null, 'VARCHAR', 'NULL'],
+  ['renders undefined as the literal NULL, never a blank', undefined, 'VARCHAR', 'NULL'],
+  ['formats an integer through the grid formatter', 1, 'BIGINT', '1'],
+  ['formats a string through the grid formatter', 'alpha', 'VARCHAR', 'alpha'],
+  ['formats a boolean through the grid formatter', true, 'BOOLEAN', 'true'],
+]
 
 describe('formatSampleCell', () => {
-  it('renders NULL and undefined as the literal NULL, never a blank', () => {
-    expect(formatSampleCell(null, 'VARCHAR')).toBe('NULL')
-    expect(formatSampleCell(undefined, 'VARCHAR')).toBe('NULL')
-  })
-
-  it('formats ordinary values through the grid formatter', () => {
-    expect(formatSampleCell(1, 'BIGINT')).toBe('1')
-    expect(formatSampleCell('alpha', 'VARCHAR')).toBe('alpha')
-    expect(formatSampleCell(true, 'BOOLEAN')).toBe('true')
+  it.each(FORMAT_CELL_CASES)('%s', (_label, value, type, expected) => {
+    expect(formatSampleCell(value, type)).toBe(expected)
   })
 })
+
+const DISAGREEMENT_CASES: readonly (readonly [string, ArrowTableLike])[] = [
+  [
+    'reports disagreement when the batch has more columns than disclosed',
+    batch([[1], ['a'], [2], ['extra']]),
+  ],
+  ['reports disagreement when the batch has fewer columns than disclosed', batch([[1]])],
+]
 
 describe('projectSampleBatch', () => {
   it('projects agreed rows to display strings', () => {
@@ -125,15 +150,8 @@ describe('projectSampleBatch', () => {
     ])
   })
 
-  it('reports disagreement when the batch has more columns than disclosed', () => {
-    const wide = batch([[1], ['a'], [2], ['extra']])
-    const projected = projectSampleBatch(wide, disclosureColumns(SNIFF, {}))
-    expect(projected.agreed).toBe(false)
-  })
-
-  it('reports disagreement when the batch has fewer columns than disclosed', () => {
-    const narrow = batch([[1]])
-    const projected = projectSampleBatch(narrow, disclosureColumns(SNIFF, {}))
+  it.each(DISAGREEMENT_CASES)('%s', (_label, disagreeing) => {
+    const projected = projectSampleBatch(disagreeing, disclosureColumns(SNIFF, {}))
     expect(projected.agreed).toBe(false)
   })
 })

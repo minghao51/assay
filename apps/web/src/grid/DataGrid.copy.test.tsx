@@ -364,20 +364,13 @@ describe('DataGrid Ctrl/Cmd+C (ug-5)', () => {
     expect(announce).toHaveBeenCalledWith('Copy failed — the clipboard is unavailable.')
   })
 
-  it('does not intercept plain c, extra modifiers or a row-focused target', () => {
+  it('does not intercept copy when the focus is on the row, not a cell', () => {
     const writeText = installClipboard(() => Promise.resolve())
     const { announce } = renderGrid()
 
-    focusElement(cellEl(0, 1))
-    expect(keyDown(cellEl(0, 1), { key: 'c' }).defaultPrevented).toBe(false)
-    expect(
-      keyDown(cellEl(0, 1), { key: 'c', ctrlKey: true, shiftKey: true }).defaultPrevented,
-    ).toBe(false)
-    expect(keyDown(cellEl(0, 1), { key: 'c', ctrlKey: true, altKey: true }).defaultPrevented).toBe(
-      false,
-    )
-
-    // A row-focused row has no cell target: native copy (if any) stays intact.
+    // A plain `c` or extra-modifier gesture is owned by the shortcut predicate
+    // (copy-cell.test.ts); at grid level a row-focused row has no cell target,
+    // so native copy (if any) stays intact.
     focusElement(rowEl(0))
     expect(keyDown(rowEl(0), { key: 'c', ctrlKey: true }).defaultPrevented).toBe(false)
 

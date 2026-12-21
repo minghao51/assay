@@ -326,69 +326,63 @@ describe('RecordInspector click-while-fetching (uxc-2)', () => {
     expect(onClosed).not.toHaveBeenCalled()
   })
 
-  it('drops a pending gesture when the slot settles error (out-of-range or failed span)', () => {
-    const pending = controllableModel([{ name: 'a', type: 'BIGINT' }], { status: 'loading' })
+  it.each<{
+    name: string
+    initialSlot: unknown
+    rowIndex?: number
+    /** Stages the settlement of a pending gesture; `null` = already settled. */
+    settle: ((pending: ControllableModel) => void) | null
+  }>([
+    {
+      name: 'a pending gesture is dropped when the slot settles error (out-of-range or failed span)',
+      initialSlot: { status: 'loading' },
+      settle: (pending) => {
+        pending.setSlot({ status: 'error', message: 'row index 0 is outside the dataset' })
+        pending.notify()
+      },
+    },
+    {
+      name: 'an out-of-range gesture is dropped immediately',
+      initialSlot: { status: 'error', message: 'row index 99 is outside the dataset' },
+      rowIndex: 99,
+      settle: null,
+    },
+    {
+      name: 'a pending gesture is dropped when the epoch structurally shifts before the row lands',
+      initialSlot: { status: 'loading' },
+      settle: (pending) => {
+        // An accepted sort starts a fresh epoch while the gesture is pending:
+        // the same positional index now names a different record, so opening
+        // it would be dishonest — the epoch-shift close rule, applied before
+        // the open.
+        pending.setStructure({ sort: { column: 'a', direction: 'asc' } })
+        pending.setSlot({ status: 'ready', row: [42], key: 'base:anchor#0' })
+        pending.notify()
+      },
+    },
+  ])('drops the gesture: $name', ({ initialSlot, rowIndex = 0, settle }) => {
+    const pending = controllableModel([{ name: 'a', type: 'BIGINT' }], initialSlot)
     const onClosed = vi.fn()
     render(
       <RecordInspector
         model={pending.model}
-        request={{ rowIndex: 0, seq: 1 }}
+        request={{ rowIndex, seq: 1 }}
         onClosed={onClosed}
         onStep={() => {}}
         overlayRevision={0}
       />,
     )
-    expect(onClosed).not.toHaveBeenCalled()
 
-    act(() => {
-      pending.setSlot({ status: 'error', message: 'row index 0 is outside the dataset' })
-      pending.notify()
-    })
+    if (settle !== null) {
+      // The gesture is held pending, not dropped: no panel yet, no close.
+      expect(screen.queryByTestId('record-inspector')).toBeNull()
+      expect(onClosed).not.toHaveBeenCalled()
+      act(() => {
+        settle(pending)
+      })
+    }
     // The gesture is cleared through the close callback: nothing opens and it
     // cannot hang in App state forever.
-    expect(screen.queryByTestId('record-inspector')).toBeNull()
-    expect(onClosed).toHaveBeenCalledTimes(1)
-  })
-
-  it('drops an out-of-range gesture immediately', () => {
-    const pending = controllableModel([{ name: 'a', type: 'BIGINT' }], {
-      status: 'error',
-      message: 'row index 99 is outside the dataset',
-    })
-    const onClosed = vi.fn()
-    render(
-      <RecordInspector
-        model={pending.model}
-        request={{ rowIndex: 99, seq: 1 }}
-        onClosed={onClosed}
-        onStep={() => {}}
-        overlayRevision={0}
-      />,
-    )
-    expect(screen.queryByTestId('record-inspector')).toBeNull()
-    expect(onClosed).toHaveBeenCalledTimes(1)
-  })
-
-  it('drops a pending gesture when the epoch structurally shifts before the row lands', () => {
-    const pending = controllableModel([{ name: 'a', type: 'BIGINT' }], { status: 'loading' })
-    const onClosed = vi.fn()
-    render(
-      <RecordInspector
-        model={pending.model}
-        request={{ rowIndex: 0, seq: 1 }}
-        onClosed={onClosed}
-        onStep={() => {}}
-        overlayRevision={0}
-      />,
-    )
-    // An accepted sort starts a fresh epoch while the gesture is pending: the
-    // same positional index now names a different record, so opening it would
-    // be dishonest — the epoch-shift close rule, applied before the open.
-    act(() => {
-      pending.setStructure({ sort: { column: 'a', direction: 'asc' } })
-      pending.setSlot({ status: 'ready', row: [42], key: 'base:anchor#0' })
-      pending.notify()
-    })
     expect(screen.queryByTestId('record-inspector')).toBeNull()
     expect(onClosed).toHaveBeenCalledTimes(1)
   })

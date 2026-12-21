@@ -7,6 +7,7 @@ import type { OverlayBase, TransformationHistory } from '@assay/domain'
 import type { EngineComparisonHandle, EngineDatasetProfile } from '@assay/engine-duckdb'
 import type { GridViewportModel } from '@assay/grid'
 import { DiffPanel } from '../diff/DiffPanel'
+import { engineErrorMessage } from '../edit/session'
 import { ValidationPanel } from '../validation/ValidationPanel'
 import type { SaveStrategy } from '../export/save-destination'
 import { useDiffSession } from './useDiffSession'
@@ -171,71 +172,86 @@ function DiffHarness(): React.ReactElement {
 }
 
 describe('UG-25 rendered pins — the panel alert text is edit-free and single-line', () => {
-  it('renders a failed validation run without the edit wording or a newline', async () => {
-    h.validate.mockRejectedValue(MULTILINE)
-    render(<ValidationHarness />)
+  // Both rendered paths share the same tail: role=alert, panel static
+  // prefix/suffix around the hook-level expected copy, and the absence of
+  // edit wording / newlines / composed SQL. Each row names itself.
+  const RENDERED_ROWS: readonly {
+    readonly name: string
+    readonly testId: string
+    readonly prefix: string
+    readonly suffix: string
+    readonly expectedView: 'validation' | 'diff'
+    readonly drive: () => Promise<void>
+  }[] = [
+    {
+      name: 'renders a failed validation run without the edit wording or a newline',
+      testId: 'validation-status',
+      prefix: 'Validation failed: ',
+      suffix: ' No verdict was changed.',
+      expectedView: 'validation',
+      drive: async () => {
+        h.validate.mockRejectedValue(MULTILINE)
+        render(<ValidationHarness />)
 
-    // Import a contract through the panel's own picker, then run it through
-    // the panel's own Validate control — the rendered path end to end.
-    act(() => {
-      fireEvent.change(screen.getByTestId('validation-contract-input'), {
-        target: { files: [new File([CONTRACT_YAML], 'rendered-pin.contract.yaml')] },
-      })
-    })
-    await screen.findByTestId('validation-contract-info')
+        // Import a contract through the panel's own picker, then run it through
+        // the panel's own Validate control — the rendered path end to end.
+        act(() => {
+          fireEvent.change(screen.getByTestId('validation-contract-input'), {
+            target: { files: [new File([CONTRACT_YAML], 'rendered-pin.contract.yaml')] },
+          })
+        })
+        await screen.findByTestId('validation-contract-info')
 
-    act(() => {
-      fireEvent.click(screen.getByTestId('validation-run'))
-    })
+        act(() => {
+          fireEvent.click(screen.getByTestId('validation-run'))
+        })
+      },
+    },
+    {
+      name: 'renders a failed row diff without the edit wording or a newline',
+      testId: 'diff-status',
+      prefix: 'The row diff failed: ',
+      suffix: ' No result was changed.',
+      expectedView: 'diff',
+      drive: async () => {
+        h.stageComparison.mockResolvedValue(COMPARISON)
+        h.profile.mockResolvedValue(PROFILE)
+        h.profileComparison.mockResolvedValue(PROFILE)
+        h.diff.mockRejectedValue(MULTILINE)
+        render(<DiffHarness />)
 
-    const alert = await findByRoleAlert('validation-status')
-    expect(alert.textContent).toBe(
-      'Validation failed: the validation row-key query failed to execute. ' +
-        'The previous validation view is unchanged. No verdict was changed.',
-    )
+        // Stage the comparison through the panel's own picker.
+        act(() => {
+          fireEvent.change(screen.getByTestId('diff-comparison-input'), {
+            target: { files: [new File(['id\n1\n'], 'rendered-pin.csv')] },
+          })
+        })
+        await screen.findByTestId('diff-comparison-info')
+
+        // Confirm explicit keys through the panel's own key control, then run.
+        act(() => {
+          fireEvent.change(screen.getByTestId('diff-key-manual-input'), {
+            target: { value: 'id' },
+          })
+        })
+        await waitFor(() => {
+          expect(screen.getByTestId('diff-run').hasAttribute('disabled')).toBe(false)
+        })
+
+        act(() => {
+          fireEvent.click(screen.getByTestId('diff-run'))
+        })
+      },
+    },
+  ]
+
+  it.each(RENDERED_ROWS)('$name', async (row) => {
+    await row.drive()
+    const alert = await findByRoleAlert(row.testId)
+    const expected = `${row.prefix}${engineErrorMessage(row.expectedView, MULTILINE)}${row.suffix}`
+    expect(alert.textContent).toBe(expected)
     // The rendered DOM text, not just the hook message: no "edit" wording, no
     // newline/separator (every break shape), no composed-SQL tail.
-    const rendered = alert.textContent ?? ''
-    expect(rendered).not.toMatch(/edit/i)
-    expect(rendered).not.toMatch(/\r|\n|\v|\f|\u0085|\u2028|\u2029/)
-    expect(rendered).not.toContain('LINE 1')
-    expect(rendered).not.toContain('rejected this edit')
-  })
-
-  it('renders a failed row diff without the edit wording or a newline', async () => {
-    h.stageComparison.mockResolvedValue(COMPARISON)
-    h.profile.mockResolvedValue(PROFILE)
-    h.profileComparison.mockResolvedValue(PROFILE)
-    h.diff.mockRejectedValue(MULTILINE)
-    render(<DiffHarness />)
-
-    // Stage the comparison through the panel's own picker.
-    act(() => {
-      fireEvent.change(screen.getByTestId('diff-comparison-input'), {
-        target: { files: [new File(['id\n1\n'], 'rendered-pin.csv')] },
-      })
-    })
-    await screen.findByTestId('diff-comparison-info')
-
-    // Confirm explicit keys through the panel's own key control, then run.
-    act(() => {
-      fireEvent.change(screen.getByTestId('diff-key-manual-input'), {
-        target: { value: 'id' },
-      })
-    })
-    await waitFor(() => {
-      expect(screen.getByTestId('diff-run').hasAttribute('disabled')).toBe(false)
-    })
-
-    act(() => {
-      fireEvent.click(screen.getByTestId('diff-run'))
-    })
-
-    const alert = await findByRoleAlert('diff-status')
-    expect(alert.textContent).toBe(
-      'The row diff failed: the validation row-key query failed to execute. ' +
-        'The previous comparison view is unchanged. No result was changed.',
-    )
     const rendered = alert.textContent ?? ''
     expect(rendered).not.toMatch(/edit/i)
     expect(rendered).not.toMatch(/\r|\n|\v|\f|\u0085|\u2028|\u2029/)

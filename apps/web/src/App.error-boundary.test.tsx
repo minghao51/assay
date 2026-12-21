@@ -13,6 +13,12 @@ import type { ArrowTableLike } from './grid/provider'
  * committed staged history — stays usable. "Try again" resets in place,
  * preserves the session (the engine is opened once), and focuses a usable
  * grid target. The top-level/app scope is not triggered.
+ *
+ * The exact grid fallback copy and action-label order are also owned at the
+ * component level (`ErrorBoundary.test.tsx:95-112`); the copy stays here per
+ * the sole-owner protection and the byte-exact `textContent` equality already
+ * subsumes the old raw-error leak check, so the action-order duplicate and the
+ * tautological `not.toContain('grid-render-boom')` are not repeated.
  */
 
 const h = vi.hoisted(() => ({
@@ -149,11 +155,9 @@ describe('App grid error boundary (AR-W4 / ug-7)', () => {
         'Try again' +
         'Reload the workbench',
     )
-    expect(fallback.textContent).not.toContain('grid-render-boom')
-    const actions = Array.from(fallback.querySelectorAll('button')).map(
-      (button) => button.textContent,
-    )
-    expect(actions).toEqual(['Try again', 'Reload the workbench'])
+    // The raw error message cannot leak: the exact equality above constrains
+    // the whole textContent. Action-label order is owned by
+    // `ErrorBoundary.test.tsx:110-112`.
     // Failure focus lands on reachable fallback content.
     expect(document.activeElement).toBe(fallback)
 

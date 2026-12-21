@@ -96,6 +96,35 @@ describe('BrowserFileSource — File (input fallback) path', () => {
   })
 })
 
+interface SnapshotCacheCase {
+  readonly name: string
+  readonly exercise: (source: BrowserFileSource, file: File) => Promise<void>
+}
+
+const SNAPSHOT_CACHE_CASES: readonly SnapshotCacheCase[] = [
+  {
+    name: 'open()/metadata() reuse one fetch',
+    exercise: async (source) => {
+      await source.open()
+      await source.metadata()
+      await source.open()
+    },
+  },
+  {
+    name: 'getFile() exposes the identical cached File snapshot (M1-4 engine seam)',
+    exercise: async (source, file) => {
+      const first = await source.getFile()
+      const second = await source.getFile()
+      expect(first).toBe(file)
+      expect(second).toBe(first)
+
+      // Same snapshot the fallback path exposes.
+      const fallbackSource = new BrowserFileSource({ file })
+      await expect(fallbackSource.getFile()).resolves.toBe(file)
+    },
+  },
+]
+
 describe('BrowserFileSource — FileSystemFileHandle (File System Access) path', () => {
   test('resolves the file through handle.getFile() and reports metadata', async () => {
     const file = new File([csvBytes], 'handle.jsonl')
@@ -110,40 +139,20 @@ describe('BrowserFileSource — FileSystemFileHandle (File System Access) path',
     expect(handle.sourceId).toBe(source.id)
   })
 
-  test('fetches the File exactly once and reuses the snapshot for open()/metadata()', async () => {
-    let getFileCalls = 0
-    const file = new File([csvBytes], 'snapshot.csv')
-    const source = new BrowserFileSource({
-      fileSystemHandle: fakeFileSystemFileHandle(file, () => {
-        getFileCalls += 1
-      }),
-    })
-
-    await source.open()
-    await source.metadata()
-    await source.open()
-    expect(getFileCalls).toBe(1)
-  })
-
-  test('getFile() exposes the identical cached File snapshot (M1-4 engine seam)', async () => {
-    let getFileCalls = 0
-    const file = new File([csvBytes], 'seam.json')
-    const source = new BrowserFileSource({
-      fileSystemHandle: fakeFileSystemFileHandle(file, () => {
-        getFileCalls += 1
-      }),
-    })
-
-    const first = await source.getFile()
-    const second = await source.getFile()
-    expect(first).toBe(file)
-    expect(second).toBe(first)
-    expect(getFileCalls).toBe(1) // the accessor shares the one-shot snapshot cache
-
-    // Same snapshot the fallback path exposes.
-    const fallbackSource = new BrowserFileSource({ file })
-    await expect(fallbackSource.getFile()).resolves.toBe(file)
-  })
+  test.each(SNAPSHOT_CACHE_CASES)(
+    'fetches the File exactly once and shares the snapshot: $name',
+    async ({ exercise }) => {
+      let getFileCalls = 0
+      const file = new File([csvBytes], 'snapshot.csv')
+      const source = new BrowserFileSource({
+        fileSystemHandle: fakeFileSystemFileHandle(file, () => {
+          getFileCalls += 1
+        }),
+      })
+      await exercise(source, file)
+      expect(getFileCalls).toBe(1)
+    },
+  )
 })
 
 describe('BrowserFileSource — deliberate acquisition retry semantics (B06)', () => {

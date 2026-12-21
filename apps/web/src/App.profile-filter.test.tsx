@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FilterApplyError, GridViewportModel } from '@assay/grid'
 import { App } from './App'
-import { FILTER_RELOAD_FAILED_MESSAGE } from './grid/filter-failure'
+import { FILTER_RELOAD_FAILED_MESSAGE, FILTER_RESTORE_FAILED_MESSAGE } from './grid/filter-failure'
 import type { ArrowTableLike } from './grid/provider'
 
 /**
@@ -13,14 +13,20 @@ import type { ArrowTableLike } from './grid/provider'
  * The real `ProfilePanel` is loaded through `preloadBottomPanels`, so these
  * tests prove the whole bridge: profile click → resolve base name against the
  * active ops + effective schema → compile with the grid builder → the EXACT
- * predicate handed to `GridViewportModel.setFilters`, or a byte-exact refusal
+ * predicate handed to `GridViewportModel.setFilters`, or a readable refusal
  * with no filter and no engine call.
  *
- * Copy is pinned as literals, never imported from the component.
+ * Copy ownership: the refusal sentences and the builder's rejections are
+ * byte-pinned by `profile/filter-action.test.ts` / `grid/filter-builder.test.ts`,
+ * so this file asserts the *wiring* (which refusal class, no filter, no engine
+ * call) and only the fragments that distinguish those classes.
+ *
+ * Folded (test-audit): the applied-predicate rows (FG1), the refusal rows
+ * (FG2), the refusal-clearing rows (FG4) and the phase-recovery rows are
+ * `it.each` tables. The `stagedCount` prop wiring keeps a presence-based
+ * assertion (see FOLD FG2), since its sentence is owned by the panel's own
+ * view-copy tests.
  */
-
-const RENAMED =
-  'This column is now "nation" in the edited view. The profile still uses the file\'s original name, "country" — use "nation" in Filters instead.'
 
 const FAKE_SCHEMA: readonly { name: string; type: string }[] = [
   { name: 'id', type: 'BIGINT' },
@@ -309,59 +315,69 @@ function topKButton(column: string, value: string): HTMLElement {
   ).getByRole('button', { name: `Filter ${column} to ${value}` })
 }
 
-describe('ug-16 — top-k value click applies the builder-compiled predicate', () => {
-  it("hands `= 'SG'` on the resolved column to setFilters and the engine sees it", async () => {
-    const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
-    await openFixture()
-    expandProfile()
-    await computeProfile()
-
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
-
-    expect(setFilters).toHaveBeenCalledTimes(1)
-    expect(setFilters.mock.calls[0]?.[0]).toEqual([{ column: 'country', predicate: "= 'SG'" }])
-    // The same predicate is what the engine/provider is asked to count under.
-    expect(h.filterRequests.at(-1)).toEqual([{ column: 'country', predicate: "= 'SG'" }])
-    expect(screen.queryByTestId('profile-filter-refusal')).toBeNull()
-    expect(screen.queryByTestId('profile-filter-error')).toBeNull()
-    vi.restoreAllMocks()
+/** Click a top-k value / null-count control, letting the apply settle. */
+async function clickFilter(control: HTMLElement): Promise<void> {
+  await act(async () => {
+    fireEvent.click(control)
   })
+}
 
-  it('hands `IS NULL` for a null-count click', async () => {
+/** Open the fixture's profile panel and compute the profile. */
+async function readyProfile(): Promise<void> {
+  await openFixture()
+  expandProfile()
+  await computeProfile()
+}
+
+/**
+ * FG1 — a resolved click compiles with the existing builder and hands the
+ * EXACT predicate to `setFilters`; the engine/provider is then asked to count
+ * under the same list. One row per intent kind.
+ */
+describe('ug-16 — profile click applies the builder-compiled predicate', () => {
+  interface ApplyRow {
+    readonly name: string
+    readonly control: () => HTMLElement
+    readonly filters: readonly { column: string; predicate: string }[]
+  }
+
+  const rows: readonly ApplyRow[] = [
+    {
+      name: "a top-k value click (= 'SG' on the resolved column)",
+      control: () => topKButton('country', 'SG'),
+      filters: [{ column: 'country', predicate: "= 'SG'" }],
+    },
+    {
+      name: 'a null-count click (IS NULL)',
+      control: () => nullCountButton('income'),
+      filters: [{ column: 'income', predicate: 'IS NULL' }],
+    },
+  ]
+
+  it.each(rows)('applies $name', async (row) => {
     const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
-    await openFixture()
-    expandProfile()
-    await computeProfile()
+    try {
+      await readyProfile()
 
-    const income = within(
-      screen
-        .getByTestId('profile-panel')
-        .querySelector<HTMLElement>(
-          '[data-testid="profile-column"][data-col-name="income"]',
-        ) as HTMLElement,
-    )
-    await act(async () => {
-      fireEvent.click(income.getByRole('button', { name: 'Filter income where null' }))
-    })
+      await clickFilter(row.control())
 
-    expect(setFilters).toHaveBeenCalledTimes(1)
-    expect(setFilters.mock.calls[0]?.[0]).toEqual([{ column: 'income', predicate: 'IS NULL' }])
-    expect(h.filterRequests.at(-1)).toEqual([{ column: 'income', predicate: 'IS NULL' }])
-    vi.restoreAllMocks()
+      expect(setFilters).toHaveBeenCalledTimes(1)
+      expect(setFilters.mock.calls[0]?.[0]).toEqual(row.filters)
+      // The same predicate is what the engine/provider is asked to count under.
+      expect(h.filterRequests.at(-1)).toEqual(row.filters)
+      expect(screen.queryByTestId('profile-filter-refusal')).toBeNull()
+      expect(screen.queryByTestId('profile-filter-error')).toBeNull()
+    } finally {
+      vi.restoreAllMocks()
+    }
   })
 
   it('keeps the existing empty state when the resolved filter matches zero rows', async () => {
     h.filteredRows = 0
-    await openFixture()
-    expandProfile()
-    await computeProfile()
+    await readyProfile()
     expect(h.profile).toHaveBeenCalledTimes(1)
 
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
+    await clickFilter(topKButton('country', 'SG'))
 
     // The honest existing empty state only: zero total, no rows, no new copy,
     // no fallback, and no re-profile.
@@ -374,127 +390,180 @@ describe('ug-16 — top-k value click applies the builder-compiled predicate', (
   })
 })
 
+/**
+ * FG2 — base-derived statistics refuse rather than remap. A refused click
+ * changes no filter state and makes no engine call; the only difference between
+ * the rows is WHICH refusal class it is (a rename to the current name, a chained
+ * rename's CURRENT name, or the builder's own type rejection).
+ *
+ * The unresolved/dropped-column refusal has no row here on purpose: the App
+ * harness cannot produce it. There is no column-drop affordance in the edit
+ * vocabulary (renames and casts re-key the column, they never remove it), so a
+ * profile column always resolves to itself or to a rename target. That class is
+ * pinned where it can be built — `profile/filter-action.test.ts`.
+ */
 describe('ug-16 — base-derived stats refuse rather than remap', () => {
-  it('refuses a renamed column with the byte-exact copy, applying no filter', async () => {
+  interface RefusalRow {
+    readonly name: string
+    /** Stage the edits that make the click refuse. */
+    readonly stage: () => Promise<void>
+    /** The fragment that identifies the refusal class. */
+    readonly message: readonly string[]
+  }
+
+  const rows: readonly RefusalRow[] = [
+    {
+      name: 'a renamed column, naming the current name',
+      stage: async () => {
+        await renameColumn('country', 'nation')
+      },
+      message: ['"nation"'],
+    },
+    {
+      name: 'a chained rename, naming the CURRENT name',
+      stage: async () => {
+        await renameColumn('country', 'nation')
+        await renameColumn('nation', 'land')
+      },
+      message: ['"land"'],
+    },
+    {
+      name: 'a cast type mismatch, with the builder message',
+      stage: async () => {
+        // The base profile's top-k value is a string; the edited view casts the
+        // column to BIGINT. The builder must reject — never coerce, never remap.
+        await castColumn('country', 'BIGINT')
+      },
+      message: ['not a number'],
+    },
+  ]
+
+  it.each(rows)('refuses $name and applies no filter', async (row) => {
     const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
-    await openFixture()
-    expandProfile()
-    await computeProfile()
+    try {
+      await readyProfile()
+      await row.stage()
 
-    await renameColumn('country', 'nation')
+      await clickFilter(topKButton('country', 'SG'))
 
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
+      // The safety property comes first: a mutant that applies the base-name
+      // filter fails here, not on the message.
+      expect(setFilters).not.toHaveBeenCalled()
+      expect(filteredRequests()).toHaveLength(0)
+      expect(screen.queryAllByTestId('filter-chip')).toHaveLength(0)
 
-    // No filter state change and no engine call — never a silent remap. This
-    // is asserted before the copy so a mutant that applies the base-name
-    // filter fails on the safety property, not on the message.
-    expect(setFilters).not.toHaveBeenCalled()
-    expect(screen.queryAllByTestId('filter-chip')).toHaveLength(0)
-    const refusal = screen.getByTestId('profile-filter-refusal')
-    expect(refusal.getAttribute('role')).toBe('status')
-    expect(refusal.textContent).toBe(RENAMED)
-    // R-7 labeling pins survive alongside the refusal: the numbers on screen
-    // were computed before the rename, so they still describe the current
-    // dataset view as it was then, and the note says the rename is not in them.
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe('Current edited dataset')
-    expect(screen.getByTestId('profile-staged-note').textContent).toBe(
-      '1 staged change is not included in these statistics.',
-    )
-    vi.restoreAllMocks()
+      const refusal = screen.getByTestId('profile-filter-refusal')
+      expect(refusal.getAttribute('role')).toBe('status')
+      for (const fragment of row.message) {
+        expect(refusal.textContent).toContain(fragment)
+      }
+
+      // REVERSE HAZARD (kept deliberately): this is the only App-level
+      // assertion of the `stagedCount` prop. The sentence bytes are owned by
+      // `profile/view-copy.test.ts` + `ProfilePanel.honesty.test.tsx`, so the
+      // check is presence-based — both surfaces render only when App passes a
+      // NON-ZERO `activeOps(history).length`, which is the wiring under test.
+      expect(screen.getByTestId('profile-staged-note')).toBeTruthy()
+      expect(screen.getByTestId('profile-run-other')).toBeTruthy()
+    } finally {
+      vi.restoreAllMocks()
+    }
   })
 
-  it('clears the refusal on undo/redo and on the next click', async () => {
-    await openFixture()
-    expandProfile()
-    await computeProfile()
+  /**
+   * FG4 — feedback lifetime, one row per clearing move. Each row stages a
+   * VISIBLE refusal first, so a cleared refusal can never be confused with one
+   * that was never raised. (The full sentences are not re-pinned here; FG2 and
+   * `profile/filter-action.test.ts` own the classes.)
+   */
+  interface ClearRow {
+    readonly name: string
+    /** End with a visible refusal. */
+    readonly arrange: () => Promise<void>
+    /** The clearing move. */
+    readonly move: () => Promise<void>
+    /** True when the clearing move is a fresh click that resolves and applies. */
+    readonly applies: boolean
+  }
 
-    // Two active renames keep a redo available: country→nation→land.
+  const twoRenames = async (): Promise<void> => {
     await renameColumn('country', 'nation')
     await renameColumn('nation', 'land')
+  }
+  const clickCountry = async (): Promise<void> => {
+    await clickFilter(topKButton('country', 'SG'))
+  }
+  const undo = async (): Promise<void> => {
     await act(async () => {
       fireEvent.click(screen.getByTestId('history-undo'))
     })
-
-    // Cursor 1 (only country→nation active): the click refuses with `nation`.
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
-    expect(screen.getByTestId('profile-filter-refusal').textContent).toBe(
-      'This column is now "nation" in the edited view. The profile still uses the file\'s original name, "country" — use "nation" in Filters instead.',
-    )
-
-    // Redo moves the cursor to 2: the stale refusal is dropped.
+  }
+  const redo = async (): Promise<void> => {
     await act(async () => {
       fireEvent.click(screen.getByTestId('history-redo'))
     })
-    expect(screen.queryByTestId('profile-filter-refusal')).toBeNull()
+  }
 
-    // Clicking again at cursor 2 re-resolves (country→land).
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
-    expect(screen.getByTestId('profile-filter-refusal').textContent).toBe(
-      'This column is now "land" in the edited view. The profile still uses the file\'s original name, "country" — use "land" in Filters instead.',
-    )
+  const clearRows: readonly ClearRow[] = [
+    {
+      name: 'a redo move',
+      arrange: async () => {
+        await twoRenames()
+        await undo()
+        await clickCountry()
+      },
+      move: redo,
+      applies: false,
+    },
+    {
+      name: 'an undo move',
+      arrange: async () => {
+        await twoRenames()
+        await undo()
+        await clickCountry()
+        await redo()
+        await clickCountry()
+      },
+      move: undo,
+      applies: false,
+    },
+    {
+      name: 'the next click once the rename is undone',
+      arrange: async () => {
+        await renameColumn('country', 'nation')
+        await clickCountry()
+      },
+      move: async () => {
+        await undo()
+        await clickCountry()
+      },
+      applies: true,
+    },
+  ]
 
-    // Undo back to cursor 1 also drops the refusal before any click.
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('history-undo'))
-    })
-    expect(screen.queryByTestId('profile-filter-refusal')).toBeNull()
-  })
-
-  it('applies a resolved filter after the rename is undone (refusal never sticks)', async () => {
+  it.each(clearRows)('clears the refusal on $name', async (row) => {
     const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
-    await openFixture()
-    expandProfile()
-    await computeProfile()
-    await renameColumn('country', 'nation')
+    try {
+      await readyProfile()
+      await row.arrange()
 
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
-    expect(screen.getByTestId('profile-filter-refusal').textContent).toBe(RENAMED)
+      expect(screen.getByTestId('profile-filter-refusal')).toBeTruthy()
+      expect(setFilters).not.toHaveBeenCalled()
 
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('history-undo'))
-    })
-    expect(screen.queryByTestId('profile-filter-refusal')).toBeNull()
+      await row.move()
 
-    // The next click resolves `country` as itself again and applies the filter.
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
-    expect(screen.queryByTestId('profile-filter-refusal')).toBeNull()
-    expect(setFilters).toHaveBeenCalledTimes(1)
-    expect(setFilters.mock.calls[0]?.[0]).toEqual([{ column: 'country', predicate: "= 'SG'" }])
-    vi.restoreAllMocks()
-  })
-
-  it('refuses a cast type mismatch with the builder message and no engine call', async () => {
-    const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
-    await openFixture()
-    expandProfile()
-    await computeProfile()
-
-    // The base profile's top-k value is a string; the edited view casts the
-    // column to BIGINT. The builder must reject — never coerce, never remap.
-    await castColumn('country', 'BIGINT')
-    const header = screen
-      .getAllByTestId('grid-header-cell')
-      .find((element) => element.getAttribute('data-col-name') === 'country')
-    expect(header?.getAttribute('data-col-type')).toBe('BIGINT')
-
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
-
-    expect(screen.getByTestId('profile-filter-refusal').textContent).toBe('That is not a number.')
-    expect(setFilters).not.toHaveBeenCalled()
-    expect(screen.queryAllByTestId('filter-chip')).toHaveLength(0)
-    vi.restoreAllMocks()
+      expect(screen.queryByTestId('profile-filter-refusal')).toBeNull()
+      if (row.applies) {
+        // The refusal never sticks: once the column resolves again, the click
+        // applies the builder-compiled predicate like any other.
+        expect(setFilters).toHaveBeenCalledTimes(1)
+        expect(setFilters.mock.calls[0]?.[0]).toEqual([{ column: 'country', predicate: "= 'SG'" }])
+      } else {
+        expect(setFilters).not.toHaveBeenCalled()
+      }
+    } finally {
+      vi.restoreAllMocks()
+    }
   })
 
   it('keeps the accepted filters and reports the reload failure when the view cannot reload (C02b)', async () => {
@@ -502,13 +571,9 @@ describe('ug-16 — base-derived stats refuse rather than remap', () => {
     // The provider accepts the list; the FOLLOWING filtered count fails — C01
     // case (b), accepted-reload-failed.
     h.failFilteredCountOnce = true
-    await openFixture()
-    expandProfile()
-    await computeProfile()
+    await readyProfile()
 
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
+    await clickFilter(topKButton('country', 'SG'))
 
     // Exactly one attempt: the model owns the transaction and its single
     // restoration attempt (C01 §7), so the bridge issues no compensating
@@ -522,7 +587,7 @@ describe('ug-16 — base-derived stats refuse rather than remap', () => {
     expect(model.filtersUnknown).toBe(false)
     expect(model.reloadError).not.toBeNull()
     expect(screen.getByTestId('profile-filter-error').textContent).toBe(
-      'The filters were applied, but the grid could not be reloaded. Retry to reload the view.',
+      FILTER_RELOAD_FAILED_MESSAGE,
     )
     expect(screen.getByTestId('profile-filter-error').getAttribute('role')).toBe('alert')
     expect(screen.getByTestId('profile-filter-error').textContent).not.toContain('previous filters')
@@ -543,40 +608,29 @@ describe('ug-16 — base-derived stats refuse rather than remap', () => {
  * `GridViewportModel.setFilters` is last-request-wins — so an earlier
  * attempt's failure rollback could supersede a later, successful list.
  *
- * Finding 2: a late rejection from a previous dataset (or from before an
- * undo/redo cursor move) could restore stale filters and resurrect the
- * refusal/error feedback on the state that replaced it.
+ * Finding 2: a late rejection from a previous dataset could restore stale
+ * filters and resurrect the refusal/error feedback on the state that replaced
+ * it.
  *
  * Both are driven with a controllable promise (`armDeferredFilterFailure`) so
  * the interleaving is exact, never timer- or retry-dependent.
  */
 describe('ug-16 round 2 — one apply at a time (single-flight)', () => {
-  it('disables the filter controls and ignores a second click while an apply is in flight', async () => {
+  it('ignores a second click while an apply is in flight, then releases the gate', async () => {
     const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
     const failure = armDeferredFilterFailure()
-    await openFixture()
-    expandProfile()
-    await computeProfile()
+    await readyProfile()
 
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
+    await clickFilter(topKButton('country', 'SG'))
     // Attempt 1 is parked inside its filtered count.
     expect(setFilters).toHaveBeenCalledTimes(1)
     expect(setFilters.mock.calls[0]?.[0]).toEqual([{ column: 'country', predicate: "= 'SG'" }])
 
-    // Every filter-affording control is a real disabled button — both kinds —
-    // and the accessible names are unchanged by the pending state.
-    expect((topKButton('country', 'SG') as HTMLButtonElement).disabled).toBe(true)
-    expect((topKButton('country', 'US') as HTMLButtonElement).disabled).toBe(true)
-    expect((nullCountButton('income') as HTMLButtonElement).disabled).toBe(true)
-    expect(topKButton('country', 'US').getAttribute('aria-label')).toBe('Filter country to US')
-
     // A click on another value cannot start a second attempt, so no newer list
-    // exists for attempt 1's failure rollback to supersede.
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'US'))
-    })
+    // exists for attempt 1's failure rollback to supersede. (That the controls
+    // present as disabled while pending is the panel's own pin —
+    // `profile/ProfilePanel.filter.test.tsx`.)
+    await clickFilter(topKButton('country', 'US'))
     expect(setFilters).toHaveBeenCalledTimes(1)
     expect(filteredRequests()).toHaveLength(1)
     expect(filteredRequests().some((list) => list[0]?.predicate === "= 'US'")).toBe(false)
@@ -598,10 +652,7 @@ describe('ug-16 round 2 — one apply at a time (single-flight)', () => {
 
     // The gate released with the attempt: the next click applies normally and
     // replaces the accepted list (no residue from the failed attempt).
-    expect((topKButton('country', 'US') as HTMLButtonElement).disabled).toBe(false)
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'US'))
-    })
+    await clickFilter(topKButton('country', 'US'))
     expect(setFilters).toHaveBeenCalledTimes(2)
     expect(setFilters.mock.calls[1]?.[0]).toEqual([{ column: 'country', predicate: "= 'US'" }])
     expect(model.filters).toEqual([{ column: 'country', predicate: "= 'US'" }])
@@ -614,13 +665,9 @@ describe('ug-16 round 2 — a superseded attempt is a silent no-op', () => {
   it('drops a late rejection from the previous dataset: no rollback, no feedback on the new one', async () => {
     const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
     const failure = armDeferredFilterFailure()
-    await openFixture()
-    expandProfile()
-    await computeProfile()
+    await readyProfile()
 
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
+    await clickFilter(topKButton('country', 'SG'))
     expect(setFilters).toHaveBeenCalledTimes(1)
 
     // A new dataset session starts while the apply is still parked.
@@ -645,55 +692,18 @@ describe('ug-16 round 2 — a superseded attempt is a silent no-op', () => {
     vi.restoreAllMocks()
   })
 
-  it('drops a late rejection that lands after an undo (cursor move) — no rollback, no resurrected feedback', async () => {
-    const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
-    const failure = armDeferredFilterFailure()
-    await openFixture()
-    expandProfile()
-    await computeProfile()
-
-    // A staged op gives the undo button something to move the cursor back over.
-    await renameColumn('country', 'nation')
-
-    // Click the null count of an unaffected column, and leave the apply parked.
-    await act(async () => {
-      fireEvent.click(nullCountButton('income'))
-    })
-    expect(setFilters).toHaveBeenCalledTimes(1)
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('history-undo'))
-    })
-
-    await act(async () => {
-      failure.reject()
-    })
-    await flushAsync()
-
-    // The cursor move invalidated the attempt: its failure does not roll the
-    // filters back and raises no feedback (the copy would describe a state the
-    // user has already left).
-    expect(setFilters).toHaveBeenCalledTimes(1)
-    const model = setFilters.mock.instances[0] as GridViewportModel
-    expect(model.filters).toEqual([{ column: 'income', predicate: 'IS NULL' }])
-    expect(screen.queryByTestId('profile-filter-error')).toBeNull()
-    expect(screen.queryByTestId('profile-filter-refusal')).toBeNull()
-    expect(screen.getByTestId('grid-total-rows').textContent).toBe('1')
-    vi.restoreAllMocks()
-  })
-
+  // FG3: the "late rejection after an undo" case is a strict prefix of this
+  // one (same deferred apply, same cursor move, same silence) and the two used
+  // to duplicate each other. This is the single owner: it also proves that a
+  // LATER successful list is never overwritten by the old attempt's failure.
   it('never lets an old attempt’s rollback overwrite a later successful list after undo', async () => {
     const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
     const failure = armDeferredFilterFailure()
-    await openFixture()
-    expandProfile()
-    await computeProfile()
+    await readyProfile()
     await renameColumn('country', 'nation')
 
     // Attempt 1 parks on the income null apply.
-    await act(async () => {
-      fireEvent.click(nullCountButton('income'))
-    })
+    await clickFilter(nullCountButton('income'))
     expect(setFilters).toHaveBeenCalledTimes(1)
 
     // Undo clears the cursor (and releases the single-flight gate), then the
@@ -701,9 +711,7 @@ describe('ug-16 round 2 — a superseded attempt is a silent no-op', () => {
     await act(async () => {
       fireEvent.click(screen.getByTestId('history-undo'))
     })
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
+    await clickFilter(topKButton('country', 'SG'))
     expect(setFilters).toHaveBeenCalledTimes(2)
     expect(setFilters.mock.calls[1]?.[0]).toEqual([
       { column: 'income', predicate: 'IS NULL' },
@@ -729,133 +737,138 @@ describe('ug-16 round 2 — a superseded attempt is a silent no-op', () => {
 })
 
 /**
- * C02 parity / A3 (spec §3/§4): the profile panel's alert now carries the
- * phase's own recovery control, and App dispatches it with the SAME semantics
- * as the filter bar — `retry` → the live model's `refresh()`, `clear` → the
- * live model's `setFilters([])` — under `applyProfileFilter`'s identity guards.
- * A retry whose reload fails again keeps the honest reload sentence.
+ * C02 parity / A3 (spec §3/§4): the profile panel's alert carries the phase's
+ * own recovery control, and App dispatches it with the SAME semantics as the
+ * filter bar — `retry` → the live model's `refresh()`, `clear` → the live
+ * model's `setFilters([])` — under `applyProfileFilter`'s identity guards. A
+ * retry whose reload fails again keeps the honest reload sentence.
+ *
+ * One row per phase/outcome: the three recoveries share one setup (an apply
+ * whose filtered count rejects) and differ only in the phase and the control.
  */
 describe('C02 parity — the profile alert offers the phase recovery', () => {
-  it('reloads the live model on Retry and clears the alert', async () => {
+  interface RecoveryRow {
+    readonly name: string
+    readonly control: 'profile-filter-error-retry' | 'profile-filter-error-clear'
+    /** Build the unknown-restore phase (`setFilters` rejects with that class). */
+    readonly restoreFailed: boolean
+    /** Make the recovery's own reload reject again. */
+    readonly reloadRejects: boolean
+    /** The copy the alert must carry for this phase. */
+    readonly message: string
+    readonly label: string
+    /** The filter bar's own class — one shared affordance, no new CSS. */
+    readonly expectClass?: string
+  }
+
+  const rows: readonly RecoveryRow[] = [
+    {
+      name: 'a retry reloads the live model and clears the alert',
+      control: 'profile-filter-error-retry',
+      restoreFailed: false,
+      reloadRejects: false,
+      message: FILTER_RELOAD_FAILED_MESSAGE,
+      label: 'Retry',
+      expectClass: 'filter-error-retry',
+    },
+    {
+      name: 'a retry whose reload rejects again keeps the reload copy',
+      control: 'profile-filter-error-retry',
+      restoreFailed: false,
+      reloadRejects: true,
+      message: FILTER_RELOAD_FAILED_MESSAGE,
+      label: 'Retry',
+      expectClass: 'filter-error-retry',
+    },
+    {
+      name: 'a clear re-applies the empty list from the unknown-restore state',
+      control: 'profile-filter-error-clear',
+      restoreFailed: true,
+      reloadRejects: false,
+      message: FILTER_RESTORE_FAILED_MESSAGE,
+      label: 'Clear filters',
+    },
+  ]
+
+  it.each(rows)('offers the phase recovery: $name', async (row) => {
     const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
-    const refresh = vi.spyOn(GridViewportModel.prototype, 'refresh')
-    // The provider accepts the list; the following count fails (case (b)).
-    h.failFilteredCountOnce = true
-    await openFixture()
-    expandProfile()
-    await computeProfile()
+    const refresh = row.reloadRejects
+      ? vi
+          .spyOn(GridViewportModel.prototype, 'refresh')
+          .mockRejectedValueOnce(new Error('engine unavailable'))
+      : vi.spyOn(GridViewportModel.prototype, 'refresh')
+    try {
+      if (row.restoreFailed) {
+        // The model's own transaction classifies the phase (C01); the App copy
+        // is derived from it, so the test injects the restore-failed outcome.
+        setFilters.mockRejectedValueOnce(
+          new FilterApplyError('restore-failed', new Error('_setThrew')),
+        )
+      }
+      // The provider accepts the list; the following count fails (case (b)).
+      h.failFilteredCountOnce = true
+      await readyProfile()
 
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
-    expect(screen.getByTestId('profile-filter-error').textContent).toBe(
-      FILTER_RELOAD_FAILED_MESSAGE,
-    )
+      await clickFilter(topKButton('country', 'SG'))
+      expect(screen.getByTestId('profile-filter-error').textContent).toBe(row.message)
 
-    const retry = screen.getByTestId('profile-filter-error-retry') as HTMLButtonElement
-    expect(retry.getAttribute('type')).toBe('button')
-    // The filter bar's own class — one shared affordance, no new CSS.
-    expect(retry.className).toBe('filter-error-retry')
-    expect(retry.textContent).toBe('Retry')
+      // The phase offers exactly one recovery control, and it is the phase's.
+      const other =
+        row.control === 'profile-filter-error-retry'
+          ? 'profile-filter-error-clear'
+          : 'profile-filter-error-retry'
+      expect(screen.queryByTestId(other)).toBeNull()
+      const control = screen.getByTestId(row.control) as HTMLButtonElement
+      expect(control.getAttribute('type')).toBe('button')
+      expect(control.textContent).toBe(row.label)
+      if (row.expectClass !== undefined) expect(control.className).toBe(row.expectClass)
 
-    const model = setFilters.mock.instances[0] as GridViewportModel
-    // The open/edit flows may already have reloaded the view; the recovery's
-    // own reload is the delta from here.
-    const reloadsBefore = refresh.mock.calls.length
-    const appliesBefore = setFilters.mock.calls.length
-    await act(async () => {
-      fireEvent.click(retry)
-    })
-    await flushAsync()
+      const model = setFilters.mock.instances[0] as GridViewportModel
+      // The open/edit flows may already have reloaded the view; the recovery's
+      // own reload is the delta from here.
+      const reloadsBefore = refresh.mock.calls.length
+      const appliesBefore = setFilters.mock.calls.length
+      await act(async () => {
+        fireEvent.click(control)
+      })
+      await flushAsync()
 
-    // Exactly one reload, on the model that owns the accepted list, and no
-    // re-apply: the retry never rolls the filters back.
-    expect(refresh.mock.calls.length).toBe(reloadsBefore + 1)
-    expect(refresh.mock.instances.at(-1)).toBe(model)
-    expect(setFilters.mock.calls.length).toBe(appliesBefore)
-    expect(model.filters).toEqual([{ column: 'country', predicate: "= 'SG'" }])
-    expect(screen.queryByTestId('profile-filter-error')).toBeNull()
-    expect(screen.queryByTestId('profile-filter-error-retry')).toBeNull()
-    vi.restoreAllMocks()
-  })
-
-  it('keeps the reload copy when the retry’s reload rejects again', async () => {
-    const setFilters = vi.spyOn(GridViewportModel.prototype, 'setFilters')
-    const refresh = vi
-      .spyOn(GridViewportModel.prototype, 'refresh')
-      .mockRejectedValueOnce(new Error('engine unavailable'))
-    h.failFilteredCountOnce = true
-    await openFixture()
-    expandProfile()
-    await computeProfile()
-
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
-    expect(screen.getByTestId('profile-filter-error').textContent).toBe(
-      FILTER_RELOAD_FAILED_MESSAGE,
-    )
-
-    const reloadsBefore = refresh.mock.calls.length
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('profile-filter-error-retry'))
-    })
-    await flushAsync()
-
-    // Exactly one recovery reload — the one that failed again.
-    expect(refresh.mock.calls.length).toBe(reloadsBefore + 1)
-    // Still "applied, view not reloaded" — never re-classified as a refusal or
-    // a rollback, and never the raw engine diagnostic.
-    expect(screen.getByTestId('profile-filter-error').textContent).toBe(
-      FILTER_RELOAD_FAILED_MESSAGE,
-    )
-    expect(screen.getByTestId('profile-filter-error').textContent).not.toContain('previous filters')
-    expect(document.body.textContent).not.toContain('engine unavailable')
-    // The retry control is still offered, and the single setFilters attempt stands.
-    expect(screen.getByTestId('profile-filter-error-retry')).toBeTruthy()
-    expect(setFilters).toHaveBeenCalledTimes(1)
-    vi.restoreAllMocks()
-  })
-
-  it('clears the filters on Clear filters from the unknown-restore state', async () => {
-    // The model's own transaction classifies the phase (C01); the App copy is
-    // derived from it, so the test injects the restore-failed outcome.
-    const setFilters = vi
-      .spyOn(GridViewportModel.prototype, 'setFilters')
-      .mockRejectedValueOnce(new FilterApplyError('restore-failed', new Error('_setThrew')))
-    await openFixture()
-    expandProfile()
-    await computeProfile()
-
-    await act(async () => {
-      fireEvent.click(topKButton('country', 'SG'))
-    })
-    expect(screen.getByTestId('profile-filter-error').textContent).toBe(
-      'The filter could not be applied and the previous filters could not be restored. The filters now in effect are unknown: clear the filters or re-apply one to recover.',
-    )
-
-    const clear = screen.getByTestId('profile-filter-error-clear') as HTMLButtonElement
-    expect(clear.getAttribute('type')).toBe('button')
-    expect(clear.className).toBe('filter-error-clear')
-    expect(clear.textContent).toBe('Clear filters')
-    expect(screen.queryByTestId('profile-filter-error-retry')).toBeNull()
-
-    const appliesBefore = setFilters.mock.calls.length
-    await act(async () => {
-      fireEvent.click(clear)
-    })
-    await flushAsync()
-
-    const model = setFilters.mock.instances[0] as GridViewportModel
-    // Exactly one further call after the failed attempt: the one documented
-    // way out of the unknown state (never a rollback of an earlier list).
-    expect(setFilters.mock.calls.length).toBe(appliesBefore + 1)
-    // (The model's own change epoch reuses `refresh()`, so the clear is
-    // observed through `setFilters([])` — never through a retry of the list.)
-    expect(setFilters.mock.calls.at(-1)?.[0]).toEqual([])
-    expect(model.filters).toEqual([])
-    expect(screen.queryByTestId('profile-filter-error')).toBeNull()
-    expect(screen.queryAllByTestId('filter-chip')).toHaveLength(0)
-    vi.restoreAllMocks()
+      if (row.control === 'profile-filter-error-retry') {
+        // Exactly one reload, on the model that owns the accepted list, and no
+        // re-apply: the retry never rolls the filters back.
+        expect(refresh.mock.calls.length).toBe(reloadsBefore + 1)
+        expect(refresh.mock.instances.at(-1)).toBe(model)
+        expect(setFilters.mock.calls.length).toBe(appliesBefore)
+        expect(model.filters).toEqual([{ column: 'country', predicate: "= 'SG'" }])
+        if (row.reloadRejects) {
+          // Still "applied, view not reloaded" — never re-classified as a
+          // refusal or a rollback, and never the raw engine diagnostic.
+          expect(screen.getByTestId('profile-filter-error').textContent).toBe(row.message)
+          expect(screen.getByTestId('profile-filter-error').textContent).not.toContain(
+            'previous filters',
+          )
+          expect(document.body.textContent).not.toContain('engine unavailable')
+          // The retry control is still offered, and the single setFilters
+          // attempt stands.
+          expect(screen.getByTestId('profile-filter-error-retry')).toBeTruthy()
+          expect(setFilters).toHaveBeenCalledTimes(1)
+        } else {
+          expect(screen.queryByTestId('profile-filter-error')).toBeNull()
+          expect(screen.queryByTestId('profile-filter-error-retry')).toBeNull()
+        }
+      } else {
+        // Exactly one further call after the failed attempt: the one documented
+        // way out of the unknown state (never a rollback of an earlier list).
+        expect(setFilters.mock.calls.length).toBe(appliesBefore + 1)
+        // (The model's own change epoch reuses `refresh()`, so the clear is
+        // observed through `setFilters([])` — never through a retry of the list.)
+        expect(setFilters.mock.calls.at(-1)?.[0]).toEqual([])
+        expect(model.filters).toEqual([])
+        expect(screen.queryByTestId('profile-filter-error')).toBeNull()
+        expect(screen.queryAllByTestId('filter-chip')).toHaveLength(0)
+      }
+    } finally {
+      vi.restoreAllMocks()
+    }
   })
 })

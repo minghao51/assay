@@ -10,9 +10,10 @@ import type { ArrowTableLike } from './grid/provider'
  * Lifecycle + session-guard pins driven through the REAL `App` composition
  * root with only the picker/engine/contract-read boundaries faked:
  *
- * - AR-W5 / WA-01: a cancellable `beforeunload` warns only for applied work
- *   and never disposes; a persisted `pagehide` preserves the cached session;
- *   a confirmed terminal `pagehide` disposes exactly once.
+ * - AR-W5 / WA-01: a cancellable `beforeunload` warns for applied work and
+ *   never disposes; a persisted `pagehide` preserves the cached session;
+ *   a confirmed terminal `pagehide` disposes exactly once. The clean-reload
+ *   no-dialog leg lives in `tests/e2e/dirty-navigation.spec.ts`.
  * - AR-W9: a contract read that resolves after a re-open is discarded (the
  *   house session-token guard), so it cannot attach a stale contract.
  * - AR-W13: a late-resolving `openDataFile` picker cannot clobber a newer
@@ -132,15 +133,6 @@ function firePageHide(event: Event): void {
 describe('AR-W5 / WA-01 — navigation warning and terminal engine disposal', () => {
   it('warns only for applied work, preserves Stay/persisted pages, and disposes once', async () => {
     const { unmount } = render(<App />)
-    expect(h.disposeCalls).toBe(0)
-
-    // A clean session has no warning listener at all.
-    const cleanUnload = new Event('beforeunload', { cancelable: true })
-    await act(async () => {
-      fireBeforeUnload(cleanUnload)
-    })
-    expect(cleanUnload.defaultPrevented).toBe(false)
-    expect(h.disposeCalls).toBe(0)
 
     await openAndInsertRow()
 

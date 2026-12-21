@@ -106,40 +106,49 @@ beforeEach(() => {
 })
 
 describe('ug-16 — profile statistics are real controls', () => {
-  it('renders each top-k row as a button naming the column and value, and reports the base column', async () => {
+  it.each<[string, string, string, 'value' | 'null']>([
+    [
+      'renders each top-k row as a button naming the column and value, and reports the base column',
+      'country',
+      'Filter country to SG',
+      'value',
+    ],
+    [
+      'renders the null count as a button naming the column and the null action',
+      'income',
+      'Filter income where null',
+      'null',
+    ],
+  ])('%s', async (_label, columnName, controlName, kind) => {
     const onFilterValue = vi.fn()
-    await renderDone({ onFilterValue })
-
-    const chart = within(column('country'))
-    const sg = chart.getByRole('button', { name: 'Filter country to SG' })
-    expect(sg.tagName).toBe('BUTTON')
-    // Native buttons are keyboard reachable without a custom tabIndex.
-    expect(sg.getAttribute('tabindex')).toBeNull()
-
-    fireEvent.click(sg)
-    expect(onFilterValue).toHaveBeenCalledTimes(1)
-    // The BASE column name (the profile is base-derived); App resolves it.
-    expect(onFilterValue).toHaveBeenCalledWith('country', 'SG')
-  })
-
-  it('renders the null count as a button naming the column and the null action', async () => {
     const onFilterNull = vi.fn()
-    await renderDone({ onFilterNull })
+    await renderDone({ onFilterValue, onFilterNull })
 
-    const income = within(column('income'))
-    const nullCount = income.getByRole('button', { name: 'Filter income where null' })
-    expect(nullCount.tagName).toBe('BUTTON')
-    expect(nullCount.textContent).toBe('1')
+    const button = within(column(columnName)).getByRole('button', { name: controlName })
+    expect(button.tagName).toBe('BUTTON')
+    // Native buttons are keyboard reachable without a custom tabIndex.
+    expect(button.getAttribute('tabindex')).toBeNull()
 
-    fireEvent.click(nullCount)
-    expect(onFilterNull).toHaveBeenCalledTimes(1)
-    expect(onFilterNull).toHaveBeenCalledWith('income')
+    fireEvent.click(button)
+    if (kind === 'null') {
+      expect(button.textContent).toBe('1')
+      expect(onFilterNull).toHaveBeenCalledTimes(1)
+      expect(onFilterNull).toHaveBeenCalledWith(columnName)
+      expect(onFilterValue).not.toHaveBeenCalled()
+    } else {
+      expect(onFilterValue).toHaveBeenCalledTimes(1)
+      // The BASE column name (the profile is base-derived); App resolves it.
+      expect(onFilterValue).toHaveBeenCalledWith(columnName, 'SG')
+      expect(onFilterNull).not.toHaveBeenCalled()
+    }
   })
 
   it('keeps the chart’s role="img" text alternative and per-bar titles intact', async () => {
     await renderDone()
 
     const chart = within(column('country'))
+    // The accessible name is pinned as a literal here (the format-stats goldens
+    // own the label rule; this pins the component wiring, not a re-derivation).
     expect(
       chart.getByRole('img', {
         name: 'Bar chart of top values in column country: SG 2, US 2, DE 1 (3 of 3 distinct non-null values shown)',
@@ -160,10 +169,15 @@ describe('ug-16 — profile statistics are real controls', () => {
     expect(onFilterNull).not.toHaveBeenCalled()
   })
 
-  it('disables every filter control while an apply is in flight, names unchanged', async () => {
+  it('disables every filter control while an apply is in flight, names unchanged, and re-enables once it settles', async () => {
     const onFilterValue = vi.fn()
     const onFilterNull = vi.fn()
-    await renderDone({ onFilterValue, onFilterNull, filterPending: true })
+    h.profile.mockResolvedValue(PROFILE)
+    const props = { handle: HANDLE, stagedCount: 0, ...NOOP_PROPS, onFilterValue, onFilterNull }
+    const { rerender } = render(<ProfilePanel {...props} filterPending />)
+    fireEvent.click(screen.getByTestId('profile-toggle'))
+    fireEvent.click(screen.getByTestId('profile-run'))
+    await screen.findByTestId('profile-rowcount')
 
     const country = within(column('country'))
     const income = within(column('income'))
@@ -184,26 +198,21 @@ describe('ug-16 — profile statistics are real controls', () => {
     fireEvent.click(nullCount)
     expect(onFilterValue).not.toHaveBeenCalled()
     expect(onFilterNull).not.toHaveBeenCalled()
-  })
 
-  it('re-enables the filter controls once the apply settles', async () => {
-    h.profile.mockResolvedValue(PROFILE)
-    const { rerender } = render(
-      <ProfilePanel handle={HANDLE} stagedCount={0} {...NOOP_PROPS} filterPending />,
-    )
-    fireEvent.click(screen.getByTestId('profile-toggle'))
-    fireEvent.click(screen.getByTestId('profile-run'))
-    await screen.findByTestId('profile-rowcount')
-
-    const button = (): HTMLButtonElement =>
-      within(column('country')).getByRole('button', {
-        name: 'Filter country to SG',
-      }) as HTMLButtonElement
-    expect(button().disabled).toBe(true)
-
-    // The apply settled: App flips the pending prop, the same control is live.
-    rerender(<ProfilePanel handle={HANDLE} stagedCount={0} {...NOOP_PROPS} filterPending={false} />)
-    expect(button().disabled).toBe(false)
+    // The apply settled: App flips the pending prop, the same controls are live.
+    rerender(<ProfilePanel {...props} filterPending={false} />)
+    const sgAfter = within(column('country')).getByRole('button', {
+      name: 'Filter country to SG',
+    }) as HTMLButtonElement
+    const usAfter = within(column('country')).getByRole('button', {
+      name: 'Filter country to US',
+    }) as HTMLButtonElement
+    const nullAfter = within(column('income')).getByRole('button', {
+      name: 'Filter income where null',
+    }) as HTMLButtonElement
+    expect(sgAfter.disabled).toBe(false)
+    expect(usAfter.disabled).toBe(false)
+    expect(nullAfter.disabled).toBe(false)
   })
 })
 
@@ -284,58 +293,49 @@ describe('C02 parity — the recovery control beside the filter alert', () => {
   const RESTORE =
     'The filter could not be applied and the previous filters could not be restored. The filters now in effect are unknown: clear the filters or re-apply one to recover.'
 
-  it('renders exactly one Retry button for a retry recovery and reports the kind', async () => {
+  it.each<[string, string, { kind: 'retry' } | { kind: 'clear' } | null, string | null]>([
+    [
+      'renders exactly one Retry button for a retry recovery and reports the kind',
+      RELOAD,
+      { kind: 'retry' },
+      'filter-error-retry',
+    ],
+    [
+      'renders Clear filters for a clear recovery and reports the kind',
+      RESTORE,
+      { kind: 'clear' },
+      'filter-error-clear',
+    ],
+    ['renders no recovery control when the phase offers none, alert unchanged', RELOAD, null, null],
+  ])('%s', async (_label, errorCopy, recovery, className) => {
     const onFilterRecover = vi.fn()
-    await renderDone({
-      filterError: RELOAD,
-      filterRecovery: { kind: 'retry' },
-      onFilterRecover,
-    })
+    await renderDone({ filterError: errorCopy, filterRecovery: recovery, onFilterRecover })
 
-    const retries = screen.getAllByRole('button', { name: 'Retry' })
-    expect(retries).toHaveLength(1)
-    const retry = retries[0] as HTMLButtonElement
-    expect(retry.tagName).toBe('BUTTON')
-    expect(retry.getAttribute('type')).toBe('button')
-    // The bar's own class — no new CSS, and the shared affordance looks alike.
-    expect(retry.className).toBe('filter-error-retry')
+    const alert = screen.getByTestId('profile-filter-error')
     // The alert is unchanged: same sentence, same role.
-    expect(screen.getByTestId('profile-filter-error').textContent).toBe(RELOAD)
-    expect(screen.getByTestId('profile-filter-error').getAttribute('role')).toBe('alert')
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
+    expect(alert.textContent).toBe(errorCopy)
+    expect(alert.getAttribute('role')).toBe('alert')
 
-    fireEvent.click(retry)
+    if (recovery === null) {
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
+      expect(onFilterRecover).not.toHaveBeenCalled()
+      return
+    }
+
+    const expectedName = recovery.kind === 'retry' ? 'Retry' : 'Clear filters'
+    const forbiddenName = recovery.kind === 'retry' ? 'Clear filters' : 'Retry'
+    const buttons = screen.getAllByRole('button', { name: expectedName })
+    expect(buttons).toHaveLength(1)
+    const button = buttons[0] as HTMLButtonElement
+    expect(button.tagName).toBe('BUTTON')
+    expect(button.getAttribute('type')).toBe('button')
+    // The bar's own class — no new CSS, and the shared affordance looks alike.
+    expect(button.className).toBe(className)
+    expect(screen.queryByRole('button', { name: forbiddenName })).toBeNull()
+
+    fireEvent.click(button)
     expect(onFilterRecover).toHaveBeenCalledTimes(1)
-    expect(onFilterRecover).toHaveBeenCalledWith({ kind: 'retry' })
-  })
-
-  it('renders Clear filters for a clear recovery and reports the kind', async () => {
-    const onFilterRecover = vi.fn()
-    await renderDone({
-      filterError: RESTORE,
-      filterRecovery: { kind: 'clear' },
-      onFilterRecover,
-    })
-
-    const clear = screen.getByRole('button', { name: 'Clear filters' }) as HTMLButtonElement
-    expect(clear.getAttribute('type')).toBe('button')
-    expect(clear.className).toBe('filter-error-clear')
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-    expect(screen.getByTestId('profile-filter-error').textContent).toBe(RESTORE)
-    expect(screen.getByTestId('profile-filter-error').getAttribute('role')).toBe('alert')
-
-    fireEvent.click(clear)
-    expect(onFilterRecover).toHaveBeenCalledTimes(1)
-    expect(onFilterRecover).toHaveBeenCalledWith({ kind: 'clear' })
-  })
-
-  it('renders no recovery control when the phase offers none, alert unchanged', async () => {
-    const onFilterRecover = vi.fn()
-    await renderDone({ filterError: RELOAD, filterRecovery: null, onFilterRecover })
-
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
-    expect(screen.getByTestId('profile-filter-error').textContent).toBe(RELOAD)
-    expect(onFilterRecover).not.toHaveBeenCalled()
+    expect(onFilterRecover).toHaveBeenCalledWith(recovery)
   })
 })

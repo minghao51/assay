@@ -174,25 +174,32 @@ describe('WF-06 DataGrid — text/number/temporal editor reporting', () => {
     expect(screen.queryByTestId('grid-editor-input')).not.toBeNull()
   })
 
-  it('reports closed on Escape and on an ordinary valid commit', () => {
-    const first = mount()
-    fireEvent.doubleClick(cellEl(2))
-    fireEvent.keyDown(screen.getByTestId('grid-editor-input'), { key: 'Escape' })
-    expect(first.ref.current).toEqual({ open: false, invalid: false })
-    expect(first.reports).toEqual([
-      { open: true, invalid: false },
-      { open: false, invalid: false },
-    ])
-    expect(first.commit).not.toHaveBeenCalled()
+  it('reports closed on Escape (text and boolean editors) and on an ordinary valid commit', () => {
+    const escapeCases = [
+      { name: 'text editor', column: 2, editorTestId: 'grid-editor-input' },
+      { name: 'boolean editor', column: 1, editorTestId: 'grid-editor-boolean' },
+    ] as const
+    for (const { name, column, editorTestId } of escapeCases) {
+      cleanup()
+      const { ref, reports, commit } = mount()
+      fireEvent.doubleClick(cellEl(column))
+      fireEvent.keyDown(screen.getByTestId(editorTestId), { key: 'Escape' })
+      expect(ref.current, name).toEqual({ open: false, invalid: false })
+      expect(reports, name).toEqual([
+        { open: true, invalid: false },
+        { open: false, invalid: false },
+      ])
+      expect(commit, name).not.toHaveBeenCalled()
+    }
 
     cleanup()
-    const second = mount()
+    const committed = mount()
     fireEvent.doubleClick(cellEl(2))
     const input = screen.getByTestId('grid-editor-input')
     fireEvent.change(input, { target: { value: 'beta' } })
     fireEvent.keyDown(input, { key: 'Enter' })
-    expect(second.ref.current).toEqual({ open: false, invalid: false })
-    expect(second.commit).toHaveBeenCalledTimes(1)
+    expect(committed.ref.current).toEqual({ open: false, invalid: false })
+    expect(committed.commit).toHaveBeenCalledTimes(1)
   })
 
   it('reports closed on unmount so a retired grid cannot leave the gate stuck open', () => {
@@ -223,12 +230,5 @@ describe('WF-06 DataGrid — boolean editor reporting (no blur handler)', () => 
     expect(reports.at(-1)).toEqual({ open: false, invalid: false })
     expect(commit).toHaveBeenCalledTimes(1)
     expect(screen.queryByTestId('grid-editor-boolean')).toBeNull()
-  })
-
-  it('reports closed when the boolean editor is cancelled with Escape', () => {
-    const { ref } = mount()
-    fireEvent.doubleClick(cellEl(1))
-    fireEvent.keyDown(screen.getByTestId('grid-editor-boolean'), { key: 'Escape' })
-    expect(ref.current).toEqual({ open: false, invalid: false })
   })
 })

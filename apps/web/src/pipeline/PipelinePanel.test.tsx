@@ -200,54 +200,80 @@ afterEach(() => {
 })
 
 describe('pipeline panel — R-15 (a) binding continues the journey', () => {
-  it('offers the source primary only while a dataset is open, with the exact R-15 labels', () => {
-    const { rerender } = render(<PipelinePanel {...panelProps({ openDatasetAvailable: false })} />)
+  interface BindPrimaryRow {
+    readonly label: string
+    readonly availability: (available: boolean) => Partial<PipelinePanelProps>
+    readonly primaryTestId: string
+    readonly primaryLabel: string
+    readonly secondaryTestId: string
+    readonly secondaryLabel: string
+    readonly nodeId: string
+    readonly primaryHandler: 'onBindOpenDataset' | 'onBindLoadedContract'
+    readonly secondaryHandler: 'onBindSource' | 'onBindContract'
+  }
 
-    // No open dataset ⇒ no primary; the existing picker stays as the secondary
-    // under its R-15 label.
-    expect(screen.queryByTestId('pipeline-bind-open-dataset')).toBeNull()
-    expect(screen.getByTestId('pipeline-bind').textContent).toBe('Choose a different file…')
+  const BIND_PRIMARY_ROWS: readonly BindPrimaryRow[] = [
+    {
+      label: 'source — the open dataset primary while a dataset is open',
+      availability: (openDatasetAvailable) => ({ openDatasetAvailable }),
+      primaryTestId: 'pipeline-bind-open-dataset',
+      primaryLabel: 'Use the open dataset',
+      secondaryTestId: 'pipeline-bind',
+      secondaryLabel: 'Choose a different file…',
+      nodeId: 'customers',
+      primaryHandler: 'onBindOpenDataset',
+      secondaryHandler: 'onBindSource',
+    },
+    {
+      label: 'validate — the loaded contract primary while Validation holds a parsed contract',
+      availability: (loadedContractAvailable) => ({ loadedContractAvailable }),
+      primaryTestId: 'pipeline-bind-loaded-contract',
+      primaryLabel: 'Use the loaded contract',
+      secondaryTestId: 'pipeline-bind-contract',
+      secondaryLabel: 'Choose a different contract…',
+      nodeId: 'gate',
+      primaryHandler: 'onBindLoadedContract',
+      secondaryHandler: 'onBindContract',
+    },
+  ]
 
-    // A dataset is open ⇒ the primary appears first and activates the
-    // no-picker binder for THIS node.
-    const props = panelProps({ openDatasetAvailable: true })
-    rerender(<PipelinePanel {...props} />)
-    const primary = screen.getByTestId('pipeline-bind-open-dataset')
-    expect(primary.textContent).toBe('Use the open dataset')
-    expect(primary.getAttribute('data-node-id')).toBe('customers')
-    fireEvent.click(primary)
-    expect(props.onBindOpenDataset).toHaveBeenCalledWith('customers')
-    // The primary and the secondary are distinct gestures (the picker is
-    // never silently reused for the App-held binding).
-    expect(props.onBindSource).not.toHaveBeenCalled()
+  it.each(BIND_PRIMARY_ROWS)(
+    'offers the primary only while its App-held input is available, with the exact R-15 labels: $label',
+    ({
+      availability,
+      primaryTestId,
+      primaryLabel,
+      secondaryTestId,
+      secondaryLabel,
+      nodeId,
+      primaryHandler,
+      secondaryHandler,
+    }) => {
+      const { rerender } = render(<PipelinePanel {...panelProps(availability(false))} />)
 
-    // The secondary still routes to the existing picker path.
-    fireEvent.click(screen.getByTestId('pipeline-bind'))
-    expect(props.onBindSource).toHaveBeenCalledWith('customers')
-  })
+      // No App-held input ⇒ no primary; the existing picker stays as the
+      // secondary under its R-15 label.
+      expect(screen.queryByTestId(primaryTestId)).toBeNull()
+      expect(screen.getByTestId(secondaryTestId).textContent).toBe(secondaryLabel)
 
-  it('offers the validate primary only while Validation holds a parsed contract', () => {
-    const { rerender } = render(
-      <PipelinePanel {...panelProps({ loadedContractAvailable: false })} />,
-    )
+      // The App-held input is available ⇒ the primary appears and activates
+      // the no-picker binder for THIS node.
+      const props = panelProps(availability(true))
+      rerender(<PipelinePanel {...props} />)
+      const primary = screen.getByTestId(primaryTestId)
+      expect(primary.textContent).toBe(primaryLabel)
+      expect(primary.getAttribute('data-node-id')).toBe(nodeId)
+      fireEvent.click(primary)
+      expect(props[primaryHandler]).toHaveBeenCalledWith(nodeId)
+      // The primary and the secondary are distinct gestures (the picker is
+      // never silently reused for the App-held binding).
+      expect(props[secondaryHandler]).not.toHaveBeenCalled()
 
-    // No loaded contract ⇒ no primary; the existing picker keeps its R-15
-    // label in both the unbound and the replace posture.
-    expect(screen.queryByTestId('pipeline-bind-loaded-contract')).toBeNull()
-    expect(screen.getByTestId('pipeline-bind-contract').textContent).toBe(
-      'Choose a different contract…',
-    )
-
-    // A loaded contract ⇒ the primary appears and binds the loaded contract.
-    const props = panelProps({ loadedContractAvailable: true })
-    rerender(<PipelinePanel {...props} />)
-    const primary = screen.getByTestId('pipeline-bind-loaded-contract')
-    expect(primary.textContent).toBe('Use the loaded contract')
-    expect(primary.getAttribute('data-node-id')).toBe('gate')
-    fireEvent.click(primary)
-    expect(props.onBindLoadedContract).toHaveBeenCalledWith('gate')
-    expect(props.onBindContract).not.toHaveBeenCalled()
-  })
+      // The secondary still routes to the existing picker path.
+      fireEvent.click(screen.getByTestId(secondaryTestId))
+      expect(props[secondaryHandler]).toHaveBeenCalledWith(nodeId)
+    },
+  )
 
   it('keeps the secondary label honest once a binding exists (no "choose" copy regression)', () => {
     const contractBindings: Readonly<Record<string, ContractBindingState>> = {
@@ -269,67 +295,68 @@ describe('pipeline panel — R-15 (a) binding continues the journey', () => {
 })
 
 describe('pipeline panel — R-15 (b) gate-failure cross-link', () => {
-  it('offers "Inspect this contract in Validation" for a failed validate gate', () => {
-    const contractBindings: Readonly<Record<string, ContractBindingState>> = {
-      gate: { kind: 'bound', contract: SNAPSHOT_CONTRACT },
-    }
-    const onInspectContract = vi.fn<(contract: ContractV1) => void>()
-    const props = panelProps({ runState: GATED_RUN, contractBindings, onInspectContract })
-    render(<PipelinePanel {...props} />)
+  interface InspectRow {
+    readonly label: string
+    readonly runState: PipelineRunState
+    readonly boundContract: ContractV1
+    readonly detailIncludes: readonly string[]
+  }
 
-    const crossLink = screen.getByTestId('pipeline-inspect-contract')
-    expect(crossLink.textContent).toBe('Inspect this contract in Validation')
-    expect(crossLink.getAttribute('data-node-id')).toBe('gate')
-    // The value-free rule count copy is unchanged (ADR 0025).
-    expect(screen.getByTestId('pipeline-run-gated-detail').textContent).toContain(
-      'The contract failed 1 rule',
-    )
-    fireEvent.click(crossLink)
-    expect(onInspectContract.mock.calls[0]?.[0]).toBe(SNAPSHOT_CONTRACT)
-  })
-
-  /**
-   * ug-9/R-15 (b) regression pin (review round): the user re-binds the
-   * validate node to a DIFFERENT contract after the run settled. The gated
-   * detail still belongs to the OLD run, so the cross-link must load the
-   * contract THAT RUN used — never the new live binding.
-   */
-  it('loads the run snapshot contract after the node is re-bound post-run', () => {
-    const onInspectContract = vi.fn<(contract: ContractV1) => void>()
-    const props = panelProps({
+  const INSPECT_ROWS: readonly InspectRow[] = [
+    {
+      label: 'a failed validate gate with the snapshot contract still bound',
       runState: GATED_RUN,
-      contractBindings: { gate: { kind: 'bound', contract: REBOUND_CONTRACT } },
-      onInspectContract,
-    })
-    render(<PipelinePanel {...props} />)
-
-    // The gated detail still describes the settled run...
-    expect(screen.getByTestId('pipeline-run-gated-detail').textContent).toContain(
-      'The contract failed 1 rule',
-    )
-    fireEvent.click(screen.getByTestId('pipeline-inspect-contract'))
-
-    // ...so the loaded contract is the run's snapshot, not the new binding.
-    expect(onInspectContract.mock.calls[0]?.[0]).toBe(SNAPSHOT_CONTRACT)
-    expect(onInspectContract.mock.calls[0]?.[0]).not.toBe(REBOUND_CONTRACT)
-  })
-
-  it('offers the cross-link when the run stops at a publish gate whose validate gate failed', () => {
-    const onInspectContract = vi.fn<(contract: ContractV1) => void>()
-    const props = panelProps({
+      boundContract: SNAPSHOT_CONTRACT,
+      detailIncludes: [],
+    },
+    {
+      /**
+       * ug-9/R-15 (b) regression pin (review round): the user re-binds the
+       * validate node to a DIFFERENT contract after the run settled. The gated
+       * detail still belongs to the OLD run, so the cross-link must load the
+       * contract THAT RUN used — never the new live binding.
+       */
+      label: 'the node is re-bound to a different contract after the run settled',
+      runState: GATED_RUN,
+      boundContract: REBOUND_CONTRACT,
+      detailIncludes: [],
+    },
+    {
+      label: 'the run stops at a publish gate whose validate gate failed',
       runState: PUBLISH_BLOCKED_RUN,
-      contractBindings: { gate: { kind: 'bound', contract: REBOUND_CONTRACT } },
-      onInspectContract,
-    })
-    render(<PipelinePanel {...props} />)
-    // The publish block is disclosed AND the failing validate is walkable.
-    expect(screen.getByTestId('pipeline-run-gated-detail').textContent).toContain('gate')
-    expect(screen.getByTestId('pipeline-run-gated-detail').textContent).toContain(
-      'The contract failed 1 rule',
-    )
-    fireEvent.click(screen.getByTestId('pipeline-inspect-contract'))
-    expect(onInspectContract.mock.calls[0]?.[0]).toBe(SNAPSHOT_CONTRACT)
-  })
+      boundContract: REBOUND_CONTRACT,
+      detailIncludes: ['gate'],
+    },
+  ]
+
+  it.each(INSPECT_ROWS)(
+    'offers "Inspect this contract in Validation" and loads the run snapshot: $label',
+    ({ runState, boundContract, detailIncludes }) => {
+      const onInspectContract = vi.fn<(contract: ContractV1) => void>()
+      const props = panelProps({
+        runState,
+        contractBindings: { gate: { kind: 'bound', contract: boundContract } },
+        onInspectContract,
+      })
+      render(<PipelinePanel {...props} />)
+
+      // The gated detail still describes the settled run (the value-free rule
+      // count copy is unchanged, ADR 0025); a publish-blocked run also
+      // discloses the block.
+      const detail = screen.getByTestId('pipeline-run-gated-detail').textContent ?? ''
+      expect(detail).toContain('The contract failed 1 rule')
+      for (const text of detailIncludes) expect(detail).toContain(text)
+
+      const crossLink = screen.getByTestId('pipeline-inspect-contract')
+      expect(crossLink.textContent).toBe('Inspect this contract in Validation')
+      expect(crossLink.getAttribute('data-node-id')).toBe('gate')
+      fireEvent.click(crossLink)
+
+      // The loaded contract is the run's snapshot, never the live re-binding.
+      expect(onInspectContract.mock.calls[0]?.[0]).toBe(SNAPSHOT_CONTRACT)
+      expect(onInspectContract.mock.calls[0]?.[0]).not.toBe(REBOUND_CONTRACT)
+    },
+  )
 
   it('never offers the cross-link without a run snapshot entry or without a failed gate', () => {
     // No snapshot entry for the failed node ⇒ nothing honest to load, no

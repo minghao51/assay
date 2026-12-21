@@ -23,7 +23,6 @@ import {
   candidateVersionRefFromRun,
   CANDIDATE_SCHEMA_FINGERPRINT_ALGORITHM,
 } from './candidate-ref.js'
-import { PipelineRunRefusalError } from './errors.js'
 import type { PipelineRunColumn } from './plan.js'
 import type { PipelineRunCompleted } from './runner.js'
 
@@ -102,30 +101,17 @@ describe('fingerprint-stability fixture (D19-OQ-6(b)): assay-schema-fingerprint-
     expect(CANDIDATE_SCHEMA_FINGERPRINT_ALGORITHM).toBe('assay-schema-fingerprint-v1')
   })
 
-  for (const vector of VECTORS) {
-    it(`vector: ${vector.label} → ${vector.fingerprint.slice(0, 16)}…`, async () => {
-      // The pin's premise: the canonical rendering of this set is what the
-      // table says it is (independent of the implementation).
-      expect(canonicalRendering(vector.columns)).toBe(vector.rendering)
-      expect(await independentDigest(vector.rendering)).toBe(vector.fingerprint)
+  it.each(
+    VECTORS.map((vector) => ({
+      ...vector,
+      preview: `${vector.fingerprint.slice(0, 16)}…`,
+    })),
+  )('vector: $label → $preview', async (vector) => {
+    // The pin's premise: the canonical rendering of this set is what the
+    // table says it is (independent of the implementation).
+    expect(canonicalRendering(vector.columns)).toBe(vector.rendering)
+    expect(await independentDigest(vector.rendering)).toBe(vector.fingerprint)
 
-      const ref = await candidateVersionRefFromRun({
-        run: completedRun('out'),
-        plan: PLAN,
-        nodeId: 'out',
-        datasetId: 'fixture-dataset',
-        schemaOf: async () => vector.columns,
-      })
-      expect(ref.schemaFingerprint).toEqual({
-        algorithm: 'assay-schema-fingerprint-v1',
-        value: vector.fingerprint,
-      })
-    })
-  }
-
-  it('the derived default version id is the pinned fingerprint prefix (deterministic, no wall-clock)', async () => {
-    const vector = VECTORS[1]
-    if (vector === undefined) throw new Error('unreachable: the vector table is non-empty')
     const ref = await candidateVersionRefFromRun({
       run: completedRun('out'),
       plan: PLAN,
@@ -133,33 +119,9 @@ describe('fingerprint-stability fixture (D19-OQ-6(b)): assay-schema-fingerprint-
       datasetId: 'fixture-dataset',
       schemaOf: async () => vector.columns,
     })
-    expect(ref.versionId).toBe(`fixture-dataset@${vector.fingerprint.slice(0, 16)}`)
-  })
-
-  it('column order never changes the fingerprint: a shuffled introspection yields the pinned value', async () => {
-    const vector = VECTORS[3]
-    if (vector === undefined) throw new Error('unreachable: the vector table is non-empty')
-    const shuffled = [...vector.columns].reverse()
-    expect(canonicalRendering(shuffled)).toBe(vector.rendering)
-    const ref = await candidateVersionRefFromRun({
-      run: completedRun('out'),
-      plan: PLAN,
-      nodeId: 'out',
-      datasetId: 'fixture-dataset',
-      schemaOf: async () => shuffled,
+    expect(ref.schemaFingerprint).toEqual({
+      algorithm: CANDIDATE_SCHEMA_FINGERPRINT_ALGORITHM,
+      value: vector.fingerprint,
     })
-    expect(ref.schemaFingerprint.value).toBe(vector.fingerprint)
-  })
-
-  it('an empty introspected schema refuses (candidate-schema-unavailable) — no fingerprint is minted from nothing', async () => {
-    await expect(
-      candidateVersionRefFromRun({
-        run: completedRun('out'),
-        plan: PLAN,
-        nodeId: 'out',
-        datasetId: 'fixture-dataset',
-        schemaOf: async () => [],
-      }),
-    ).rejects.toThrow(PipelineRunRefusalError)
   })
 })

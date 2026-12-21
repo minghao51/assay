@@ -115,58 +115,72 @@ describe('useValidationSession.handleFilterToFailures (C02b)', () => {
     expect(model.calls).toEqual([[{ column: 'country', predicate: "= 'SG'" }]])
     expect(result.current.filterToFailuresError).toBeNull()
   })
+})
 
-  it('maps a refusal to the framed copy without a compensating restore', async () => {
-    const { model, render } = harness([
-      new FilterApplyError(
-        'refused-before-change',
-        new Error('Binder Error: nope\nLINE 1: SELECT * FROM "t" WHERE ("x" = 1)'),
-      ),
-    ])
+/**
+ * C02b / C02 parity (spec §3/§4): one table over every failed-apply class.
+ * Each row names itself and pins the exact message, the recovery control the
+ * phase offers, and the shared single-line/no-diagnostic tail.
+ */
+describe('useValidationSession — failed filter apply copy and recovery', () => {
+  const FAILURE_ROWS: readonly {
+    readonly name: string
+    readonly cause: () => unknown
+    readonly expectedMessage: string
+    readonly expectedRecovery: { readonly kind: 'retry' } | { readonly kind: 'clear' } | null
+    readonly notContain?: readonly string[]
+  }[] = [
+    {
+      name: 'a refusal maps to the framed copy without a compensating restore',
+      cause: () =>
+        new FilterApplyError(
+          'refused-before-change',
+          new Error('Binder Error: nope\nLINE 1: SELECT * FROM "t" WHERE ("x" = 1)'),
+        ),
+      expectedMessage:
+        'The filter could not be applied: Binder Error: nope. The previous filters are still in effect.',
+      expectedRecovery: null,
+    },
+    {
+      name: 'an accepted-but-not-reloaded apply maps to the reload sentence (never a rollback claim)',
+      cause: () => new FilterApplyError('accepted-reload-failed', new Error('engine unavailable')),
+      expectedMessage: FILTER_RELOAD_FAILED_MESSAGE,
+      expectedRecovery: { kind: 'retry' },
+      notContain: ['previous filters', 'engine unavailable'],
+    },
+    {
+      name: 'a failed restore maps to the honest unknown-state copy',
+      cause: () => new FilterApplyError('restore-failed', new Error('_setThrew is not defined')),
+      expectedMessage: FILTER_RESTORE_FAILED_MESSAGE,
+      expectedRecovery: { kind: 'clear' },
+      notContain: ['still in effect', '_setThrew'],
+    },
+    {
+      name: 'a non-transaction rejection keeps the filter framing and offers no recovery',
+      cause: () => new Error('malformed spec'),
+      expectedMessage:
+        'The filter could not be applied: malformed spec. The previous filters are still in effect.',
+      expectedRecovery: null,
+    },
+  ]
+
+  it.each(FAILURE_ROWS)('$name', async (row) => {
+    const { model, render } = harness([row.cause()])
     const { result } = render()
 
     await act(async () => {
       result.current.handleFilterToFailures(failingRow())
     })
 
+    const message = result.current.filterToFailuresError
     expect(model.calls).toHaveLength(1)
-    expect(result.current.filterToFailuresError).toBe(
-      'The filter could not be applied: Binder Error: nope. The previous filters are still in effect.',
-    )
-    expect(result.current.filterToFailuresError).not.toMatch(/\r|\n/)
-    expect(result.current.filterToFailuresError).not.toContain('LINE 1')
-  })
-
-  it('maps an accepted-but-not-reloaded apply to the reload sentence (never a rollback claim)', async () => {
-    const { model, render } = harness([
-      new FilterApplyError('accepted-reload-failed', new Error('engine unavailable')),
-    ])
-    const { result } = render()
-
-    await act(async () => {
-      result.current.handleFilterToFailures(failingRow())
-    })
-
-    expect(model.calls).toHaveLength(1)
-    expect(result.current.filterToFailuresError).toBe(FILTER_RELOAD_FAILED_MESSAGE)
-    expect(result.current.filterToFailuresError).not.toContain('previous filters')
-    expect(result.current.filterToFailuresError).not.toContain('engine unavailable')
-  })
-
-  it('maps a failed restore to the honest unknown-state copy', async () => {
-    const { model, render } = harness([
-      new FilterApplyError('restore-failed', new Error('_setThrew is not defined')),
-    ])
-    const { result } = render()
-
-    await act(async () => {
-      result.current.handleFilterToFailures(failingRow())
-    })
-
-    expect(model.calls).toHaveLength(1)
-    expect(result.current.filterToFailuresError).toBe(FILTER_RESTORE_FAILED_MESSAGE)
-    expect(result.current.filterToFailuresError).not.toContain('still in effect')
-    expect(result.current.filterToFailuresError).not.toContain('_setThrew')
+    expect(message).toBe(row.expectedMessage)
+    expect(result.current.filterToFailuresRecovery).toEqual(row.expectedRecovery)
+    expect(message).not.toMatch(/\r|\n/)
+    expect(message).not.toContain('LINE 1')
+    for (const forbidden of row.notContain ?? []) {
+      expect(message).not.toContain(forbidden)
+    }
   })
 })
 
@@ -177,60 +191,6 @@ describe('useValidationSession.handleFilterToFailures (C02b)', () => {
  * The message values themselves are unchanged in every case.
  */
 describe('useValidationSession — the filter failure recovery (C02 parity)', () => {
-  it('exposes the reload failure copy with the retry recovery', async () => {
-    const { render } = harness([
-      new FilterApplyError('accepted-reload-failed', new Error('engine unavailable')),
-    ])
-    const { result } = render()
-
-    await act(async () => {
-      result.current.handleFilterToFailures(failingRow())
-    })
-
-    expect(result.current.filterToFailuresError).toBe(FILTER_RELOAD_FAILED_MESSAGE)
-    expect(result.current.filterToFailuresRecovery).toEqual({ kind: 'retry' })
-  })
-
-  it('exposes the restore failure copy with the clear recovery', async () => {
-    const { render } = harness([
-      new FilterApplyError('restore-failed', new Error('_setThrew is not defined')),
-    ])
-    const { result } = render()
-
-    await act(async () => {
-      result.current.handleFilterToFailures(failingRow())
-    })
-
-    expect(result.current.filterToFailuresError).toBe(FILTER_RESTORE_FAILED_MESSAGE)
-    expect(result.current.filterToFailuresRecovery).toEqual({ kind: 'clear' })
-  })
-
-  it('offers no recovery for a refusal (the phase promises no action)', async () => {
-    const { render } = harness([new FilterApplyError('refused-before-change', new Error('nope'))])
-    const { result } = render()
-
-    await act(async () => {
-      result.current.handleFilterToFailures(failingRow())
-    })
-
-    expect(result.current.filterToFailuresError).toBe(
-      'The filter could not be applied: nope. The previous filters are still in effect.',
-    )
-    expect(result.current.filterToFailuresRecovery).toBeNull()
-  })
-
-  it('offers no recovery for a non-transaction rejection', async () => {
-    const { render } = harness([new Error('malformed spec')])
-    const { result } = render()
-
-    await act(async () => {
-      result.current.handleFilterToFailures(failingRow())
-    })
-
-    expect(result.current.filterToFailuresRecovery).toBeNull()
-    expect(result.current.filterToFailuresError).not.toBeNull()
-  })
-
   it('dispatches clear as exactly one setFilters([]) and drops the feedback', async () => {
     const { model, render } = harness([new FilterApplyError('restore-failed', new Error('x'))])
     const { result } = render()

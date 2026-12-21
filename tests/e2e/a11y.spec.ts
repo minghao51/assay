@@ -9,7 +9,12 @@ import {
 } from './support/a11y'
 import { writeValidationDatasetA } from './support/validation-datasets'
 import { writeDiffDatasetPair } from './support/diff-datasets'
-import { openFixture, openFilterBar, openFixtureAndGetTableId } from './support/fixtures'
+import {
+  activateTask,
+  openFixture,
+  openFilterBar,
+  openFixtureAndGetTableId,
+} from './support/fixtures'
 import {
   bindContract,
   bindSourceDataset,
@@ -403,6 +408,42 @@ function defineScans(scheme: 'light' | 'dark'): void {
     }
 
     await scanAndGate(page, `telemetry Settings dialog (idle, ${scheme})`, scheme)
+  })
+
+  test(`[${scheme}] every task frame has no unallowlisted critical/serious violations`, async ({
+    page,
+  }) => {
+    test.setTimeout(240_000)
+    await openFixture(page, CUSTOMERS_PARQUET, {
+      assertFileNameHidden: true,
+      expandSections: false,
+    })
+
+    for (const viewport of [
+      { label: '1024×700', width: 1024, height: 700 },
+      { label: '1440×900', width: 1440, height: 900 },
+    ] as const) {
+      await page.setViewportSize({ width: viewport.width, height: viewport.height })
+      for (const task of ['explore', 'check', 'change', 'prepare'] as const) {
+        await activateTask(page, task)
+        // Non-vacuity: the frame really switched (its radio is checked and
+        // its tool sections are the exposed ones).
+        await expect(page.getByTestId(`task-${task}`)).toHaveAttribute('aria-checked', 'true')
+        const exposedTools = await page.evaluate(
+          () =>
+            Array.from(document.querySelectorAll('.workbench-section')).filter(
+              (section) =>
+                getComputedStyle(section).display !== 'none' &&
+                !['grid', 'record'].includes(section.getAttribute('data-section') ?? ''),
+            ).length,
+        )
+        expect(
+          exposedTools,
+          `${task} @ ${viewport.label} exposes its tool sections`,
+        ).toBeGreaterThan(0)
+        await scanAndGate(page, `task frame ${task} @ ${viewport.label} (${scheme})`, scheme)
+      }
+    }
   })
 }
 

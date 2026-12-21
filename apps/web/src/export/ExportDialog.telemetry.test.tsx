@@ -6,22 +6,7 @@ import { TelemetryProvider } from '../telemetry/TelemetryContext'
 import type { WebTelemetryRuntime } from '../telemetry/runtime'
 import { ExportDialog } from './ExportDialog'
 import type { ExportDialogProps } from './ExportDialog'
-
-function fakeRuntime(): WebTelemetryRuntime {
-  return {
-    surface: 'web',
-    hardOff: false,
-    endpointConfigured: true,
-    emit: vi.fn(),
-    flush: vi.fn(async () => undefined),
-    getPreference: () => 'on',
-    setPreference: vi.fn(),
-    isEnabledNow: () => true,
-    shouldShowDisclosure: () => false,
-    markDisclosureShown: vi.fn(),
-    dispose: vi.fn(),
-  }
-}
+import { fakeRuntime } from '../testing/fake-runtime'
 
 function renderDialog(
   runtime: WebTelemetryRuntime,
@@ -53,61 +38,51 @@ function renderDialog(
 
 afterEach(cleanup)
 
-describe('ExportDialog telemetry — export_run (design §2/Appendix C)', () => {
-  it('emits success with the target format and a row bucket', async () => {
-    const runtime = fakeRuntime()
-    renderDialog(runtime)
-    fireEvent.click(screen.getByTestId('export-confirm'))
-    await waitFor(() => {
-      expect(runtime.emit).toHaveBeenCalledWith('export_run', {
-        target_format: 'parquet',
-        row_count_bucket: '1_1k',
-        outcome: 'success',
-      })
-    })
-  })
-
-  it('emits cancelled when the save picker is dismissed', async () => {
-    const runtime = fakeRuntime()
-    renderDialog(runtime, { requestDestination: vi.fn(async () => null) })
-    fireEvent.click(screen.getByTestId('export-confirm'))
-    await waitFor(() => {
-      expect(runtime.emit).toHaveBeenCalledWith('export_run', {
-        target_format: 'parquet',
-        row_count_bucket: 'zero',
-        outcome: 'cancelled',
-      })
-    })
-  })
-
-  it('emits refused for the same-source guard and error on a failure', async () => {
-    const refusedRuntime = fakeRuntime()
-    renderDialog(refusedRuntime, {
-      requestDestination: vi.fn(async () => ({ via: 'refused-source' }) as const),
-    })
-    fireEvent.click(screen.getByTestId('export-confirm'))
-    await waitFor(() => {
-      expect(refusedRuntime.emit).toHaveBeenCalledWith('export_run', {
-        target_format: 'parquet',
-        row_count_bucket: 'zero',
-        outcome: 'refused',
-      })
-    })
-    cleanup()
-
-    const errorRuntime = fakeRuntime()
-    renderDialog(errorRuntime, {
+const EMIT_ROWS: readonly {
+  readonly name: string
+  readonly overrides: Partial<ExportDialogProps>
+  readonly expected: { readonly outcome: string; readonly row_count_bucket: string }
+}[] = [
+  {
+    name: 'success',
+    overrides: {},
+    expected: { outcome: 'success', row_count_bucket: '1_1k' },
+  },
+  {
+    name: 'cancelled',
+    overrides: { requestDestination: vi.fn(async () => null) },
+    expected: { outcome: 'cancelled', row_count_bucket: 'zero' },
+  },
+  {
+    name: 'refused',
+    overrides: { requestDestination: vi.fn(async () => ({ via: 'refused-source' }) as const) },
+    expected: { outcome: 'refused', row_count_bucket: 'zero' },
+  },
+  {
+    name: 'error',
+    overrides: {
       runEngineExport: vi.fn(async () => {
         throw new Error('engine down')
       }) as unknown as ExportDialogProps['runEngineExport'],
-    })
-    fireEvent.click(screen.getByTestId('export-confirm'))
-    await waitFor(() => {
-      expect(errorRuntime.emit).toHaveBeenCalledWith('export_run', {
-        target_format: 'parquet',
-        row_count_bucket: 'zero',
-        outcome: 'error',
+    },
+    expected: { outcome: 'error', row_count_bucket: 'zero' },
+  },
+]
+
+describe('ExportDialog telemetry — export_run (design §2/Appendix C)', () => {
+  it.each(EMIT_ROWS)(
+    'emits $name with the target format and a row bucket',
+    async ({ overrides, expected }) => {
+      const runtime = fakeRuntime()
+      renderDialog(runtime, overrides)
+      fireEvent.click(screen.getByTestId('export-confirm'))
+      await waitFor(() => {
+        expect(runtime.emit).toHaveBeenCalledWith('export_run', {
+          target_format: 'parquet',
+          row_count_bucket: expected.row_count_bucket,
+          outcome: expected.outcome,
+        })
       })
-    })
-  })
+    },
+  )
 })

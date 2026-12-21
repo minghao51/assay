@@ -35,72 +35,67 @@ function throwingReset(order: string[], label: string): () => void {
 }
 
 describe('useDatasetSession — reset isolation (C03b)', () => {
-  it('S1: a fault in the first reset still runs every later reset', () => {
+  // Fault-position table: which registered callbacks throw (0-based). The
+  // shared tail pins registration order, the exact fault list and the token.
+  const FAULT_ROWS: readonly {
+    readonly name: string
+    readonly faultIndices: readonly number[]
+  }[] = [
+    {
+      name: 'S1: a fault in the first reset still runs every later reset',
+      faultIndices: [0],
+    },
+    {
+      name: 'S2: a fault in a middle reset records its index and keeps going',
+      faultIndices: [1],
+    },
+    {
+      name: 'S3: a fault in the last reset is reported (nothing left to preserve)',
+      faultIndices: [2],
+    },
+    {
+      name: 'records every faulting callback in one epoch, per callback',
+      faultIndices: [0, 2],
+    },
+  ]
+
+  const LABELS = ['first', 'middle', 'last'] as const
+
+  it.each(FAULT_ROWS)('$name', (row) => {
     const { result } = renderHook(() => useDatasetSession())
     const order: string[] = []
-    result.current.registerReset(throwingReset(order, 'first'))
-    result.current.registerReset(() => order.push('middle'))
-    result.current.registerReset(() => order.push('last'))
+    for (const [index, label] of LABELS.entries()) {
+      if (row.faultIndices.includes(index)) {
+        result.current.registerReset(throwingReset(order, label))
+      } else {
+        result.current.registerReset(() => {
+          order.push(label)
+        })
+      }
+    }
 
     const outcome = result.current.beginSession()
 
-    expect(order).toEqual(['first', 'middle', 'last'])
-    expect(outcome.faults).toEqual([{ index: 0, kind: 'reset-callback' }])
+    // The pre-fix probe stopped at the thrower; the contract inverts that: every
+    // registered callback still runs, in registration order.
+    expect(order).toEqual([...LABELS])
+    expect(outcome.faults).toEqual(
+      row.faultIndices.map((index) => ({ index, kind: 'reset-callback' as const })),
+    )
     expect(outcome.token).toBe(1)
-  })
-
-  it('S2: a fault in a middle reset records its index and keeps going', () => {
-    const { result } = renderHook(() => useDatasetSession())
-    const order: string[] = []
-    result.current.registerReset(() => order.push('A-first'))
-    result.current.registerReset(throwingReset(order, 'B-middle'))
-    result.current.registerReset(() => order.push('C-last'))
-
-    const outcome = result.current.beginSession()
-
-    // The pre-fix probe stopped at ["A-first", "B-middle"]; the contract
-    // inverts that: the callback after the fault still runs.
-    expect(order).toEqual(['A-first', 'B-middle', 'C-last'])
-    expect(outcome.faults).toEqual([{ index: 1, kind: 'reset-callback' }])
-  })
-
-  it('S3: a fault in the last reset is reported (nothing left to preserve)', () => {
-    const { result } = renderHook(() => useDatasetSession())
-    const order: string[] = []
-    result.current.registerReset(() => order.push('A-first'))
-    result.current.registerReset(() => order.push('B-middle'))
-    result.current.registerReset(throwingReset(order, 'C-last'))
-
-    const outcome = result.current.beginSession()
-
-    expect(order).toEqual(['A-first', 'B-middle', 'C-last'])
-    expect(outcome.faults).toEqual([{ index: 2, kind: 'reset-callback' }])
-  })
-
-  it('records every faulting callback in one epoch, per callback', () => {
-    const { result } = renderHook(() => useDatasetSession())
-    const order: string[] = []
-    result.current.registerReset(throwingReset(order, 'first'))
-    result.current.registerReset(() => order.push('clean'))
-    result.current.registerReset(throwingReset(order, 'last'))
-
-    const outcome = result.current.beginSession()
-
-    expect(order).toEqual(['first', 'clean', 'last'])
-    expect(outcome.faults).toEqual([
-      { index: 0, kind: 'reset-callback' },
-      { index: 2, kind: 'reset-callback' },
-    ])
   })
 
   it('pins the token ordering: bumped before the first callback and visible to it', () => {
     const { result } = renderHook(() => useDatasetSession())
     const before = result.current.tokenRef.current
+    // Capture exactly as an async intent does before its first await.
+    const captured = before
     const seen: number[] = []
     result.current.registerReset(() => {
       // The guard a reset could read: it must already see the NEW token, which
       // is what fences a stale async result in the same tick.
       seen.push(result.current.tokenRef.current)
+      throw new Error(VIOLENT)
     })
 
     const outcome = result.current.beginSession()
@@ -108,6 +103,11 @@ describe('useDatasetSession — reset isolation (C03b)', () => {
     expect(seen).toEqual([before + 1])
     expect(outcome.token).toBe(before + 1)
     expect(result.current.tokenRef.current).toBe(before + 1)
+    // The generation was invalidated even though the reset faulted: the stale
+    // intent's token comparison fails and its result is dropped (not applied to
+    // the abandoned session).
+    expect(result.current.tokenRef.current).not.toBe(captured)
+    expect(outcome.faults).toHaveLength(1)
   })
 
   it('S4: a later clean beginSession re-runs everything and reports no fault', () => {
@@ -150,22 +150,6 @@ describe('useDatasetSession — reset isolation (C03b)', () => {
     expect(Object.keys(fault).sort()).toEqual(['index', 'kind'])
     expect(JSON.stringify(fault)).not.toContain(VIOLENT)
     expect(fault.kind).toBe('reset-callback')
-  })
-
-  it('fences a stale async result across a faulted epoch (token still moves)', () => {
-    const { result } = renderHook(() => useDatasetSession())
-    result.current.registerReset(() => {
-      throw new Error(VIOLENT)
-    })
-    // Capture exactly as an async intent does before its first await.
-    const captured = result.current.tokenRef.current
-
-    result.current.beginSession()
-
-    // The generation was invalidated even though the reset faulted: the stale
-    // intent's token comparison fails and its result is dropped (not applied to
-    // the abandoned session).
-    expect(result.current.tokenRef.current).not.toBe(captured)
   })
 
   it('unregisters exactly one callback (effect cleanup cannot double-run a reset)', () => {

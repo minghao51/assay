@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest'
 import type { EditOp } from '@assay/domain'
+import type { ProfileFilterIntent } from './filter-action'
 import { UNRESOLVED_COLUMN_REFUSAL, planProfileFilter, renamedColumnRefusal } from './filter-action'
 
 /**
@@ -29,27 +30,25 @@ const SCHEMA: Schema = [
 ]
 
 describe('planProfileFilter — resolved clicks compile with the existing builder', () => {
-  it('compiles a top-k value to the exact `= <literal>` predicate', () => {
-    expect(planProfileFilter('country', { kind: 'value', value: 'SG' }, [], SCHEMA)).toEqual({
+  it.each<[string, string, ProfileFilterIntent, string]>([
+    [
+      'compiles a top-k value to the exact `= <literal>` predicate',
+      'country',
+      { kind: 'value', value: 'SG' },
+      "= 'SG'",
+    ],
+    ['compiles the null count to `IS NULL`', 'income', { kind: 'null' }, 'IS NULL'],
+    [
+      'quotes hostile values through the builder literal rules (no markup, doubled quotes)',
+      'country',
+      { kind: 'value', value: "O'Brien" },
+      "= 'O''Brien'",
+    ],
+  ])('%s', (_label, column, intent, predicate) => {
+    expect(planProfileFilter(column, intent, [], SCHEMA)).toEqual({
       kind: 'apply',
-      column: 'country',
-      predicate: "= 'SG'",
-    })
-  })
-
-  it('compiles the null count to `IS NULL`', () => {
-    expect(planProfileFilter('income', { kind: 'null' }, [], SCHEMA)).toEqual({
-      kind: 'apply',
-      column: 'income',
-      predicate: 'IS NULL',
-    })
-  })
-
-  it('quotes hostile values through the builder literal rules (no markup, doubled quotes)', () => {
-    expect(planProfileFilter('country', { kind: 'value', value: "O'Brien" }, [], SCHEMA)).toEqual({
-      kind: 'apply',
-      column: 'country',
-      predicate: "= 'O''Brien'",
+      column,
+      predicate,
     })
   })
 
@@ -73,33 +72,28 @@ describe('planProfileFilter — resolved clicks compile with the existing builde
 })
 
 describe('planProfileFilter — renamed / unresolved refuse without a filter', () => {
-  it('refuses a renamed column with the byte-exact copy naming base + current', () => {
-    const plan = planProfileFilter(
-      'country',
-      { kind: 'value', value: 'SG' },
+  it.each<[string, EditOp[], Schema, string, string]>([
+    [
+      'refuses a renamed column with the byte-exact copy naming base + current',
       [rename('country', 'nation')],
       [
         { name: 'id', type: 'BIGINT' },
         { name: 'nation', type: 'VARCHAR' },
       ],
-    )
-    expect(plan).toEqual({ kind: 'refuse', message: RENAMED })
-    expect(plan.kind === 'refuse' && plan.message).toBe(renamedColumnRefusal('country', 'nation'))
-  })
-
-  it('names the CURRENT name after a chained rename (a→b→c)', () => {
-    expect(
-      planProfileFilter(
-        'country',
-        { kind: 'value', value: 'SG' },
-        [rename('country', 'nation'), rename('nation', 'homeland')],
-        [{ name: 'homeland', type: 'VARCHAR' }],
-      ),
-    ).toEqual({
-      kind: 'refuse',
-      message:
-        'This column is now "homeland" in the edited view. The profile still uses the file\'s original name, "country" — use "homeland" in Filters instead.',
-    })
+      'nation',
+      RENAMED,
+    ],
+    [
+      'names the CURRENT name after a chained rename (a→b→c)',
+      [rename('country', 'nation'), rename('nation', 'homeland')],
+      [{ name: 'homeland', type: 'VARCHAR' }],
+      'homeland',
+      'This column is now "homeland" in the edited view. The profile still uses the file\'s original name, "country" — use "homeland" in Filters instead.',
+    ],
+  ])('%s', (_label, ops, schema, current, message) => {
+    const plan = planProfileFilter('country', { kind: 'value', value: 'SG' }, ops, schema)
+    expect(plan).toEqual({ kind: 'refuse', message })
+    expect(plan.kind === 'refuse' && plan.message).toBe(renamedColumnRefusal('country', current))
   })
 
   it('refuses an unresolvable column with the byte-exact generic copy', () => {
@@ -122,26 +116,23 @@ describe('planProfileFilter — renamed / unresolved refuse without a filter', (
 })
 
 describe('planProfileFilter — cast/type mismatch is the builder’s readable rejection', () => {
-  it('refuses a non-numeric top-k value against a numeric effective type (no coercion)', () => {
+  it.each<[string, string, string, string]>([
+    [
+      'refuses a non-numeric top-k value against a numeric effective type (no coercion)',
+      'amount',
+      'BIGINT',
+      'That is not a number.',
+    ],
+    [
+      'refuses a non-temporal top-k value against a temporal effective type',
+      'signup_date',
+      'DATE',
+      'Enter a date as YYYY-MM-DD.',
+    ],
+  ])('%s', (_label, column, type, message) => {
     expect(
-      planProfileFilter(
-        'amount',
-        { kind: 'value', value: 'SG' },
-        [],
-        [{ name: 'amount', type: 'BIGINT' }],
-      ),
-    ).toEqual({ kind: 'refuse', message: 'That is not a number.' })
-  })
-
-  it('refuses a non-temporal top-k value against a temporal effective type', () => {
-    expect(
-      planProfileFilter(
-        'signup_date',
-        { kind: 'value', value: 'SG' },
-        [],
-        [{ name: 'signup_date', type: 'DATE' }],
-      ),
-    ).toEqual({ kind: 'refuse', message: 'Enter a date as YYYY-MM-DD.' })
+      planProfileFilter(column, { kind: 'value', value: 'SG' }, [], [{ name: column, type }]),
+    ).toEqual({ kind: 'refuse', message })
   })
 
   it('still applies the null operator on a type the builder cannot compare by value', () => {

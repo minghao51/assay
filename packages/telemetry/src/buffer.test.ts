@@ -10,7 +10,7 @@ import {
   splitIntoBatches,
   validateEvent,
 } from './index.js'
-import type { TelemetryEvent } from './index.js'
+import type { BatchOptions, EventBufferOptions, TelemetryEvent } from './index.js'
 import { validEventFor } from './test-support.js'
 
 function event(name: Parameters<typeof validEventFor>[0]): TelemetryEvent {
@@ -18,6 +18,23 @@ function event(name: Parameters<typeof validEventFor>[0]): TelemetryEvent {
   if (!result.ok) throw new Error(`fixture invalid: ${name}`)
   return result.value
 }
+
+interface EvictionCase {
+  readonly name: string
+  readonly options: EventBufferOptions
+  readonly expectedPatches: readonly number[]
+  readonly expectedBytes: number | null
+}
+
+const EVICTION_CASES: readonly EvictionCase[] = [
+  { name: 'event cap', options: { maxEvents: 3 }, expectedPatches: [2, 3, 4], expectedBytes: null },
+  {
+    name: 'byte cap',
+    options: { maxBytes: 25, byteLength: () => 10 },
+    expectedPatches: [3, 4],
+    expectedBytes: 20,
+  },
+]
 
 describe('event buffer — §5.2 caps (oldest dropped first)', () => {
   it('retains everything under the caps', () => {
@@ -29,31 +46,20 @@ describe('event buffer — §5.2 caps (oldest dropped first)', () => {
     expect(buffer.byteSize).toBeGreaterThan(0)
   })
 
-  it('drops the OLDEST event once the event cap is exceeded', () => {
-    const buffer = createEventBuffer({ maxEvents: 3 })
-    const events = [1, 2, 3, 4].map((seq) => {
-      const built = event('app_boot')
-      return { ...built, app_version_patch: seq } as TelemetryEvent
-    })
-    for (const built of events) buffer.add(built)
-    expect(buffer.size).toBe(3)
-    const drained = buffer.drain()
-    expect(drained.map((item) => item.app_version_patch)).toEqual([2, 3, 4])
-  })
-
-  it('drops the OLDEST event once the byte cap is exceeded', () => {
-    // A tiny byte cap plus a deterministic 10-byte measure: three adds fit,
-    // the fourth evicts the first.
-    const buffer = createEventBuffer({ maxBytes: 25, byteLength: () => 10 })
-    const first = { ...event('app_boot'), app_version_patch: 1 } as TelemetryEvent
-    const second = { ...event('app_boot'), app_version_patch: 2 } as TelemetryEvent
-    const third = { ...event('app_boot'), app_version_patch: 3 } as TelemetryEvent
-    const fourth = { ...event('app_boot'), app_version_patch: 4 } as TelemetryEvent
-    for (const built of [first, second, third, fourth]) buffer.add(built)
-    expect(buffer.size).toBe(2)
-    expect(buffer.byteSize).toBe(20)
-    expect(buffer.drain().map((item) => item.app_version_patch)).toEqual([3, 4])
-  })
+  it.each(EVICTION_CASES)(
+    'drops the OLDEST event once the $name is exceeded',
+    ({ options, expectedPatches, expectedBytes }) => {
+      const buffer = createEventBuffer(options)
+      const events = [1, 2, 3, 4].map((seq) => {
+        const built = event('app_boot')
+        return { ...built, app_version_patch: seq } as TelemetryEvent
+      })
+      for (const built of events) buffer.add(built)
+      expect(buffer.size).toBe(expectedPatches.length)
+      if (expectedBytes !== null) expect(buffer.byteSize).toBe(expectedBytes)
+      expect(buffer.drain().map((item) => item.app_version_patch)).toEqual([...expectedPatches])
+    },
+  )
 
   it('refuses a single event above the byte cap', () => {
     const buffer = createEventBuffer({ byteLength: () => 1_000_000 })
@@ -79,30 +85,47 @@ describe('event buffer — §5.2 caps (oldest dropped first)', () => {
   })
 })
 
+const appBoots = (count: number): TelemetryEvent[] =>
+  Array.from({ length: count }, () => event('app_boot'))
+
+interface BatchCase {
+  readonly name: string
+  readonly events: readonly TelemetryEvent[]
+  readonly options: BatchOptions | undefined
+  readonly expectedLengths: readonly number[]
+}
+
+const BATCH_CASES: readonly BatchCase[] = [
+  {
+    name: 'no batches for an empty input',
+    events: [],
+    options: undefined,
+    expectedLengths: [],
+  },
+  {
+    name: 'event cap boundary',
+    events: appBoots(33),
+    options: { maxEvents: 32, maxBytes: 1_000_000 },
+    expectedLengths: [32, 1],
+  },
+  {
+    name: 'byte cap boundary',
+    events: appBoots(5),
+    options: { maxEvents: 32, maxBytes: 25, byteLength: () => 10 },
+    expectedLengths: [2, 2, 1],
+  },
+  {
+    name: 'an oversized single event in its own batch',
+    events: appBoots(1),
+    options: { maxEvents: 32, maxBytes: 1, byteLength: () => 10 },
+    expectedLengths: [1],
+  },
+]
+
 describe('batch splitter — §8.3 (≤32 events / ≤256 KiB)', () => {
-  it('returns no batches for an empty input', () => {
-    expect(splitIntoBatches([])).toEqual([])
-  })
-
-  it('splits on the event cap boundary', () => {
-    const events = Array.from({ length: 33 }, () => event('app_boot'))
-    const batches = splitIntoBatches(events, { maxEvents: 32, maxBytes: 1_000_000 })
-    expect(batches.map((batch) => batch.length)).toEqual([32, 1])
-  })
-
-  it('splits on the byte cap boundary', () => {
-    const events = Array.from({ length: 5 }, () => event('app_boot'))
-    const batches = splitIntoBatches(events, { maxEvents: 32, maxBytes: 25, byteLength: () => 10 })
-    expect(batches.map((batch) => batch.length)).toEqual([2, 2, 1])
-  })
-
-  it('places an oversized single event in its own batch', () => {
-    const batches = splitIntoBatches([event('app_boot')], {
-      maxEvents: 32,
-      maxBytes: 1,
-      byteLength: () => 10,
-    })
-    expect(batches.map((batch) => batch.length)).toEqual([1])
+  it.each(BATCH_CASES)('splits batches: $name', ({ events, options, expectedLengths }) => {
+    const batches = splitIntoBatches(events, options)
+    expect(batches.map((batch) => batch.length)).toEqual([...expectedLengths])
   })
 
   it('preserves insertion order across batches', () => {

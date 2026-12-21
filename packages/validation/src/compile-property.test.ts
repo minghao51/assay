@@ -114,11 +114,9 @@ describe('property — totality over validated inputs (seeded)', () => {
         }
       }
     }
-  })
-
-  it('a compiled plan never depends on the schema array it did not use (contract-order canonicality)', () => {
-    // two schemas with identical entries in different orders, plus the
-    // identical extra column appended at different positions
+    // Contract-order canonicality: a compiled plan never depends on the
+    // schema array it did not use — identical extra column appended at
+    // either position (single pinned seed).
     const { contract, schema, options } = draw(20260920, 3)
     const a = [...schema, { name: 'extra', type: 'DOUBLE' }]
     const b = [{ name: 'extra', type: 'DOUBLE' }, ...schema]
@@ -182,7 +180,7 @@ describe('property — totality over malformed inputs (caller-bug surface)', () 
     },
   ]
 
-  it('mutated contracts degrade to typed errors or plans — never a throw', () => {
+  it('mutated contracts and garbage schemas degrade to typed errors or plans — never a throw', () => {
     const rng = makeTestRng(20260923)
     for (const mutation of MUTATIONS) {
       for (let i = 0; i < 20; i++) {
@@ -202,9 +200,7 @@ describe('property — totality over malformed inputs (caller-bug surface)', () 
         }
       }
     }
-  })
-
-  it('schema garbage degrades to typed errors — never a throw', () => {
+    // Schema garbage degrades to typed invalid-schema-input errors too.
     const garbage: readonly unknown[] = [
       null,
       'nope',
@@ -219,8 +215,9 @@ describe('property — totality over malformed inputs (caller-bug surface)', () 
       [{ name: 'x', type: 'BIGINT' }, 'y'],
     ]
     for (const schema of garbage) {
-      expect(() =>
-        compileContract(
+      let result: ReturnType<typeof compileContract> | undefined
+      expect(() => {
+        result = compileContract(
           {
             format: 'v1',
             metadata: { name: 'c', version: 1 },
@@ -228,8 +225,16 @@ describe('property — totality over malformed inputs (caller-bug surface)', () 
           },
           schema as { name: string; type: string }[],
           { relation: 't1' },
-        ),
-      ).not.toThrow()
+        )
+      }, JSON.stringify(schema)).not.toThrow()
+      if (result === undefined) throw new Error('unreachable')
+      expect(result.ok, JSON.stringify(schema)).toBe(false)
+      if (!result.ok) {
+        expect(result.errors.length, JSON.stringify(schema)).toBeGreaterThan(0)
+        for (const error of result.errors) {
+          expect(error.code, JSON.stringify(schema)).toBe('invalid-schema-input')
+        }
+      }
     }
   })
 })

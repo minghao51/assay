@@ -66,50 +66,90 @@ const inference: DiffInferenceInput = {
 
 describe('shared diff report projections', () => {
   it('rounds, normalizes negative zero, and propagates absent metrics as null', () => {
-    expect(roundReportMetric(1.2345678)).toBe(1.234568)
-    expect(Object.is(roundReportMetric(-0.0000001), -0)).toBe(false)
-    expect(roundReportMetric(-0.0000001)).toBe(0)
+    // The rounding convention itself is owned by rounding.test.ts; the
+    // projection boundary only needs tolerance + the null/-0 discipline.
+    expect(roundReportMetric(1.2345678)).toBeCloseTo(1.234568, 12)
+    const tiny = roundReportMetric(-0.0000001)
+    expect(tiny).toBeCloseTo(0, 12)
+    expect(Object.is(tiny, -0)).toBe(false)
     expect(roundReportMetric(null)).toBeNull()
     expect(roundReportMetric(undefined)).toBeNull()
   })
 
-  it('pins every projector key order and nested projection bytes', () => {
-    expect(JSON.stringify(projectSchemaFinding(schema))).toBe(
-      '{"kind":"nullability-changed","column":"value","typeA":"INTEGER","typeB":"INTEGER","familyA":"numeric","familyB":"numeric","nullShareA":0,"nullShareB":null}',
-    )
-    expect(JSON.stringify(projectColumnDelta(delta))).toBe(
-      '{"column":"value","typeA":"DOUBLE","typeB":"DOUBLE","kindA":"numeric","kindB":"numeric","numeric":{"meanShiftStandardized":0,"varianceShiftStandardized":null,"p50Shift":1.234568,"p90Shift":0},"categorical":null}',
-    )
-    expect(JSON.stringify(projectIssue(issue))).toBe(
-      '{"code":"invalid-input","message":"bad","side":"A","column":"value"}',
-    )
-    expect(
-      JSON.stringify(projectSample({ side: 'B', exportKey: 'b:3', changedColumns: ['x'] })),
-    ).toBe('{"side":"B","rowKey":"b:3","changedColumns":["x"]}')
-    expect(
-      JSON.stringify(
+  const PROJECTOR_ROWS: readonly {
+    readonly label: string
+    readonly run: () => unknown
+    readonly expected: string | null
+    readonly keys?: readonly string[]
+  }[] = [
+    {
+      label: 'projectSchemaFinding key order and bytes',
+      run: () => projectSchemaFinding(schema),
+      expected:
+        '{"kind":"nullability-changed","column":"value","typeA":"INTEGER","typeB":"INTEGER","familyA":"numeric","familyB":"numeric","nullShareA":0,"nullShareB":null}',
+    },
+    {
+      label: 'projectColumnDelta key order and bytes',
+      run: () => projectColumnDelta(delta),
+      expected:
+        '{"column":"value","typeA":"DOUBLE","typeB":"DOUBLE","kindA":"numeric","kindB":"numeric","numeric":{"meanShiftStandardized":0,"varianceShiftStandardized":null,"p50Shift":1.234568,"p90Shift":0},"categorical":null}',
+    },
+    {
+      label: 'projectIssue key order and bytes',
+      run: () => projectIssue(issue),
+      expected: '{"code":"invalid-input","message":"bad","side":"A","column":"value"}',
+    },
+    {
+      label: 'projectSample with changedColumns key order and bytes',
+      run: () => projectSample({ side: 'B', exportKey: 'b:3', changedColumns: ['x'] }),
+      expected: '{"side":"B","rowKey":"b:3","changedColumns":["x"]}',
+      keys: ['side', 'rowKey', 'changedColumns'],
+    },
+    {
+      label: 'projectAspect key order and bytes',
+      run: () =>
         projectAspect({
           count: 1,
           samplesReturned: 1,
           samplesComplete: true,
           samples: [{ side: 'B', exportKey: 'b:3' }],
         }),
-      ),
-    ).toBe(
-      '{"count":1,"samplesReturned":1,"samplesComplete":true,"samples":[{"side":"B","rowKey":"b:3"}]}',
-    )
-    expect(JSON.stringify(projectInference(inference))).toBe(
-      '{"columns":["id"],"candidateDisclosure":"candidate","outcomeDisclosure":"selected","evidence":{"column":"id","typeA":"INTEGER","typeB":"INTEGER","rowCountA":1,"rowCountB":2,"nullCountA":0,"nullCountB":0,"distinctCountA":1,"distinctCountB":2}}',
-    )
-    expect(projectInference(null)).toBeNull()
-  })
+      expected:
+        '{"count":1,"samplesReturned":1,"samplesComplete":true,"samples":[{"side":"B","rowKey":"b:3"}]}',
+    },
+    {
+      label: 'projectInference key order and bytes',
+      run: () => projectInference(inference),
+      expected:
+        '{"columns":["id"],"candidateDisclosure":"candidate","outcomeDisclosure":"selected","evidence":{"column":"id","typeA":"INTEGER","typeB":"INTEGER","rowCountA":1,"rowCountB":2,"nullCountA":0,"nullCountB":0,"distinctCountA":1,"distinctCountB":2}}',
+    },
+    {
+      label: 'projectInference(null) projects to null',
+      run: () => projectInference(null),
+      expected: null,
+    },
+    {
+      label: 'projectSample with absent changedColumns emits only side/rowKey',
+      run: () => projectSample({ side: 'A', exportKey: 'base:12' }),
+      expected: '{"side":"A","rowKey":"base:12"}',
+      keys: ['side', 'rowKey'],
+    },
+    {
+      label: 'projectSample with changedColumns null collapses to the same sample key set',
+      run: () => projectSample({ side: 'A', exportKey: 'base:12', changedColumns: null }),
+      expected: '{"side":"A","rowKey":"base:12"}',
+      keys: ['side', 'rowKey'],
+    },
+  ]
 
-  it('collapses undefined and null changedColumns to the same sample key set', () => {
-    const absent = projectSample({ side: 'A', exportKey: 'base:12' })
-    const explicitNull = projectSample({ side: 'A', exportKey: 'base:12', changedColumns: null })
-    expect(JSON.stringify(absent)).toBe('{"side":"A","rowKey":"base:12"}')
-    expect(Object.keys(absent)).toEqual(Object.keys(explicitNull))
-    expect(JSON.stringify(explicitNull)).toBe(JSON.stringify(absent))
+  it.each(PROJECTOR_ROWS)('pins every projector key order and nested bytes: $label', (row) => {
+    const out = row.run()
+    if (row.expected === null) {
+      expect(out).toBeNull()
+    } else {
+      expect(JSON.stringify(out)).toBe(row.expected)
+    }
+    if (row.keys !== undefined) expect(Object.keys(out as object)).toEqual(row.keys)
   })
 
   it('uses every aspect in the identical verdict and detects mixed profile changes', () => {

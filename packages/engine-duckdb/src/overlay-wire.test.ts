@@ -248,57 +248,40 @@ describe('parseOverlayPayload — cell values and ops', () => {
 })
 
 describe('parseOverlayPayload — hostile engine type expressions (m4-2 fix round)', () => {
-  it("rejects the reviewer's exact injection payload as a column-cast target", () => {
-    const castOverlay = {
-      base: BASE,
-      ops: [{ kind: 'column-cast' as const, column: 'id', targetType: REVIEWER_PAYLOAD }],
-    }
-    // Rejected at the boundary (the payload parser's drop contract) …
-    expect(parseOverlayPayload(payload(castOverlay.ops))).toBeNull()
-    // … and the same validator produces the typed error the client surfaces.
-    expect(() => assertValidOverlayTypes(castOverlay)).toThrow(EngineTypeError)
-  })
-
-  it('rejects the same payload smuggled through a base column type', () => {
-    expect(
-      parseOverlayPayload(
-        payload([], {
-          ...BASE,
-          columns: [
-            { name: 'id', type: 'BIGINT' },
-            { name: 'label', type: REVIEWER_PAYLOAD },
-          ],
-        }),
-      ),
-    ).toBeNull()
-  })
-
-  it('rejects separators, comments, unbalanced delimiters, and trailing tokens in either position', () => {
-    const hostile = [
-      "VARCHAR' OR '1'='1",
-      'BIGINT; DROP TABLE t',
-      'BIGINT -- comment',
-      'BIGINT /* comment */',
-      'VARCHAR) ', // unbalanced closer
-      'VARCHAR extra', // trailing token
-      '', // empty
-    ]
-    for (const type of hostile) {
+  const HOSTILE_TYPES: ReadonlyArray<readonly [string, string]> = [
+    ["the reviewer's exact injection payload", REVIEWER_PAYLOAD],
+    ["VARCHAR' OR '1'='1", "VARCHAR' OR '1'='1"],
+    ['BIGINT; DROP TABLE t', 'BIGINT; DROP TABLE t'],
+    ['BIGINT -- comment', 'BIGINT -- comment'],
+    ['BIGINT /* comment */', 'BIGINT /* comment */'],
+    ['VARCHAR) ', 'VARCHAR) '], // unbalanced closer
+    ['VARCHAR extra', 'VARCHAR extra'], // trailing token
+    ['', ''], // empty
+  ]
+  it.each(HOSTILE_TYPES)(
+    'rejects separator/comment/malformed type shape in either position (%s)',
+    (_label, type) => {
+      // Rejected at the boundary (the payload parser's drop contract) in the
+      // column-cast target position …
       expect(
         parseOverlayPayload(payload([{ kind: 'column-cast', column: 'id', targetType: type }])),
         `cast target ${JSON.stringify(type)}`,
       ).toBeNull()
+      // … and smuggled through a base column type.
       expect(
         parseOverlayPayload(
           payload([], {
             ...BASE,
-            columns: [{ name: 'id', type }],
+            columns: [
+              { name: 'id', type: 'BIGINT' },
+              { name: 'label', type },
+            ],
           }),
         ),
         `base type ${JSON.stringify(type)}`,
       ).toBeNull()
-    }
-  })
+    },
+  )
 
   it('still accepts the benign battery so the validator is not over-restrictive', () => {
     const parsed = parseOverlayPayload(
@@ -320,18 +303,30 @@ describe('parseOverlayPayload — hostile engine type expressions (m4-2 fix roun
     expect(parsed!.base.columns[0]!.type).toBe('DECIMAL(10,2)')
   })
 
-  it('assertValidOverlayTypes throws the typed EngineTypeError directly', () => {
-    expect(() =>
-      assertValidOverlayTypes({
-        base: { ...BASE, columns: [{ name: 'id', type: REVIEWER_PAYLOAD }] },
-      }),
-    ).toThrow(EngineTypeError)
-    expect(() =>
-      assertValidOverlayTypes({
+  type CheckedOverlay = {
+    readonly base: OverlayBase
+    readonly ops?: readonly EditOp[]
+  }
+  const OVERLAY_TYPE_CASES: ReadonlyArray<readonly [string, CheckedOverlay, boolean]> = [
+    [
+      'throws the typed EngineTypeError for a hostile base column type',
+      { base: { ...BASE, columns: [{ name: 'id', type: REVIEWER_PAYLOAD }] } },
+      true,
+    ],
+    [
+      'throws the typed EngineTypeError for a hostile column-cast target',
+      {
         base: BASE,
         ops: [{ kind: 'column-cast', column: 'id', targetType: REVIEWER_PAYLOAD }],
-      }),
-    ).toThrow(EngineTypeError)
-    expect(() => assertValidOverlayTypes({ base: BASE })).not.toThrow()
+      },
+      true,
+    ],
+    ['accepts a benign overlay', { base: BASE }, false],
+  ]
+  it.each(OVERLAY_TYPE_CASES)('assertValidOverlayTypes %s', (_label, candidate, throws) => {
+    // The same validator produces the typed error the client surfaces; the
+    // payload parser above only reports its structural drop.
+    if (throws) expect(() => assertValidOverlayTypes(candidate)).toThrow(EngineTypeError)
+    else expect(() => assertValidOverlayTypes(candidate)).not.toThrow()
   })
 })

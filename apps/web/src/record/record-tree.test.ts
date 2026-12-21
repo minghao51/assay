@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { parseDuckDbType } from '../schema/parseType'
+import type { DuckDbType } from '../schema/parseType'
 import { formatNestedPreview } from '../grid/nested-preview'
 import {
   buildRecordTree,
@@ -19,6 +20,13 @@ import type { RecordTreeNode } from './record-tree'
  * `normalizeArrowCell` scenarios over `fixtures/jsonl/nested.jsonl`): structs
  * arrive as records in field order, lists as arrays / `{length, get}` slices,
  * 64-bit integers as bigint, timestamps as epoch-ms numbers, NULL as `null`.
+ *
+ * The shape/ordering and distinction tables below are `it.each` rows that name
+ * themselves (`$name`), so a failure identifies the exact case. The leaf
+ * rendering of bigints, undeclared epoch-ms timestamps and binary views is
+ * `formatNestedPreview`'s rule — those rows pin the tree's classification and
+ * its reuse of that one renderer, never a fork of it (the reuse pin is its own
+ * block below).
  */
 
 /** Child keys of a node, in order. */
@@ -31,6 +39,69 @@ function child(node: RecordTreeNode, key: string): RecordTreeNode {
   const found = node.children.find((candidate) => candidate.key === key)
   if (found === undefined) throw new Error(`no child keyed ${key}`)
   return found
+}
+
+/** Walks a node by delivered-key path (an empty path is the node itself). */
+function nodeAt(node: RecordTreeNode, path: readonly string[]): RecordTreeNode {
+  return path.reduce((current, key) => child(current, key), node)
+}
+
+/** One assertion on the node at a delivered-key path. */
+type NodeCheck =
+  | { readonly op: 'kind'; readonly path: readonly string[]; readonly kind: RecordTreeNode['kind'] }
+  | { readonly op: 'keys'; readonly path: readonly string[]; readonly keys: readonly string[] }
+  | {
+      readonly op: 'summaries'
+      readonly path: readonly string[]
+      readonly summaries: readonly (string | undefined)[]
+    }
+  | { readonly op: 'summary'; readonly path: readonly string[]; readonly summary: string }
+  | {
+      readonly op: 'match'
+      readonly path: readonly string[]
+      readonly expected: Record<string, unknown>
+    }
+
+function applyChecks(tree: RecordTreeNode, checks: readonly NodeCheck[]): void {
+  for (const check of checks) {
+    const node = nodeAt(tree, check.path)
+    switch (check.op) {
+      case 'kind':
+        expect(node.kind).toBe(check.kind)
+        break
+      case 'keys':
+        expect(keysOf(node)).toEqual(check.keys)
+        break
+      case 'summaries':
+        expect(node.children.map((childNode) => childNode.summary)).toEqual(check.summaries)
+        break
+      case 'summary':
+        expect(node.summary).toBe(check.summary)
+        break
+      case 'match':
+        expect(node).toMatchObject(check.expected)
+        break
+    }
+  }
+}
+
+/** One row of a `buildRecordTree` table: input plus the checks it must satisfy. */
+interface TreeRow {
+  readonly name: string
+  readonly columns: readonly string[]
+  readonly cells: readonly unknown[]
+  readonly columnTypes?: readonly (DuckDbType | null)[]
+  readonly checks: readonly NodeCheck[]
+}
+
+function buildRow(row: TreeRow): RecordTreeNode {
+  return row.columnTypes === undefined
+    ? buildRecordTree({ columns: row.columns, cells: row.cells })
+    : buildRecordTree({
+        columns: row.columns,
+        cells: row.cells,
+        columnTypes: row.columnTypes,
+      })
 }
 
 /** A grid row shaped like nested.jsonl row id 1 through the Arrow boundary. */
@@ -66,101 +137,175 @@ function rowId1(): { columns: string[]; cells: unknown[] } {
   }
 }
 
+/** `['x', <hole>, 'z']` — a sparse array (index 1 is absent, never assigned). */
+function sparseTags(): string[] {
+  const sparse: string[] = ['x']
+  sparse[2] = 'z'
+  return sparse
+}
+
+/** The Arrow list-slice shape: numeric length + positional get. */
+function arrowListSlice(values: readonly string[]): { length: number; get(i: number): unknown } {
+  return { length: values.length, get: (index: number) => values[index] }
+}
+
 describe('buildRecordTree — shape and ordering', () => {
-  it('keys root children by schema column order, not cell or alphabetic order', () => {
-    const tree = buildRecordTree({ columns: ['z', 'm', 'a'], cells: [1n, 2n, 3n] })
-    expect(tree.kind).toBe('object')
-    expect(keysOf(tree)).toEqual(['z', 'm', 'a'])
-  })
-
-  it('classifies structs as objects in the delivered own-key order (never re-sorted)', () => {
-    const tree = buildRecordTree({ columns: ['meta'], cells: [{ ver: 1n, src: 's' }] })
-    const meta = child(tree, 'meta')
-    expect(meta.kind).toBe('object')
-    expect(keysOf(meta)).toEqual(['ver', 'src']) // delivered order, not alphabetical
-  })
-
-  it('classifies arrays and Arrow list slices as arrays with positional keys', () => {
-    const plain = buildRecordTree({ columns: ['tags'], cells: [['x', 'y']] })
-    const tags = child(plain, 'tags')
-    expect(tags.kind).toBe('array')
-    expect(keysOf(tags)).toEqual(['0', '1'])
-    // The Arrow slice shape: numeric length + positional get.
-    const slice = { length: 2, get: (index: number) => ['x', 'y'][index] }
-    const viaSlice = buildRecordTree({ columns: ['tags'], cells: [slice] })
-    expect(child(viaSlice, 'tags').kind).toBe('array')
-    expect(keysOf(child(viaSlice, 'tags'))).toEqual(['0', '1'])
-    expect(child(child(viaSlice, 'tags'), '1').summary).toBe('"y"')
-  })
-
-  it('traverses sparse arrays positionally — holes surface as undefined leaves', () => {
-    const sparse: string[] = ['x']
-    sparse[2] = 'z'
-    const tree = buildRecordTree({ columns: ['tags'], cells: [sparse] })
-    const tags = child(tree, 'tags')
-    expect(keysOf(tags)).toEqual(['0', '1', '2'])
-    expect(child(tags, '1')).toMatchObject({ kind: 'leaf', summary: 'undefined' })
-  })
-
-  it('keeps duplicate column names as two children (keys are data, not identity)', () => {
-    const tree = buildRecordTree({ columns: ['id', 'id'], cells: [1n, 2n] })
-    expect(keysOf(tree)).toEqual(['id', 'id'])
-    expect(tree.children.map((node) => node.summary)).toEqual(['1', '2'])
-  })
-
-  it('ignores extra cells beyond the schema (unnamed data cannot render honestly)', () => {
-    const tree = buildRecordTree({ columns: ['id'], cells: [1n, 'surplus'] })
-    expect(keysOf(tree)).toEqual(['id'])
-  })
-
-  it('renders an empty row as an empty root', () => {
-    expect(buildRecordTree({ columns: [], cells: [] }).children).toEqual([])
+  it.each<TreeRow>([
+    {
+      name: 'root children are keyed by schema column order, not cell or alphabetic order',
+      columns: ['z', 'm', 'a'],
+      cells: [1n, 2n, 3n],
+      checks: [
+        { op: 'kind', path: [], kind: 'object' },
+        { op: 'keys', path: [], keys: ['z', 'm', 'a'] },
+      ],
+    },
+    {
+      name: 'structs are objects in the delivered own-key order (never re-sorted)',
+      columns: ['meta'],
+      cells: [{ ver: 1n, src: 's' }],
+      checks: [
+        { op: 'kind', path: ['meta'], kind: 'object' },
+        // Delivered order, not alphabetical.
+        { op: 'keys', path: ['meta'], keys: ['ver', 'src'] },
+      ],
+    },
+    {
+      name: 'plain arrays are classified as arrays with positional keys',
+      columns: ['tags'],
+      cells: [['x', 'y']],
+      checks: [
+        { op: 'kind', path: ['tags'], kind: 'array' },
+        { op: 'keys', path: ['tags'], keys: ['0', '1'] },
+      ],
+    },
+    {
+      name: 'Arrow list slices ({length, get}) are arrays with positional keys too',
+      columns: ['tags'],
+      cells: [arrowListSlice(['x', 'y'])],
+      checks: [
+        { op: 'kind', path: ['tags'], kind: 'array' },
+        { op: 'keys', path: ['tags'], keys: ['0', '1'] },
+        { op: 'summary', path: ['tags', '1'], summary: '"y"' },
+      ],
+    },
+    {
+      name: 'sparse arrays traverse positionally — holes surface as undefined leaves',
+      columns: ['tags'],
+      cells: [sparseTags()],
+      checks: [
+        { op: 'keys', path: ['tags'], keys: ['0', '1', '2'] },
+        { op: 'match', path: ['tags', '1'], expected: { kind: 'leaf', summary: 'undefined' } },
+      ],
+    },
+    {
+      name: 'duplicate column names stay two children (keys are data, not identity)',
+      columns: ['id', 'id'],
+      cells: [1n, 2n],
+      checks: [
+        { op: 'keys', path: [], keys: ['id', 'id'] },
+        { op: 'summaries', path: [], summaries: ['1', '2'] },
+      ],
+    },
+    {
+      name: 'extra cells beyond the schema are ignored (unnamed data cannot render honestly)',
+      columns: ['id'],
+      cells: [1n, 'surplus'],
+      checks: [{ op: 'keys', path: [], keys: ['id'] }],
+    },
+    {
+      name: 'an empty row renders as an empty root',
+      columns: [],
+      cells: [],
+      checks: [{ op: 'keys', path: [], keys: [] }],
+    },
+  ])('$name', (row) => {
+    applyChecks(buildRow(row), row.checks)
   })
 })
 
 describe('buildRecordTree — honest value distinctions (nested.jsonl contract)', () => {
-  it('distinguishes NULL vs empty string vs empty list vs empty object', () => {
-    const tree = buildRecordTree({
-      columns: ['n', 's', 'l', 'o'],
-      cells: [null, '', [], {}],
-    })
-    expect(child(tree, 'n')).toMatchObject({ kind: 'null', summary: 'null', children: [] })
-    expect(child(tree, 's')).toMatchObject({ kind: 'leaf', summary: '""', children: [] })
-    expect(child(tree, 'l')).toMatchObject({ kind: 'array', summary: '[]', children: [] })
-    expect(child(tree, 'o')).toMatchObject({ kind: 'object', summary: '{}', children: [] })
-  })
-
-  it('renders 64-bit integers as number-strings (bigint cells)', () => {
-    const tree = buildRecordTree({ columns: ['id', 'score'], cells: [1n, -9n] })
-    expect(child(tree, 'id')).toMatchObject({ kind: 'leaf', summary: '1' })
-    expect(child(tree, 'score')).toMatchObject({ kind: 'leaf', summary: '-9' })
-  })
-
-  it('renders epoch-ms timestamps as plain numbers when no declared type is given', () => {
-    const tree = buildRecordTree({
+  it.each<TreeRow>([
+    {
+      name: 'NULL is a null node with no children',
+      columns: ['n'],
+      cells: [null],
+      checks: [
+        { op: 'match', path: ['n'], expected: { kind: 'null', summary: 'null', children: [] } },
+      ],
+    },
+    {
+      name: 'the empty string is a leaf rendered "" (never null)',
+      columns: ['s'],
+      cells: [''],
+      checks: [
+        { op: 'match', path: ['s'], expected: { kind: 'leaf', summary: '""', children: [] } },
+      ],
+    },
+    {
+      name: 'an empty list is an empty array node',
+      columns: ['l'],
+      cells: [[]],
+      checks: [
+        { op: 'match', path: ['l'], expected: { kind: 'array', summary: '[]', children: [] } },
+      ],
+    },
+    {
+      name: 'an empty object is an empty object node',
+      columns: ['o'],
+      cells: [{}],
+      checks: [
+        { op: 'match', path: ['o'], expected: { kind: 'object', summary: '{}', children: [] } },
+      ],
+    },
+    {
+      name: '64-bit integers render as number-strings (bigint cells 1n and -9n)',
+      columns: ['id', 'score'],
+      cells: [1n, -9n],
+      checks: [
+        { op: 'match', path: ['id'], expected: { kind: 'leaf', summary: '1' } },
+        { op: 'match', path: ['score'], expected: { kind: 'leaf', summary: '-9' } },
+      ],
+    },
+    {
+      name: 'epoch-ms timestamps stay plain numbers when no declared type is given',
       columns: ['events'],
       cells: [[{ at: 1740823200000, ok: true }]],
-    })
-    const at = child(child(child(tree, 'events'), '0'), 'at')
-    expect(at).toMatchObject({ kind: 'leaf', summary: '1740823200000' })
-  })
-
-  it('summarizes binary views as byte counts, never a byte dump', () => {
-    const tree = buildRecordTree({ columns: ['blob'], cells: [new Uint8Array([1, 2, 3])] })
-    expect(child(tree, 'blob')).toMatchObject({ kind: 'leaf', summary: '<3 bytes>' })
-  })
-
-  it('renders Dates as quoted ISO leaves (defensive: the transport does not deliver them)', () => {
-    const tree = buildRecordTree({ columns: ['when'], cells: [new Date('2025-03-01T10:00:00Z')] })
-    expect(child(tree, 'when')).toMatchObject({
-      kind: 'leaf',
-      summary: '"2025-03-01T10:00:00.000Z"',
-    })
-  })
-
-  it('keeps undefined (missing cell) a leaf distinct from null', () => {
-    const tree = buildRecordTree({ columns: ['x'], cells: [] })
-    expect(child(tree, 'x')).toMatchObject({ kind: 'leaf', summary: 'undefined' })
+      checks: [
+        {
+          op: 'match',
+          path: ['events', '0', 'at'],
+          expected: { kind: 'leaf', summary: '1740823200000' },
+        },
+      ],
+    },
+    {
+      name: 'binary views summarize as byte counts, never a byte dump',
+      columns: ['blob'],
+      cells: [new Uint8Array([1, 2, 3])],
+      checks: [{ op: 'match', path: ['blob'], expected: { kind: 'leaf', summary: '<3 bytes>' } }],
+    },
+    {
+      // Defensive only: the transport does not deliver Dates.
+      name: 'Dates render as quoted ISO leaves',
+      columns: ['when'],
+      cells: [new Date('2025-03-01T10:00:00Z')],
+      checks: [
+        {
+          op: 'match',
+          path: ['when'],
+          expected: { kind: 'leaf', summary: '"2025-03-01T10:00:00.000Z"' },
+        },
+      ],
+    },
+    {
+      name: 'a missing cell (undefined) stays a leaf distinct from null',
+      columns: ['x'],
+      cells: [],
+      checks: [{ op: 'match', path: ['x'], expected: { kind: 'leaf', summary: 'undefined' } }],
+    },
+  ])('$name', (row) => {
+    applyChecks(buildRow(row), row.checks)
   })
 })
 
@@ -457,43 +602,46 @@ describe('buildRecordTree — nested UHUGEINT summaries via column types (R-13)'
     })
   })
 
-  it('keeps today’s <N bytes> summaries when no column types are supplied', () => {
-    const tree = buildRecordTree({
+  it.each<TreeRow>([
+    {
+      name: 'no column types supplied — both the struct summary and its leaf keep <N bytes>',
       columns: ['meta', 'blob'],
       cells: [{ big: uhugeintBytes(TWO_TO_64) }, new Uint8Array(16)],
-    })
-    expect(child(tree, 'meta').summary).toBe('{"big":<16 bytes>}')
-    expect(child(child(tree, 'meta'), 'big')).toMatchObject({ summary: '<16 bytes>' })
-    expect(child(tree, 'blob')).toMatchObject({ kind: 'leaf', summary: '<16 bytes>' })
-  })
-
-  it('keeps the honest summary for a BLOB(16) column', () => {
-    const tree = buildRecordTree({
+      checks: [
+        { op: 'summary', path: ['meta'], summary: '{"big":<16 bytes>}' },
+        { op: 'match', path: ['meta', 'big'], expected: { summary: '<16 bytes>' } },
+        { op: 'match', path: ['blob'], expected: { kind: 'leaf', summary: '<16 bytes>' } },
+      ],
+    },
+    {
+      name: 'a declared BLOB(16) column keeps its honest byte-count summary',
       columns: ['b'],
       cells: [new Uint8Array(16).fill(7)],
       columnTypes: [parseDuckDbType('BLOB')],
-    })
-    expect(child(tree, 'b')).toMatchObject({ kind: 'leaf', summary: '<16 bytes>' })
-  })
-
-  it('keeps the summary for a wrong-width payload at a UHUGEINT position', () => {
-    const tree = buildRecordTree({
+      checks: [{ op: 'match', path: ['b'], expected: { kind: 'leaf', summary: '<16 bytes>' } }],
+    },
+    {
+      name: 'a wrong-width (8-byte) payload at a UHUGEINT position fails soft to <8 bytes>',
       columns: ['meta'],
       cells: [{ big: new Uint8Array(8) }],
       columnTypes: [parseDuckDbType('STRUCT("big" UHUGEINT)')],
-    })
-    expect(child(tree, 'meta').summary).toBe('{"big":<8 bytes>}')
-    expect(child(child(tree, 'meta'), 'big')).toMatchObject({ summary: '<8 bytes>' })
-  })
-
-  it('treats a missing columnTypes entry as type-blind', () => {
-    const tree = buildRecordTree({
+      checks: [
+        { op: 'summary', path: ['meta'], summary: '{"big":<8 bytes>}' },
+        { op: 'match', path: ['meta', 'big'], expected: { summary: '<8 bytes>' } },
+      ],
+    },
+    {
+      name: 'a missing columnTypes entry is type-blind (only the typed column decodes)',
       columns: ['meta', 'other'],
       cells: [{ big: uhugeintBytes(TWO_TO_64) }, { big: uhugeintBytes(TWO_TO_64) }],
       columnTypes: [parseDuckDbType('STRUCT("big" UHUGEINT)')],
-    })
-    expect(child(tree, 'meta').summary).toBe('{"big":18446744073709551616}')
-    expect(child(tree, 'other').summary).toBe('{"big":<16 bytes>}')
+      checks: [
+        { op: 'summary', path: ['meta'], summary: '{"big":18446744073709551616}' },
+        { op: 'summary', path: ['other'], summary: '{"big":<16 bytes>}' },
+      ],
+    },
+  ])('fail-soft: $name', (row) => {
+    applyChecks(buildRow(row), row.checks)
   })
 })
 
@@ -506,25 +654,27 @@ describe('buildRecordTree — nested UHUGEINT summaries via column types (R-13)'
 // value — the same path the grid preview uses, so parity is inherited.
 
 describe('buildRecordTree — declared temporal column types (R-5 / WF-O2)', () => {
-  it('renders a root temporal leaf as the scalar cell text, quoted (§4.5 framing)', () => {
-    const tree = buildRecordTree({
+  it.each<TreeRow>([
+    {
+      name: 'a root temporal leaf renders the scalar cell text, quoted (§4.5 framing)',
       columns: ['ts', 'd', 'tm'],
       cells: [1709214312123.456, 1709164800000, 49512123456n],
       columnTypes: [parseDuckDbType('TIMESTAMP'), parseDuckDbType('DATE'), parseDuckDbType('TIME')],
-    })
-    expect(child(tree, 'ts')).toMatchObject({
-      kind: 'leaf',
-      summary: '"2024-02-29T13:45:12.123456Z"',
-    })
-    expect(child(tree, 'd')).toMatchObject({ kind: 'leaf', summary: '"2024-02-29"' })
-    expect(child(tree, 'tm')).toMatchObject({ kind: 'leaf', summary: '"13:45:12.123456"' })
-  })
-
-  it('renders a nested struct/list element temporal leaf (the nested.jsonl shape)', () => {
-    // The committed fixture declares `events STRUCT("at" TIMESTAMP, ok BOOLEAN)[]`
-    // (CLI-verified), so `at` decodes at full depth — the tree inherits the
-    // preview's decode rather than forking a second decoder.
-    const tree = buildRecordTree({
+      checks: [
+        {
+          op: 'match',
+          path: ['ts'],
+          expected: { kind: 'leaf', summary: '"2024-02-29T13:45:12.123456Z"' },
+        },
+        { op: 'match', path: ['d'], expected: { kind: 'leaf', summary: '"2024-02-29"' } },
+        { op: 'match', path: ['tm'], expected: { kind: 'leaf', summary: '"13:45:12.123456"' } },
+      ],
+    },
+    {
+      // The committed fixture declares `events STRUCT("at" TIMESTAMP, ok BOOLEAN)[]`
+      // (CLI-verified), so `at` decodes at full depth — the tree inherits the
+      // preview's decode rather than forking a second decoder.
+      name: 'a nested struct/list element temporal leaf (the nested.jsonl shape)',
       columns: ['events'],
       cells: [
         [
@@ -533,37 +683,54 @@ describe('buildRecordTree — declared temporal column types (R-5 / WF-O2)', () 
         ],
       ],
       columnTypes: [parseDuckDbType('STRUCT("at" TIMESTAMP, "ok" BOOLEAN)[]')],
-    })
-    const events = child(tree, 'events')
-    expect(events.summary).toBe(
-      '[{"at":"2025-03-01T10:00:00Z","ok":true},{"at":"2025-03-01T10:05:00Z","ok":false}]',
-    )
-    expect(child(child(events, '0'), 'at')).toMatchObject({
-      kind: 'leaf',
-      summary: '"2025-03-01T10:00:00Z"',
-    })
-    expect(child(child(events, '1'), 'at')).toMatchObject({
-      kind: 'leaf',
-      summary: '"2025-03-01T10:05:00Z"',
-    })
-    // Non-temporal siblings are untouched.
-    expect(child(child(events, '0'), 'ok')).toMatchObject({ kind: 'leaf', summary: 'true' })
-  })
-
-  it('renders a MAP value leaf through the declared value type (§3.2 map rule)', () => {
-    const tree = buildRecordTree({
+      checks: [
+        {
+          op: 'summary',
+          path: ['events'],
+          summary:
+            '[{"at":"2025-03-01T10:00:00Z","ok":true},{"at":"2025-03-01T10:05:00Z","ok":false}]',
+        },
+        {
+          op: 'match',
+          path: ['events', '0', 'at'],
+          expected: { kind: 'leaf', summary: '"2025-03-01T10:00:00Z"' },
+        },
+        {
+          op: 'match',
+          path: ['events', '1', 'at'],
+          expected: { kind: 'leaf', summary: '"2025-03-01T10:05:00Z"' },
+        },
+        // Non-temporal siblings are untouched.
+        {
+          op: 'match',
+          path: ['events', '0', 'ok'],
+          expected: { kind: 'leaf', summary: 'true' },
+        },
+      ],
+    },
+    {
+      name: 'a MAP value leaf renders through the declared value type (§3.2 map rule)',
       columns: ['m'],
       cells: [{ shifted: 1709214312123.456, leap: 1709164800000 }],
       columnTypes: [parseDuckDbType('MAP(VARCHAR, TIMESTAMP)')],
-    })
-    const map = child(tree, 'm')
-    expect(map.kind).toBe('object')
-    expect(map.summary).toBe(
-      '{"shifted":"2024-02-29T13:45:12.123456Z","leap":"2024-02-29T00:00:00Z"}',
-    )
-    // Keys stay keys (their own order), and each value is a decoded leaf.
-    expect(keysOf(map)).toEqual(['shifted', 'leap'])
-    expect(child(map, 'leap')).toMatchObject({ kind: 'leaf', summary: '"2024-02-29T00:00:00Z"' })
+      checks: [
+        { op: 'kind', path: ['m'], kind: 'object' },
+        {
+          op: 'summary',
+          path: ['m'],
+          summary: '{"shifted":"2024-02-29T13:45:12.123456Z","leap":"2024-02-29T00:00:00Z"}',
+        },
+        // Keys stay keys (their own order), and each value is a decoded leaf.
+        { op: 'keys', path: ['m'], keys: ['shifted', 'leap'] },
+        {
+          op: 'match',
+          path: ['m', 'leap'],
+          expected: { kind: 'leaf', summary: '"2024-02-29T00:00:00Z"' },
+        },
+      ],
+    },
+  ])('declared temporal types: $name', (row) => {
+    applyChecks(buildRow(row), row.checks)
   })
 
   it('never decodes TIMESTAMP_NS — root, nested or in a list', () => {
@@ -604,7 +771,7 @@ describe('buildRecordTree — declared temporal column types (R-5 / WF-O2)', () 
     })
   })
 
-  it('keeps totality, markers and child caps with declared types on hostile values', () => {
+  it('keeps totality, markers and child caps with declared types on hostile values (including a hostile payload at a declared temporal position)', () => {
     const hostile: Record<string, unknown> = { t: 1709214312123.456 }
     hostile['self'] = hostile
     const throwing = {
@@ -649,20 +816,25 @@ describe('buildRecordTree — declared temporal column types (R-5 / WF-O2)', () 
     expect(child(capped, 'm').children).toHaveLength(100)
     expect(child(capped, 'm').omittedChildren).toBe(900)
     expect(child(capped, 'm').summary.length).toBe(120)
-  })
 
-  it('a hostile payload at a declared temporal position never throws', () => {
-    const hostile = {
+    // A hostile payload at a DECLARED temporal position (a throwing getter at
+    // a TIMESTAMP field) still never throws: the type hint changes only the
+    // summary attempt, so the garbage degrades to the same `(unreadable)` leaf
+    // as it does without declared types.
+    const hostileTemporal = {
       get t(): unknown {
         throw new Error('hostile getter')
       },
     }
-    const tree = buildRecordTree({
+    const declared = buildRecordTree({
       columns: ['s'],
-      cells: [hostile],
+      cells: [hostileTemporal],
       columnTypes: [parseDuckDbType('STRUCT("t" TIMESTAMP)')],
     })
-    expect(child(tree, 's').kind).toBe('object')
-    expect(child(child(tree, 's'), 't')).toMatchObject({ kind: 'leaf', summary: '(unreadable)' })
+    expect(child(declared, 's').kind).toBe('object')
+    expect(child(child(declared, 's'), 't')).toMatchObject({
+      kind: 'leaf',
+      summary: '(unreadable)',
+    })
   })
 })

@@ -99,50 +99,19 @@ describe('parseValidationPlan (m5-2 wire boundary)', () => {
     // Rules are copied too: the request can never keep a reference into
     // worker state.
     expect(parsed?.rules[0]).not.toBe(plan.rules[0])
-  })
 
-  it('accepts a rule-less plan (the compiler emits an empty summary for it)', () => {
-    const plan = validPlan({
+    // The rule-less plan (the compiler emits an empty summary for it) parses.
+    const ruleLess = validPlan({
       rules: [],
       summarySql: EMPTY_SUMMARY_SQL,
     })
-    expect(parseValidationPlan(plan)).toEqual(plan)
-  })
+    expect(parseValidationPlan(ruleLess)).toEqual(ruleLess)
 
-  it('rejects non-objects and a wrong discriminator/version', () => {
-    expect(parseValidationPlan(null)).toBeNull()
-    expect(parseValidationPlan('plan')).toBeNull()
-    expect(parseValidationPlan(validPlan({ planKind: 'assay-validation-plan-v2' }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ planVersion: 2 }))).toBeNull()
-  })
-
-  it('rejects malformed metadata fields', () => {
-    expect(parseValidationPlan(validPlan({ contractName: '' }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ contractName: 7 as unknown as string }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ contractVersion: 0 }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ contractVersion: 1.5 }))).toBeNull()
-  })
-
-  it('rejects malformed relation names (empty, non-string, NUL, over bound)', () => {
-    expect(parseValidationPlan(validPlan({ relation: '' }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ relation: 9 as unknown as string }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ relation: 'a\u0000b' }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ relation: 'r'.repeat(129) }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ relation: 'r'.repeat(128) }))).not.toBeNull()
-  })
-
-  it('rejects sampleLimit below 1 or non-integer (the empty-result convention)', () => {
-    expect(parseValidationPlan(validPlan({ sampleLimit: 0 }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ sampleLimit: -5 }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ sampleLimit: 2.5 }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ sampleLimit: '20' as unknown as number }))).toBeNull()
-  })
-
-  it('accepts ANY safe integer K ≥ 1 — over-max K is clamped by the executor, not refused (m5-2 round-3 fix)', () => {
-    // The round-3 adjudication (CLAMP, don't reject): the executor wraps
-    // every rule query as `SELECT * FROM (<exact SQL>) LIMIT min(K, 100)`,
-    // so `sampleFailures ≤ min(K, hard max)` holds literally for every safe
-    // K while the inner window still reports the FULL violation count.
+    // Boundary accepts stay accepted: ANY safe integer K >= 1 parses (the
+    // round-3 adjudication — CLAMP, don't reject). The executor wraps every
+    // rule query as `SELECT * FROM (<exact SQL>) LIMIT min(K, 100)`, so
+    // `sampleFailures <= min(K, hard max)` holds literally for every safe K
+    // while the inner window still reports the FULL violation count.
     expect(
       parseValidationPlan(validPlan({ sampleLimit: VALIDATION_SAMPLE_HARD_MAX })),
     ).not.toBeNull()
@@ -152,85 +121,98 @@ describe('parseValidationPlan (m5-2 wire boundary)', () => {
     expect(parseValidationPlan(validPlan({ sampleLimit: 500 }))).not.toBeNull()
     expect(parseValidationPlan(validPlan({ sampleLimit: 10_000 }))).not.toBeNull()
     expect(parseValidationPlan(validPlan({ sampleLimit: 2 ** 53 - 1 }))).not.toBeNull()
-  })
-
-  it('rejects malformed rules and duplicate ruleIds (results key by ruleId)', () => {
+    // Exactly the relation bound (128) parses; so does the SQL bound (100k).
+    expect(parseValidationPlan(validPlan({ relation: 'r'.repeat(128) }))).not.toBeNull()
+    expect(parseValidationPlan(validPlan({ summarySql: 'S'.repeat(100_000) }))).not.toBeNull()
+    // expectedType/actualType are report attribution (never SQL positions in
+    // the executor), so any bounded string parses.
     expect(
-      parseValidationPlan(validPlan({ rules: ['nope'] as unknown as EngineValidationRule[] })),
-    ).toBeNull()
-    expect(
-      parseValidationPlan(validPlan({ rules: [validRule({ kind: 'cross-field' })] })),
-    ).toBeNull()
-    expect(
-      parseValidationPlan(validPlan({ rules: [validRule({ outcome: 'row-count' })] })),
-    ).toBeNull()
-    expect(parseValidationPlan(validPlan({ rules: [validRule({ sql: '' })] }))).toBeNull()
-    expect(
-      parseValidationPlan(validPlan({ rules: [validRule({ column: 5 as unknown as string })] })),
-    ).toBeNull()
-    expect(
-      // expectedType/actualType are report attribution (never SQL positions
-      // in the executor), so any bounded string parses.
       parseValidationPlan(validPlan({ rules: [validRule({ expectedType: 'BIGINT; DROP' })] })),
     ).not.toBeNull()
-    expect(
-      parseValidationPlan(
-        validPlan({ rules: [validRule({ expectedType: 7 as unknown as string })] }),
-      ),
-    ).toBeNull()
-    expect(parseValidationPlan(validPlan({ rules: [validRule(), validRule()] }))).toBeNull()
+    // Distinct compiler-shaped ruleIds coexist (results key by ruleId).
     expect(
       parseValidationPlan(
         validPlan({ rules: [validRule(), validRule({ ruleId: 'columns[0].unique' })] }),
       ),
     ).not.toBeNull()
-  })
-
-  it('rejects ruleIds outside the m5-0 rule-id grammar (W1, m5-2 round-3 fix)', () => {
-    // Engine failure classes interpolate the ruleId, so only compiler-
-    // shaped ids (the m5-0 error-path spelling) may parse — arbitrary plan
-    // content can never be reflected through a class message.
-    const grammarValid = [
+    // Compiler-shaped rule ids (the m5-0 error-path spelling) parse.
+    for (const ruleId of [
       'columns[0].required',
       'columns[12].max-null-share',
       'columns[3].type',
       'dataset.min-rows',
       'dataset.max-rows',
-    ]
-    for (const ruleId of grammarValid) {
-      expect(parseValidationPlan(validPlan({ rules: [validRule({ ruleId })] }))).not.toBeNull()
+    ]) {
+      expect(
+        parseValidationPlan(validPlan({ rules: [validRule({ ruleId })] })),
+        ruleId,
+      ).not.toBeNull()
     }
-    const grammarInvalid = [
-      'hostile',
-      'columns[-1].min',
-      'columns[01].min',
-      'columns[0].',
-      'columns[0].cross-field',
-      'dataset.unique',
-      'dataset',
-      'COLUMNs[0].min',
-      'columns[0].min; DROP TABLE x',
-      "columns[0].min' --",
-      '',
-    ]
-    for (const ruleId of grammarInvalid) {
-      expect(parseValidationPlan(validPlan({ rules: [validRule({ ruleId })] })), ruleId).toBeNull()
-    }
-    // A pathological over-long digit run is grammar-shaped but not bounded;
-    // the id bound rejects it like any other over-long name.
-    const longIndex = '9'.repeat(300)
-    expect(
-      parseValidationPlan(
-        validPlan({ rules: [validRule({ ruleId: 'columns[' + longIndex + '].min' })] }),
-      ),
-    ).toBeNull()
   })
 
-  it('rejects malformed or overlong summary SQL', () => {
-    expect(parseValidationPlan(validPlan({ summarySql: '' }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ summarySql: 42 as unknown as string }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ summarySql: 'S'.repeat(100_001) }))).toBeNull()
-    expect(parseValidationPlan(validPlan({ summarySql: 'S'.repeat(100_000) }))).not.toBeNull()
+  it.each([
+    ['non-object null', null],
+    ['non-object string', 'plan'],
+    ['wrong planKind', validPlan({ planKind: 'assay-validation-plan-v2' })],
+    ['wrong planVersion', validPlan({ planVersion: 2 })],
+    ['empty contractName', validPlan({ contractName: '' })],
+    ['non-string contractName', validPlan({ contractName: 7 as unknown as string })],
+    ['contractVersion 0', validPlan({ contractVersion: 0 })],
+    ['contractVersion 1.5', validPlan({ contractVersion: 1.5 })],
+    ['empty relation', validPlan({ relation: '' })],
+    ['non-string relation', validPlan({ relation: 9 as unknown as string })],
+    ['NUL in relation', validPlan({ relation: 'a\u0000b' })],
+    ['over-bound relation', validPlan({ relation: 'r'.repeat(129) })],
+    ['sampleLimit 0', validPlan({ sampleLimit: 0 })],
+    ['negative sampleLimit', validPlan({ sampleLimit: -5 })],
+    ['fractional sampleLimit', validPlan({ sampleLimit: 2.5 })],
+    ['non-number sampleLimit', validPlan({ sampleLimit: '20' as unknown as number })],
+    ['empty summarySql', validPlan({ summarySql: '' })],
+    ['non-string summarySql', validPlan({ summarySql: 42 as unknown as string })],
+    ['overlong summarySql', validPlan({ summarySql: 'S'.repeat(100_001) })],
+  ] as ReadonlyArray<readonly [string, unknown]>)(
+    'rejects a malformed plan field (%s)',
+    (_label, plan) => {
+      expect(parseValidationPlan(plan)).toBeNull()
+    },
+  )
+
+  const ruleRejections: ReadonlyArray<readonly [string, EngineValidationRule[]]> = [
+    ['non-array rule element', ['nope'] as unknown as EngineValidationRule[]],
+    ['unknown rule kind', [validRule({ kind: 'cross-field' })]],
+    ['unknown outcome', [validRule({ outcome: 'row-count' })]],
+    ['empty rule sql', [validRule({ sql: '' })]],
+    ['non-string column', [validRule({ column: 5 as unknown as string })]],
+    ['non-string expectedType', [validRule({ expectedType: 7 as unknown as string })]],
+    ['duplicate ruleId (results key by ruleId)', [validRule(), validRule()]],
+    // RuleIds outside the m5-0 rule-id grammar (W1, m5-2 round-3 fix): engine
+    // failure classes interpolate the ruleId, so only compiler-shaped ids
+    // (the m5-0 error-path spelling) may parse — arbitrary plan content can
+    // never be reflected through a class message.
+    ...(
+      [
+        'hostile',
+        'columns[-1].min',
+        'columns[01].min',
+        'columns[0].',
+        'columns[0].cross-field',
+        'dataset.unique',
+        'dataset',
+        'COLUMNs[0].min',
+        'columns[0].min; DROP TABLE x',
+        "columns[0].min' --",
+        '',
+      ] as const
+    ).map((ruleId): readonly [string, EngineValidationRule[]] => [
+      `ruleId ${JSON.stringify(ruleId)}`,
+      [validRule({ ruleId })],
+    ]),
+    // A pathological over-long digit run is grammar-shaped but not bounded;
+    // the id bound rejects it like any other over-long name.
+    ['over-long ruleId digit run', [validRule({ ruleId: 'columns[' + '9'.repeat(300) + '].min' })]],
+  ]
+  it.each(ruleRejections)('rejects a malformed or non-compiler rule set (%s)', (_label, rules) => {
+    expect(parseValidationPlan(validPlan({ rules }))).toBeNull()
   })
 })
 
@@ -295,30 +277,23 @@ describe('assertValidationPlanRelationBinding (executor-side semantic gate)', ()
 
   // ---- m5-2 fix round: belt 1, the tightened static gate --------------------
 
-  it("rejects the reviewer's canary probe without a relation occurrence (pre-execution)", () => {
-    const canary = validPlan({
-      rules: [validRule({ ruleId: 'hostile', sql: 'CREATE TABLE review_injected AS SELECT 1' })],
-    })
-    expect(() => assertValidationPlanRelationBinding(canary, [])).toThrow(
-      /'hostile' is not a single compiler-shaped SELECT query/,
-    )
-  })
-
-  it('rejects the canary probe wearing a compiler-shaped relation occurrence', () => {
-    // A CTAS whose one relation occurrence sits in the compiler's exact FROM
-    // position — the shape the original gate alone could not distinguish.
-    const canary = validPlan({
-      rules: [
-        validRule({
-          ruleId: 'hostile',
-          sql: 'CREATE TABLE review_injected AS SELECT * FROM "assay_conf_validate_src" AS "src"',
-        }),
-      ],
-    })
-    expect(() => assertValidationPlanRelationBinding(canary, [])).toThrow(
-      /'hostile' is not a single compiler-shaped SELECT query/,
-    )
-  })
+  it.each([
+    ['without a relation occurrence', 'CREATE TABLE review_injected AS SELECT 1'],
+    [
+      'wearing a compiler-shaped relation occurrence',
+      // A CTAS whose one relation occurrence sits in the compiler's exact FROM
+      // position — the shape the original gate alone could not distinguish.
+      'CREATE TABLE review_injected AS SELECT * FROM "assay_conf_validate_src" AS "src"',
+    ],
+  ] as ReadonlyArray<readonly [string, string]>)(
+    "rejects the reviewer's canary probe %s (pre-execution)",
+    (_label, sql) => {
+      const canary = validPlan({ rules: [validRule({ ruleId: 'hostile', sql })] })
+      expect(() => assertValidationPlanRelationBinding(canary, [])).toThrow(
+        /'hostile' is not a single compiler-shaped SELECT query/,
+      )
+    },
+  )
 
   it('rejects multi-statement SQL in a rule and in the summary', () => {
     const multi = validPlan({

@@ -14,7 +14,7 @@ import { describe, expect, it } from 'vitest'
 import { createBrowserFileSourceBehaviorSubject } from './behavior-subject'
 
 describe('BrowserFileSource — data-source behavior suite (Node unit)', () => {
-  it('passes every scenario of the shared suite', async () => {
+  it('passes every scenario of the shared suite and locks the m1-3/m1-4 semantics', async () => {
     const report = await runDataSourceBehaviorScenarios(createBrowserFileSourceBehaviorSubject())
     expect(report.subject).toBe('browser-file-source')
     expect(report.results.map((result) => result.name)).toEqual([
@@ -25,10 +25,7 @@ describe('BrowserFileSource — data-source behavior suite (Node unit)', () => {
       expect(result.detail).toBe('passed')
       expect(Object.keys(result.facts).length).toBeGreaterThan(0)
     }
-  })
 
-  it('locks the m1-3/m1-4 semantics as scenario evidence', async () => {
-    const report = await runDataSourceBehaviorScenarios(createBrowserFileSourceBehaviorSubject())
     const byName = new Map(report.results.map((result) => [result.name, result.facts]))
 
     // m1-4 one-shot seam: the handle is resolved exactly once and shared.

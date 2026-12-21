@@ -50,23 +50,28 @@ describe('create-only export writer', () => {
     await writer.cleanup()
     expect(await readFile(target, 'utf8')).toBe('replacement')
   })
-  it('refuses a source alias', async () => {
-    const dir = await tempDir()
-    const target = join(dir, 'source.csv')
-    await writeFile(target, 'source')
-    await expect(createOnlyWriter(target, [target])).rejects.toThrow('destination-refused')
-    expect(await readFile(target, 'utf8')).toBe('source')
-  })
-  it('refuses a source alias spelled through a different path, source unchanged', async () => {
-    const dir = await tempDir()
-    const source = join(dir, 'source.csv')
-    await writeFile(source, 'source')
-    await mkdir(join(dir, 'nested'))
-    // `nested/..` canonicalizes back to `dir`, so this IS the source path.
-    const spelled = join(dir, 'nested', '..', 'source.csv')
-    await expect(createOnlyWriter(spelled, [source])).rejects.toThrow('destination-refused')
-    expect(await readFile(source, 'utf8')).toBe('source')
-  })
+  const aliasCases: readonly [string, (dir: string, source: string) => string, boolean][] = [
+    ['the exact source path', (_dir, source) => source, false],
+    [
+      'a different spelling canonicalizing to the source',
+      (dir) => join(dir, 'nested', '..', 'source.csv'),
+      true,
+    ],
+  ]
+  it.each(aliasCases)(
+    'refuses a source alias spelled as %s, source unchanged',
+    async (_label, aliasOf, needsNested) => {
+      const dir = await tempDir()
+      const source = join(dir, 'source.csv')
+      await writeFile(source, 'source')
+      if (needsNested) await mkdir(join(dir, 'nested'))
+      // `nested/..` canonicalizes back to `dir`, so that spelling IS the
+      // source path.
+      const destination = aliasOf(dir, source)
+      await expect(createOnlyWriter(destination, [source])).rejects.toThrow('destination-refused')
+      expect(await readFile(source, 'utf8')).toBe('source')
+    },
+  )
   it('delivers the written bytes and keeps them through repeated cleanup', async () => {
     const dir = await tempDir()
     const target = join(dir, 'delivered.csv')
@@ -222,38 +227,22 @@ describe('create-only export writer — acquisition and cleanup fault injection'
     await expect(readFile(target)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
-  it('still closes and decides cleanup when the first identity lstat fails', async () => {
+  it.each([
+    ['first identity lstat', 1],
+    ['final post-close lstat', 2],
+  ] as const)('still closes and decides cleanup when the %s fails', async (_label, failAt) => {
     const dir = await tempDir()
-    const target = join(dir, 'lstat-first-failed.csv')
+    const target = join(dir, `lstat-${String(failAt)}-failed.csv`)
     let seen = 0
     const { fs, calls } = probeFs({
       lstat: async (path) => {
         seen += 1
-        if (seen === 1) throw new Error('lstat-failed')
+        if (seen === failAt) throw new Error('lstat-failed')
         return await lstat(path)
       },
     })
     const writer = await createOnlyWriterWithFs(fs, target)
     await writer.write(Uint8Array.from([4]))
-    await expect(writer.close()).rejects.toThrow('lstat-failed')
-    expect(calls.close).toBe(1)
-    expect(calls.unlink).toBe(1)
-    await expect(readFile(target)).rejects.toMatchObject({ code: 'ENOENT' })
-  })
-
-  it('still removes only its own file when the final post-close lstat fails', async () => {
-    const dir = await tempDir()
-    const target = join(dir, 'lstat-final-failed.csv')
-    let seen = 0
-    const { fs, calls } = probeFs({
-      lstat: async (path) => {
-        seen += 1
-        if (seen === 2) throw new Error('lstat-failed')
-        return await lstat(path)
-      },
-    })
-    const writer = await createOnlyWriterWithFs(fs, target)
-    await writer.write(Uint8Array.from([5]))
     await expect(writer.close()).rejects.toThrow('lstat-failed')
     expect(calls.close).toBe(1)
     expect(calls.unlink).toBe(1)

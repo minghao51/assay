@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import { detectFileSystemCapabilities } from './capabilities'
 
 /** Scope shaped like a Chromium global (both APIs present as functions). */
@@ -13,53 +13,56 @@ const chromiumLikeScope = {
 const nodeLikeScope = {}
 
 describe('detectFileSystemCapabilities', () => {
-  test('detects both APIs on a Chromium-like scope', () => {
-    expect(detectFileSystemCapabilities(chromiumLikeScope)).toEqual({
-      filePicker: true,
-      dataTransferHandle: true,
-    })
-  })
-
-  test('reports no capabilities for a Node-like scope', () => {
-    expect(detectFileSystemCapabilities(nodeLikeScope)).toEqual({
-      filePicker: false,
-      dataTransferHandle: false,
-    })
-  })
-
-  test('treats the APIs independently (Firefox/older-Chromium mixes)', () => {
-    // showOpenFilePicker without getAsFileSystemHandle (e.g. Firefox with a
-    // hypothetical picker shim, or older Chromium).
-    expect(detectFileSystemCapabilities({ showOpenFilePicker: () => {} })).toEqual({
-      filePicker: true,
-      dataTransferHandle: false,
-    })
-
-    // DataTransferItem present but without the handle method (older Firefox).
-    expect(
-      detectFileSystemCapabilities({
-        DataTransferItem: { prototype: {} },
-      }),
-    ).toEqual({ filePicker: false, dataTransferHandle: false })
-  })
-
-  test('requires the members to be functions, not just present', () => {
-    expect(
-      detectFileSystemCapabilities({
+  test.each([
+    {
+      name: 'Chromium-like scope has both APIs',
+      scope: chromiumLikeScope,
+      expected: { filePicker: true, dataTransferHandle: true },
+    },
+    {
+      name: 'Node-like scope has no capabilities',
+      scope: nodeLikeScope,
+      expected: { filePicker: false, dataTransferHandle: false },
+    },
+    {
+      name: 'picker without DataTransferItem.getAsFileSystemHandle',
+      scope: { showOpenFilePicker: () => {} },
+      expected: { filePicker: true, dataTransferHandle: false },
+    },
+    {
+      // DataTransferItem present but without the handle method (older Firefox).
+      name: 'DataTransferItem prototype without getAsFileSystemHandle',
+      scope: { DataTransferItem: { prototype: {} } },
+      expected: { filePicker: false, dataTransferHandle: false },
+    },
+    {
+      name: 'members must be functions, not just present',
+      scope: {
         showOpenFilePicker: 42,
         DataTransferItem: { prototype: { getAsFileSystemHandle: 'yes' } },
-      }),
-    ).toEqual({ filePicker: false, dataTransferHandle: false })
+      },
+      expected: { filePicker: false, dataTransferHandle: false },
+    },
+  ])('detects capabilities: $name', ({ scope, expected }) => {
+    expect(detectFileSystemCapabilities(scope)).toEqual(expected)
   })
 
-  test('defaults to globalThis (in Node: no capabilities)', () => {
-    // The Node test environment has neither API on globalThis; if this ever
-    // runs in Chromium via the harness, both are true — either way the
-    // detection must not throw and must agree with a manual probe.
-    const caps = detectFileSystemCapabilities()
-    expect(caps.filePicker).toBe(typeof globalThis.showOpenFilePicker === 'function')
-    expect(caps.dataTransferHandle).toBe(
-      typeof globalThis.DataTransferItem?.prototype.getAsFileSystemHandle === 'function',
-    )
+  test('defaults to globalThis (stubbed capability globals)', () => {
+    vi.stubGlobal('showOpenFilePicker', () => {})
+    vi.stubGlobal('DataTransferItem', { prototype: { getAsFileSystemHandle: () => {} } })
+    try {
+      expect(detectFileSystemCapabilities()).toEqual({
+        filePicker: true,
+        dataTransferHandle: true,
+      })
+      vi.stubGlobal('showOpenFilePicker', 42)
+      vi.stubGlobal('DataTransferItem', { prototype: {} })
+      expect(detectFileSystemCapabilities()).toEqual({
+        filePicker: false,
+        dataTransferHandle: false,
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

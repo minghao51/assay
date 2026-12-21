@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync } from 'node:fs'
+import { existsSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { expect, test, type Page } from './support/fixture'
@@ -46,6 +46,10 @@ interface ExternalPair {
 }
 
 const DUCKDB_CLI = process.env['DUCKDB'] ?? '/tmp/duckdb'
+// Same skip-when-absent guard as packages/engine-duckdb/src/row-diff-agreement.test.ts:
+// the CLI is pinned by ADR 0038; skip only when the binary is absent.
+const hasDuckDbCli = existsSync(DUCKDB_CLI)
+test.skip(!hasDuckDbCli, `DuckDB CLI not found at ${DUCKDB_CLI} (set DUCKDB=/path/to/duckdb)`)
 
 /**
  * The DOUBLE values both sides carry unchanged. `huge` repeats 5e307 so its
@@ -108,6 +112,9 @@ async function stageComparison(page: Page, bPath: string): Promise<void> {
   await page.getByTestId('diff-open-comparison').click()
   const chooser = await chooserPromise
   await chooser.setFiles(bPath)
+  // A (re)stage clears any previous diff result before the new comparison
+  // settles, so a stale verdict cannot mask an unfinished restage.
+  await expect(page.getByTestId('diff-verdict')).toHaveCount(0)
   await expect(page.getByTestId('diff-comparison-info')).toBeVisible({ timeout: 20_000 })
 }
 
@@ -126,7 +133,7 @@ test.beforeEach(async ({ page }) => {
   })
 })
 
-test('external-writer DOUBLE columns agree with themselves (row-level: no differences)', async ({
+test('external-writer DOUBLE columns agree with themselves and only a VARCHAR edit appears changed', async ({
   page,
 }) => {
   test.setTimeout(240_000)
@@ -134,21 +141,17 @@ test('external-writer DOUBLE columns agree with themselves (row-level: no differ
   // rd-3b: the comparison controls live in Compare, a Check section.
   await openFixture(page, pair.aPath, { assertFileNameHidden: true, task: 'check' })
   await expect(page.getByTestId('grid-total-rows')).toHaveText('4')
+
+  // 1. Self-agreement: same DOUBLE values (0.1, -0.0/0.0, denormals,
+  //    π-precision, near-DBL_MAX) in an identical copy report no differences.
   await stageComparison(page, pair.identicalCopyPath)
   await page.getByTestId('diff-run').click()
   await expect(page.getByTestId('diff-verdict')).toContainText(
     'No differences: schema, profile, and row-level comparison (keys: id) all agree',
   )
-})
 
-test('external-writer DOUBLE columns never appear changed when only a VARCHAR cell differs', async ({
-  page,
-}) => {
-  test.setTimeout(240_000)
-  const pair = writeExternalParquetPair()
-  // rd-3b: the comparison controls live in Compare, a Check section.
-  await openFixture(page, pair.aPath, { assertFileNameHidden: true, task: 'check' })
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('4')
+  // 2. Non-DOUBLE edit: only one VARCHAR cell differs, so the changed sample
+  //    names exactly `label` and never a DOUBLE column.
   await stageComparison(page, pair.bPath)
   await page.getByTestId('diff-run').click()
   await expect(page.getByTestId('diff-verdict')).toContainText(

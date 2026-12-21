@@ -11,17 +11,19 @@ import { sanitizePipelineText } from './sanitize.js'
  * backslash) passes through verbatim.
  */
 describe('sanitizePipelineText (shared home)', () => {
-  it('escapes EVERY C0 control character as lowercase 4-hex \\uXXXX', () => {
-    for (let code = 0x00; code <= 0x1f; code++) {
-      const char = String.fromCodePoint(code)
-      expect(sanitizePipelineText(char)).toBe(`\\u${code.toString(16).padStart(4, '0')}`)
-    }
-  })
-
-  it('escapes EVERY C1 control character in U+007F–U+009F', () => {
-    for (let code = 0x7f; code <= 0x9f; code++) {
-      const char = String.fromCodePoint(code)
-      expect(sanitizePipelineText(char)).toBe(`\\u${code.toString(16).padStart(4, '0')}`)
+  it('escapes EVERY C0 and C1 control character as lowercase 4-hex \\uXXXX', () => {
+    // U+000F → \u000f (not \uf, not \u000F); the same four-lowercase-hex
+    // spelling is pinned across both control ranges.
+    for (const [from, to] of [
+      [0x00, 0x1f],
+      [0x7f, 0x9f],
+    ] as const) {
+      for (let code = from; code <= to; code++) {
+        const char = String.fromCodePoint(code)
+        expect(sanitizePipelineText(char), code.toString(16)).toBe(
+          `\\u${code.toString(16).padStart(4, '0')}`,
+        )
+      }
     }
   })
 
@@ -45,11 +47,5 @@ describe('sanitizePipelineText (shared home)', () => {
     expect(sanitizePipelineText('\u001b[31mred\u0000\t\u009f')).toBe(
       '\\u001b[31mred\\u0000\\u0009\\u009f',
     )
-  })
-
-  it('pads the hex to exactly four lowercase digits', () => {
-    // U+000F → \u000f (not \uf, not \u000F).
-    expect(sanitizePipelineText('\u000f')).toBe('\\u000f')
-    expect(sanitizePipelineText('\u007f')).toBe('\\u007f')
   })
 })

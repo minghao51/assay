@@ -60,42 +60,35 @@ describe('parseRowDiffPlan (m6-2 wire boundary)', () => {
     expect(parsed).toEqual(plan)
     expect(parsed).not.toBe(plan)
     expect(parsed?.keys).not.toBe(plan.keys)
-  })
-
-  it('rejects non-objects, wrong discriminators, and the wrong version', () => {
-    expect(parseRowDiffPlan(null)).toBeNull()
-    expect(parseRowDiffPlan('plan')).toBeNull()
-    expect(parseRowDiffPlan({ ...compiledPlan(), planKind: 'assay-row-diff-plan-v2' })).toBeNull()
-    expect(parseRowDiffPlan({ ...compiledPlan(), planVersion: 2 })).toBeNull()
-  })
-
-  it('rejects malformed relation names (empty, NUL, non-string)', () => {
-    expect(parseRowDiffPlan({ ...compiledPlan(), relationA: '' })).toBeNull()
-    expect(parseRowDiffPlan({ ...compiledPlan(), relationB: 'x\u0000y' })).toBeNull()
-    expect(parseRowDiffPlan({ ...compiledPlan(), relationA: 9 })).toBeNull()
-  })
-
-  it('rejects an empty key set, duplicate keys, and case-insensitive duplicates', () => {
-    expect(parseRowDiffPlan({ ...compiledPlan(), keys: [] })).toBeNull()
-    expect(parseRowDiffPlan({ ...compiledPlan(), keys: ['id', 'id'] })).toBeNull()
-    expect(parseRowDiffPlan({ ...compiledPlan(), keys: ['id', 'ID'] })).toBeNull()
-    expect(parseRowDiffPlan({ ...compiledPlan(), keys: [''] })).toBeNull()
-  })
-
-  it('accepts an empty shared-column list (the keys-only plan) and rejects non-strings', () => {
-    expect(parseRowDiffPlan({ ...compiledPlan(), sharedColumns: [] })).not.toBeNull()
-    expect(parseRowDiffPlan({ ...compiledPlan(), sharedColumns: [7] })).toBeNull()
-  })
-
-  it('rejects sampleLimit below 1 or non-integer (the empty-result convention)', () => {
-    expect(parseRowDiffPlan({ ...compiledPlan(), sampleLimit: 0 })).toBeNull()
-    expect(parseRowDiffPlan({ ...compiledPlan(), sampleLimit: 1.5 })).toBeNull()
+    // Boundary accepts: the keys-only empty shared-column list, the
+    // sampleLimit floor, and an over-max K (the executor clamps it, never
+    // refuses).
+    expect(parseRowDiffPlan({ ...plan, sharedColumns: [] })).not.toBeNull()
     expect(parseRowDiffPlan({ ...compiledPlan({ sampleLimit: 1 }) })).not.toBeNull()
-    // An over-max K parses (the executor clamps it, never refuses).
-    expect(
-      parseRowDiffPlan({ ...compiledPlan(), sampleLimit: ROW_DIFF_SAMPLE_HARD_MAX + 1 }),
-    ).not.toBeNull()
+    expect(parseRowDiffPlan({ ...plan, sampleLimit: ROW_DIFF_SAMPLE_HARD_MAX + 1 })).not.toBeNull()
   })
+
+  it.each([
+    ['non-object null', () => null],
+    ['non-object string', () => 'plan'],
+    ['wrong planKind', () => ({ ...compiledPlan(), planKind: 'assay-row-diff-plan-v2' })],
+    ['wrong planVersion', () => ({ ...compiledPlan(), planVersion: 2 })],
+    ['empty relationA', () => ({ ...compiledPlan(), relationA: '' })],
+    ['NUL in relationB', () => ({ ...compiledPlan(), relationB: 'x\u0000y' })],
+    ['non-string relationA', () => ({ ...compiledPlan(), relationA: 9 })],
+    ['empty keys list', () => ({ ...compiledPlan(), keys: [] })],
+    ['duplicate keys', () => ({ ...compiledPlan(), keys: ['id', 'id'] })],
+    ['case-insensitive duplicate keys', () => ({ ...compiledPlan(), keys: ['id', 'ID'] })],
+    ['empty key name', () => ({ ...compiledPlan(), keys: [''] })],
+    ['non-string sharedColumns entry', () => ({ ...compiledPlan(), sharedColumns: [7] })],
+    ['sampleLimit 0', () => ({ ...compiledPlan(), sampleLimit: 0 })],
+    ['sampleLimit 1.5', () => ({ ...compiledPlan(), sampleLimit: 1.5 })],
+  ] as ReadonlyArray<readonly [string, () => unknown]>)(
+    'rejects a malformed plan (%s)',
+    (_label, makePlan) => {
+      expect(parseRowDiffPlan(makePlan())).toBeNull()
+    },
+  )
 })
 
 describe('assertRowDiffPlanBinding (m6-2 belt 1)', () => {
@@ -291,18 +284,16 @@ describe('assertRowDiffPlanBinding (m6-2 belt 1)', () => {
     ).toThrow(/changed query is missing its reserved result columns/)
   })
 
-  it('refuses an escape-string and a dollar-quoted aspect query', () => {
-    const plan = compiledPlan()
-    expect(() =>
-      assertRowDiffPlanBinding(
-        { ...plan, addedSql: 'SELECT E\'\\n\' AS "assay_side"' },
-        REGISTERED,
-      ),
-    ).toThrow()
-    expect(() =>
-      assertRowDiffPlanBinding({ ...plan, addedSql: 'SELECT $$x$$ AS "assay_side"' }, REGISTERED),
-    ).toThrow()
-  })
+  it.each([
+    ['escape-string', 'SELECT E\'\\n\' AS "assay_side"'],
+    ['dollar-quoted', 'SELECT $$x$$ AS "assay_side"'],
+  ] as ReadonlyArray<readonly [string, string]>)(
+    'refuses a %s aspect query',
+    (_label, addedSql) => {
+      const plan = compiledPlan()
+      expect(() => assertRowDiffPlanBinding({ ...plan, addedSql }, REGISTERED)).toThrow()
+    },
+  )
 
   // ---- q-12 / AR-E7: the reserved-column check is identifier-aware --------
 

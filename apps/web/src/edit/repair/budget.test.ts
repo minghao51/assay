@@ -19,32 +19,85 @@ import {
  * interrupt claim anywhere.
  */
 
-describe('projectedRepairCellWork — rows × pairs', () => {
-  it('multiplies and stays exact at the envelope corner', () => {
-    expect(projectedRepairCellWork(5, 2)).toBe(10)
-    expect(projectedRepairCellWork(2_000_000, 500)).toBe(1_000_000_000)
-    expect(REPAIR_EXPORT_CELL_WORK_ENVELOPE).toBe(MAX_REPAIR_EXPORT_CELL_WORK)
-    expect(MAX_REPAIR_EXPORT_CELL_WORK).toBe(1_000_000_000)
+describe('repairBudgetRefusalFor — the pre-apply refusal', () => {
+  const rows: readonly {
+    readonly name: string
+    readonly baseRows: number
+    readonly prefixPairs: number
+    readonly planPairs: number
+    readonly work: number
+    readonly refused: boolean
+  }[] = [
+    {
+      name: 'multiplies and is silent at or under the envelope',
+      baseRows: 5,
+      prefixPairs: 0,
+      planPairs: 2,
+      work: 10,
+      refused: false,
+    },
+    {
+      name: 'is silent for a small plan',
+      baseRows: 1000,
+      prefixPairs: 0,
+      planPairs: 1,
+      work: 1000,
+      refused: false,
+    },
+    {
+      // Exactly at the envelope is allowed: the engine refuses only ABOVE it.
+      name: 'allows exactly the envelope corner',
+      baseRows: 2_000_000,
+      prefixPairs: 0,
+      planPairs: 500,
+      work: 1_000_000_000,
+      refused: false,
+    },
+    {
+      name: 'refuses one row above the envelope',
+      baseRows: 2_000_001,
+      prefixPairs: 0,
+      planPairs: 500,
+      work: 1_000_000_500,
+      refused: true,
+    },
+    {
+      // 2M rows: 400 existing pairs + 400 new pairs = 1.6e9, over the envelope —
+      // a projection that counted only the new plan (8e8) would have passed.
+      name: 'refuses above it, counting the whole prefix and not only the new plan',
+      baseRows: 2_000_000,
+      prefixPairs: 400,
+      planPairs: 400,
+      work: 1_600_000_000,
+      refused: true,
+    },
+    {
+      name: 'is silent when the whole prefix and the plan fit',
+      baseRows: 2_000_000,
+      prefixPairs: 200,
+      planPairs: 300,
+      work: 1_000_000_000,
+      refused: false,
+    },
+  ]
+
+  it.each(rows)('$name', (row) => {
+    const totalPairs = row.prefixPairs + row.planPairs
+    expect(projectedRepairCellWork(row.baseRows, totalPairs), row.name).toBe(row.work)
+    const refusal = repairBudgetRefusalFor(row.baseRows, row.prefixPairs, row.planPairs)
+    if (row.refused) {
+      expect(refusal, row.name).not.toBeNull()
+    } else {
+      expect(refusal, row.name).toBeNull()
+    }
   })
 })
 
-describe('repairBudgetRefusalFor — the pre-apply refusal', () => {
-  it('is silent at or under the envelope', () => {
-    expect(repairBudgetRefusalFor(5, 0, 2)).toBeNull()
-    expect(repairBudgetRefusalFor(1000, 0, 1)).toBeNull()
-    // Exactly at the envelope is allowed: the engine refuses only ABOVE it.
-    expect(repairBudgetRefusalFor(2_000_000, 0, 500)).toBeNull()
-  })
+describe('repairBudgetRefusalFor — the sentence and the engine agreement', () => {
+  it('states the projection, the envelope and the remedy — and agrees with the engine refusal', () => {
+    expect(REPAIR_EXPORT_CELL_WORK_ENVELOPE).toBe(MAX_REPAIR_EXPORT_CELL_WORK)
+    expect(MAX_REPAIR_EXPORT_CELL_WORK).toBe(1_000_000_000)
 
-  it('refuses above it, counting the whole prefix and not only the new plan', () => {
-    expect(repairBudgetRefusalFor(2_000_001, 0, 500)).not.toBeNull()
-    // 2M rows: 400 existing pairs + 400 new pairs = 1.6e9, over the envelope —
-    // a projection that counted only the new plan (8e8) would have passed.
-    expect(repairBudgetRefusalFor(2_000_000, 400, 400)).not.toBeNull()
-    expect(repairBudgetRefusalFor(2_000_000, 200, 300)).toBeNull()
-  })
-
-  it('states the projection, the envelope and the remedy — and claims no interrupt', () => {
     const message = repairBudgetRefusalFor(2_000_000, 400, 400)
     expect(message).toBe(
       'This plan would cost 2000000 rows × 800 mapping pairs = 1,600,000,000 cell rewrites, ' +
@@ -57,19 +110,17 @@ describe('repairBudgetRefusalFor — the pre-apply refusal', () => {
     }
     // The numbers are configuration, never dataset content.
     expect(message).not.toMatch(/Singapore|Connah/)
-  })
 
-  it('agrees with the engine’s own published refusal on the remedy and the bound', () => {
-    const message = repairBudgetRefusalFor(2_000_000, 0, 800) ?? ''
+    const vendorMessage = repairBudgetRefusalFor(2_000_000, 0, 800) ?? ''
     const engine = new OverlayRepairExportBudgetError().message
     // Same envelope number, rendered the same way.
     expect(engine).toContain('1,000,000,000')
-    expect(message).toContain('1,000,000,000')
+    expect(vendorMessage).toContain('1,000,000,000')
     // Same remedy clause, so a user is never told two different things.
     expect(engine).toContain('export the edits to a new file and re-open it')
-    expect(message).toContain('export the edits to a new file and re-open it')
+    expect(vendorMessage).toContain('export the edits to a new file and re-open it')
     // …and the same "not an interrupt" posture: the engine calls it a budget.
     expect(engine).toContain('exceeds the published budget')
-    expect(message).toContain('over the published envelope')
+    expect(vendorMessage).toContain('over the published envelope')
   })
 })

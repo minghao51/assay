@@ -3,7 +3,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WorkbenchSection } from './WorkbenchSection'
-import { WORKBENCH_SECTION_PURPOSES } from './tasks'
 
 /**
  * D02a: the section-shell contract asserted directly on the extracted
@@ -13,52 +12,56 @@ import { WORKBENCH_SECTION_PURPOSES } from './tasks'
  * only cover what App cannot reach because it never calls the component that
  * way — an `inner`-disclosure section being handed a summary — plus the
  * mounted-while-collapsed rule that makes the persistent grid possible
- * (ADR 0044). No render-count or engine seam is involved: this component has
- * no hooks and no engine/session access.
+ * (ADR 0044). The managed open/collapsed shapes share one named table: the
+ * accessible name, purpose description, mounted body and `hidden` state are
+ * checked for each open state. No render-count or engine seam is involved:
+ * this component has no hooks and no engine/session access.
  */
 
 afterEach(cleanup)
 
-describe('WorkbenchSection', () => {
-  it('managed + open: one toggle, aria-expanded true, purpose as description, body visible', () => {
-    render(
-      <WorkbenchSection id="history" open onToggle={() => undefined}>
-        <p>body</p>
-      </WorkbenchSection>,
-    )
-    const section = document.getElementById('section-history')
-    expect(section).not.toBeNull()
-    expect(section?.getAttribute('data-section')).toBe('history')
-    expect(section?.getAttribute('data-task')).toBe('change')
-    const toggle = screen.getByTestId('section-toggle-history')
-    expect(toggle.getAttribute('aria-expanded')).toBe('true')
-    // The accessible name stays `Expand/Collapse <Title>`; the purpose line is
-    // the DESCRIPTION (ug-13/R-14), never part of the name.
-    expect(toggle.getAttribute('aria-label')).toBe('Collapse History')
-    expect(toggle.getAttribute('aria-controls')).toBe('section-history-content')
-    expect(toggle.getAttribute('aria-describedby')).toBe('section-history-purpose')
-    expect(screen.getByTestId('section-purpose-history').textContent).toBe(
-      WORKBENCH_SECTION_PURPOSES.history,
-    )
-    expect(document.getElementById('section-history-content')?.hasAttribute('hidden')).toBe(false)
-    expect(screen.getByText('body')).not.toBeNull()
-  })
+const MANAGED_ROWS: readonly {
+  readonly name: string
+  readonly open: boolean
+  readonly expanded: 'true' | 'false'
+  readonly label: string
+  readonly hidden: boolean
+}[] = [
+  { name: 'open', open: true, expanded: 'true', label: 'Collapse History', hidden: false },
+  { name: 'collapsed', open: false, expanded: 'false', label: 'Expand History', hidden: true },
+]
 
-  it('managed + collapsed: body stays MOUNTED and hidden, toggle asks to expand', () => {
-    render(
-      <WorkbenchSection id="history" open={false} onToggle={() => undefined}>
-        <p>body</p>
-      </WorkbenchSection>,
-    )
-    const toggle = screen.getByTestId('section-toggle-history')
-    expect(toggle.getAttribute('aria-expanded')).toBe('false')
-    expect(toggle.getAttribute('aria-label')).toBe('Expand History')
-    const content = document.getElementById('section-history-content')
-    expect(content?.hasAttribute('hidden')).toBe(true)
-    // Mounted, not unmounted: the grid/panel keeps its fetch and local state
-    // (the ADR 0044 persistent-grid / ADR 0022 rendering-position rule).
-    expect(content?.querySelector('p')?.textContent).toBe('body')
-  })
+describe('WorkbenchSection', () => {
+  it.each(MANAGED_ROWS)(
+    'managed + $name: one toggle, aria-expanded $expanded, purpose as description, body mounted',
+    ({ open, expanded, label, hidden }) => {
+      render(
+        <WorkbenchSection id="history" open={open} onToggle={() => undefined}>
+          <p>body</p>
+        </WorkbenchSection>,
+      )
+      const section = document.getElementById('section-history')
+      expect(section).not.toBeNull()
+      expect(section?.getAttribute('data-section')).toBe('history')
+      expect(section?.getAttribute('data-task')).toBe('change')
+      const toggle = screen.getByTestId('section-toggle-history')
+      expect(toggle.getAttribute('aria-expanded')).toBe(expanded)
+      // The accessible name stays `Expand/Collapse <Title>`; the purpose line is
+      // the DESCRIPTION (ug-13/R-14), never part of the name.
+      expect(toggle.getAttribute('aria-label')).toBe(label)
+      expect(toggle.getAttribute('aria-controls')).toBe('section-history-content')
+      expect(toggle.getAttribute('aria-describedby')).toBe('section-history-purpose')
+      expect(screen.getByTestId('section-purpose-history').textContent).toBe(
+        'Review and undo staged edits',
+      )
+      const content = document.getElementById('section-history-content')
+      expect(content?.hasAttribute('hidden')).toBe(hidden)
+      // Mounted, not unmounted: the grid/panel keeps its fetch and local state
+      // (the ADR 0044 persistent-grid / ADR 0022 rendering-position rule).
+      expect(content?.querySelector('p')?.textContent).toBe('body')
+      expect(screen.getByText('body')).not.toBeNull()
+    },
+  )
 
   it('managed: the summary is a SECOND description while it exists and nothing at null', () => {
     const { rerender } = render(
@@ -95,7 +98,7 @@ describe('WorkbenchSection', () => {
     const purpose = screen.getByTestId('section-purpose-schema')
     expect(purpose.tagName).toBe('P')
     expect(purpose.id).toBe('section-schema-purpose')
-    expect(purpose.textContent).toBe(WORKBENCH_SECTION_PURPOSES.schema)
+    expect(purpose.textContent).toBe('Fields and types')
     expect(screen.queryByTestId('section-summary-schema')).toBeNull()
   })
 

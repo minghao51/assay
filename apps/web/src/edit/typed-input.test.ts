@@ -2,160 +2,258 @@
 
 import { describe, expect, it } from 'vitest'
 import { parseDuckDbType } from '../schema/parseType'
-import { cellEditDraft, cellEditorKind, validateCellInput } from './typed-input'
+import {
+  cellEditDraft,
+  cellEditorKind,
+  type CellEditorKind,
+  validateCellInput,
+} from './typed-input'
 
 const type = (raw: string) => parseDuckDbType(raw)
 
 describe('cellEditorKind — total classification from the parsed type', () => {
-  it('classifies numeric types (wide and safe, aliases included)', () => {
-    expect(cellEditorKind(type('BIGINT'))).toBe('number')
-    expect(cellEditorKind(type('INTEGER'))).toBe('number')
-    expect(cellEditorKind(type('DOUBLE'))).toBe('number')
-    expect(cellEditorKind(type('DECIMAL(21,1)'))).toBe('number')
-  })
+  const rows: readonly {
+    readonly name: string
+    readonly raw: string
+    readonly expected: CellEditorKind
+  }[] = [
+    { name: 'BIGINT is numeric', raw: 'BIGINT', expected: 'number' },
+    { name: 'INTEGER is numeric', raw: 'INTEGER', expected: 'number' },
+    { name: 'DOUBLE is numeric', raw: 'DOUBLE', expected: 'number' },
+    { name: 'DECIMAL(21,1) is numeric', raw: 'DECIMAL(21,1)', expected: 'number' },
+    { name: 'BOOLEAN is boolean', raw: 'BOOLEAN', expected: 'boolean' },
+    { name: 'VARCHAR is text', raw: 'VARCHAR', expected: 'text' },
+    { name: 'TEXT is text', raw: 'TEXT', expected: 'text' },
+    { name: 'DATE is temporal', raw: 'DATE', expected: 'temporal' },
+    {
+      name: 'TIMESTAMP WITH TIME ZONE is temporal',
+      raw: 'TIMESTAMP WITH TIME ZONE',
+      expected: 'temporal',
+    },
+    { name: 'STRUCT(a INTEGER) is unsupported', raw: 'STRUCT(a INTEGER)', expected: 'unsupported' },
+    { name: 'VARCHAR[] is unsupported', raw: 'VARCHAR[]', expected: 'unsupported' },
+    {
+      name: 'MAP(VARCHAR, INTEGER) is unsupported',
+      raw: 'MAP(VARCHAR, INTEGER)',
+      expected: 'unsupported',
+    },
+    { name: 'an unknown type degrades to text', raw: 'WEIRD_TYPE', expected: 'text' },
+  ]
 
-  it('classifies booleans, text, and temporal primitives', () => {
-    expect(cellEditorKind(type('BOOLEAN'))).toBe('boolean')
-    expect(cellEditorKind(type('VARCHAR'))).toBe('text')
-    expect(cellEditorKind(type('TEXT'))).toBe('text')
-    expect(cellEditorKind(type('DATE'))).toBe('temporal')
-    expect(cellEditorKind(type('TIMESTAMP WITH TIME ZONE'))).toBe('temporal')
-  })
-
-  it('classifies composite kinds as unsupported (read-only) and unknown as text', () => {
-    expect(cellEditorKind(type('STRUCT(a INTEGER)'))).toBe('unsupported')
-    expect(cellEditorKind(type('VARCHAR[]'))).toBe('unsupported')
-    expect(cellEditorKind(type('MAP(VARCHAR, INTEGER)'))).toBe('unsupported')
-    expect(cellEditorKind(type('WEIRD_TYPE'))).toBe('text')
+  it.each(rows)('$name', ({ raw, expected }) => {
+    expect(cellEditorKind(type(raw))).toBe(expected)
   })
 })
 
 describe('validateCellInput — numeric constraints', () => {
-  it('accepts safe numeric text as a JS number', () => {
-    expect(validateCellInput(type('INTEGER'), '42')).toEqual({
-      ok: true,
-      value: { kind: 'number', value: 42 },
-    })
-    expect(validateCellInput(type('DOUBLE'), '-1.5e3')).toEqual({
-      ok: true,
-      value: { kind: 'number', value: -1500 },
-    })
-  })
+  type ValueExpectation =
+    | { readonly kind: 'number'; readonly value: number }
+    | { readonly kind: 'text'; readonly text: string }
+    | { readonly kind: 'boolean'; readonly value: boolean }
+    | { readonly kind: 'string'; readonly value: string }
 
-  it('keeps wide numeric types as engine-parseable text (no precision loss)', () => {
-    expect(validateCellInput(type('BIGINT'), '9007199254740993')).toEqual({
-      ok: true,
-      value: { kind: 'text', text: '9007199254740993' },
-    })
-    expect(validateCellInput(type('DECIMAL(38,2)'), '1.25')).toEqual({
-      ok: true,
-      value: { kind: 'text', text: '1.25' },
-    })
-  })
+  const rows: readonly {
+    readonly name: string
+    readonly raw: string
+    readonly input: string
+    readonly expected?: ValueExpectation
+    readonly rejection?: { readonly reasonContains?: string }
+  }[] = [
+    {
+      name: 'accepts a safe numeric INTEGER as a JS number',
+      raw: 'INTEGER',
+      input: '42',
+      expected: { kind: 'number', value: 42 },
+    },
+    {
+      name: 'accepts a safe numeric DOUBLE exponent as a JS number',
+      raw: 'DOUBLE',
+      input: '-1.5e3',
+      expected: { kind: 'number', value: -1500 },
+    },
+    {
+      name: 'keeps BIGINT as engine-parseable text (no precision loss)',
+      raw: 'BIGINT',
+      input: '9007199254740993',
+      expected: { kind: 'text', text: '9007199254740993' },
+    },
+    {
+      name: 'keeps DECIMAL as engine-parseable text (no precision loss)',
+      raw: 'DECIMAL(38,2)',
+      input: '1.25',
+      expected: { kind: 'text', text: '1.25' },
+    },
+    {
+      name: 'rejects non-numeric input with a readable reason',
+      raw: 'INTEGER',
+      input: 'abc',
+      rejection: { reasonContains: 'not a number' },
+    },
+    {
+      name: 'rejects empty numeric input with a readable reason',
+      raw: 'BIGINT',
+      input: '',
+      rejection: { reasonContains: 'NULL' },
+    },
+    {
+      name: 'rejects a number that overflows the double space',
+      raw: 'DOUBLE',
+      input: '1e400',
+      rejection: { reasonContains: 'too large' },
+    },
+    {
+      name: 'accepts a trimmed true boolean',
+      raw: 'BOOLEAN',
+      input: ' TRUE ',
+      expected: { kind: 'boolean', value: true },
+    },
+    {
+      name: 'accepts false',
+      raw: 'BOOLEAN',
+      input: 'false',
+      expected: { kind: 'boolean', value: false },
+    },
+    {
+      name: 'rejects a non-boolean word with a readable reason',
+      raw: 'BOOLEAN',
+      input: 'yes',
+      rejection: { reasonContains: 'true or false' },
+    },
+    {
+      name: 'passes a DATE value through as engine-parseable text',
+      raw: 'DATE',
+      input: '2026-01-02',
+      expected: { kind: 'text', text: '2026-01-02' },
+    },
+    { name: 'rejects an empty DATE value', raw: 'DATE', input: '   ', rejection: {} },
+    {
+      name: 'treats an empty string as a real empty string for textual columns',
+      raw: 'VARCHAR',
+      input: '',
+      expected: { kind: 'string', value: '' },
+    },
+    {
+      name: 'keeps textual input as a string',
+      raw: 'VARCHAR',
+      input: 'hello',
+      expected: { kind: 'string', value: 'hello' },
+    },
+    {
+      name: 'rejects an unsupported (nested) type with a readable reason',
+      raw: 'STRUCT(a INTEGER)',
+      input: 'x',
+      rejection: { reasonContains: 'Nested columns' },
+    },
+  ]
 
-  it('rejects non-numeric and empty input with a readable reason', () => {
-    const nonNumeric = validateCellInput(type('INTEGER'), 'abc')
-    expect(nonNumeric.ok).toBe(false)
-    if (!nonNumeric.ok) expect(nonNumeric.reason).toContain('not a number')
-    const empty = validateCellInput(type('BIGINT'), '')
-    expect(empty.ok).toBe(false)
-    if (!empty.ok) expect(empty.reason).toContain('NULL')
-  })
-
-  it('rejects a number that overflows the double space', () => {
-    const result = validateCellInput(type('DOUBLE'), '1e400')
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.reason).toContain('too large')
-  })
-})
-
-describe('validateCellInput — boolean, temporal, text', () => {
-  it('accepts true/false case-insensitively and rejects anything else', () => {
-    expect(validateCellInput(type('BOOLEAN'), ' TRUE ')).toEqual({
-      ok: true,
-      value: { kind: 'boolean', value: true },
-    })
-    expect(validateCellInput(type('BOOLEAN'), 'false')).toEqual({
-      ok: true,
-      value: { kind: 'boolean', value: false },
-    })
-    const rejected = validateCellInput(type('BOOLEAN'), 'yes')
-    expect(rejected.ok).toBe(false)
-    if (!rejected.ok) expect(rejected.reason).toContain('true or false')
-  })
-
-  it('passes temporal values through as engine-parseable text (engine owns the type space)', () => {
-    expect(validateCellInput(type('DATE'), '2026-01-02')).toEqual({
-      ok: true,
-      value: { kind: 'text', text: '2026-01-02' },
-    })
-    const empty = validateCellInput(type('DATE'), '   ')
-    expect(empty.ok).toBe(false)
-  })
-
-  it('treats an empty string as a real empty string for textual columns (never NULL)', () => {
-    expect(validateCellInput(type('VARCHAR'), '')).toEqual({
-      ok: true,
-      value: { kind: 'string', value: '' },
-    })
-    expect(validateCellInput(type('VARCHAR'), 'hello')).toEqual({
-      ok: true,
-      value: { kind: 'string', value: 'hello' },
-    })
-  })
-
-  it('rejects unsupported (nested) types with a readable reason', () => {
-    const result = validateCellInput(type('STRUCT(a INTEGER)'), 'x')
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.reason).toContain('Nested columns')
+  it.each(rows)('$name', (row) => {
+    const result = validateCellInput(type(row.raw), row.input)
+    if (row.expected !== undefined) {
+      expect(result, row.name).toEqual({ ok: true, value: row.expected })
+      return
+    }
+    expect(result.ok, row.name).toBe(false)
+    if (!result.ok && row.rejection?.reasonContains !== undefined) {
+      expect(result.reason, row.name).toContain(row.rejection.reasonContains)
+    }
   })
 })
 
 describe('cellEditDraft — the honest starting text of an editor', () => {
-  it('is empty for NULL and binary/nested values, ISO for dates, String otherwise', () => {
-    expect(cellEditDraft(null)).toBe('')
-    expect(cellEditDraft(undefined)).toBe('')
-    expect(cellEditDraft(new Uint8Array([1]))).toBe('')
-    expect(cellEditDraft({ a: 1 })).toBe('')
-    expect(cellEditDraft(new Date('2026-01-02T03:04:05.000Z'))).toBe('2026-01-02T03:04:05.000Z')
-    expect(cellEditDraft(123n)).toBe('123')
-    expect(cellEditDraft('x')).toBe('x')
-  })
-
   // m4-3 fix round: temporal cells arrive from the engine as epoch numbers
   // (DATE/TIMESTAMP ms, TIME µs). A raw epoch draft makes Enter-unchanged an
   // engine cast failure; the type-aware draft is human-readable and the
   // engine parses it under the column type (the domain `text` kind).
   const EPOCH_MS = 1735948800000 // 2025-01-04T00:00:00.000Z
 
-  it('formats DATE epoch-ms as YYYY-MM-DD (UTC)', () => {
-    expect(cellEditDraft(EPOCH_MS, type('DATE'))).toBe('2025-01-04')
-  })
-
-  it('formats TIMESTAMP epoch-ms as a UTC ISO-8601 instant, zoned or naive', () => {
-    expect(cellEditDraft(1735994096789, type('TIMESTAMP'))).toBe('2025-01-04T12:34:56.789Z')
-    expect(cellEditDraft(1735994096789, type('TIMESTAMP WITH TIME ZONE'))).toBe(
-      '2025-01-04T12:34:56.789Z',
-    )
-  })
-
-  it('formats TIME microseconds-since-midnight as HH:MM:SS[.ffffff]', () => {
-    expect(cellEditDraft(45296000000n, type('TIME'))).toBe('12:34:56')
-    expect(cellEditDraft(45296789000n, type('TIME'))).toBe('12:34:56.789000')
-  })
-
-  it('round-trips the temporal draft through validateCellInput as engine-parseable text', () => {
-    expect(validateCellInput(type('DATE'), cellEditDraft(EPOCH_MS, type('DATE')))).toEqual({
-      ok: true,
-      value: { kind: 'text', text: '2025-01-04' },
-    })
-  })
-
-  it('keeps the generic draft for non-temporal columns and unformattable temporal values', () => {
+  const rows: readonly {
+    readonly name: string
+    readonly value: unknown
+    readonly rawType?: string
+    readonly expected: string
+    readonly roundTrip?: { readonly raw: string; readonly value: string }
+  }[] = [
+    { name: 'renders NULL as empty', value: null, expected: '' },
+    { name: 'renders undefined as empty', value: undefined, expected: '' },
+    { name: 'renders binary as empty', value: new Uint8Array([1]), expected: '' },
+    { name: 'renders a nested value as empty', value: { a: 1 }, expected: '' },
+    {
+      name: 'renders a Date as its ISO string',
+      value: new Date('2026-01-02T03:04:05.000Z'),
+      expected: '2026-01-02T03:04:05.000Z',
+    },
+    { name: 'renders a bigint through String', value: 123n, expected: '123' },
+    { name: 'renders a string as itself', value: 'x', expected: 'x' },
+    {
+      name: 'formats DATE epoch-ms as YYYY-MM-DD (UTC)',
+      value: EPOCH_MS,
+      rawType: 'DATE',
+      expected: '2025-01-04',
+    },
+    {
+      name: 'formats TIMESTAMP epoch-ms as a UTC ISO-8601 instant',
+      value: 1735994096789,
+      rawType: 'TIMESTAMP',
+      expected: '2025-01-04T12:34:56.789Z',
+    },
+    {
+      name: 'formats TIMESTAMP WITH TIME ZONE epoch-ms as a UTC ISO-8601 instant',
+      value: 1735994096789,
+      rawType: 'TIMESTAMP WITH TIME ZONE',
+      expected: '2025-01-04T12:34:56.789Z',
+    },
+    {
+      name: 'formats TIME microseconds-since-midnight as HH:MM:SS',
+      value: 45296000000n,
+      rawType: 'TIME',
+      expected: '12:34:56',
+    },
+    {
+      name: 'formats TIME microseconds with fractional seconds',
+      value: 45296789000n,
+      rawType: 'TIME',
+      expected: '12:34:56.789000',
+    },
+    {
+      name: 'round-trips the temporal draft through validateCellInput as engine-parseable text',
+      value: EPOCH_MS,
+      rawType: 'DATE',
+      expected: '2025-01-04',
+      roundTrip: { raw: 'DATE', value: '2025-01-04' },
+    },
     // A temporal type with a non-temporal value falls back rather than lying.
-    expect(cellEditDraft(EPOCH_MS, type('BIGINT'))).toBe('1735948800000')
-    expect(cellEditDraft('already text', type('DATE'))).toBe('already text')
+    {
+      name: 'keeps the generic draft for a non-temporal column',
+      value: EPOCH_MS,
+      rawType: 'BIGINT',
+      expected: '1735948800000',
+    },
+    {
+      name: 'keeps the generic draft for a non-temporal DATE value',
+      value: 'already text',
+      rawType: 'DATE',
+      expected: 'already text',
+    },
     // Out of the representable Date range → generic String, never a fabricated date.
-    expect(cellEditDraft(1e21, type('DATE'))).toBe('1e+21')
+    {
+      name: 'keeps the generic draft for an unformattable DATE value',
+      value: 1e21,
+      rawType: 'DATE',
+      expected: '1e+21',
+    },
+  ]
+
+  it.each(rows)('$name', (row) => {
+    const draft = cellEditDraft(
+      row.value,
+      row.rawType === undefined ? undefined : type(row.rawType),
+    )
+    expect(draft, row.name).toBe(row.expected)
+    if (row.roundTrip !== undefined) {
+      expect(validateCellInput(type(row.roundTrip.raw), draft), row.name).toEqual({
+        ok: true,
+        value: { kind: 'text', text: row.roundTrip.value },
+      })
+    }
   })
 })

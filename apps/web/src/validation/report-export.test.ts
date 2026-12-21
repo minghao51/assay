@@ -157,21 +157,13 @@ const META = {
 }
 
 describe('report rows', () => {
-  it('projects the panel rows in severity order with anchor-free keys', () => {
+  it('projects the panel rows in report order with anchor-free keys', () => {
     const { report } = fixtureReport()
     const rows = buildReportExportRows(report)
-    expect(rows.map((row) => row.ruleId)).toEqual([
-      'columns[0].unique',
-      'columns[0].required',
-      'columns[1].allowed-values',
-      'columns[2].max',
-      'columns[0].type',
-      'columns[1].type',
-      'columns[2].type',
-      'dataset.min-rows',
-      'columns[1].required',
-    ])
-    const unique = rows[0]
+    // Severity ordering is owned by report-model.test.ts; the exporter must
+    // preserve the report's row order 1:1.
+    expect(rows.map((row) => row.ruleId)).toEqual(report.rows.map((row) => row.ruleId))
+    const unique = rows.find((row) => row.ruleId === 'columns[0].unique')
     expect(unique?.sampleRowKeys).toEqual(['base:0', 'base:5'])
     expect(unique?.sampleValues).toEqual([1001, 1001])
     expect(unique?.failCount).toBe(2)
@@ -242,15 +234,31 @@ describe('CSV report content', () => {
     const text = new TextDecoder().decode(
       buildReportCsv(buildReportExportRows(report), { ...META, stale: true }),
     )
-    expect(text).toContain(',false,true,')
-    expect(text).not.toContain(',false,false,')
+    const lines = text.trimEnd().split('\n')
+    const header = lines[0]!.split(',')
+    const validIndex = header.indexOf('valid')
+    const staleIndex = header.indexOf('stale')
+    expect(validIndex).toBeGreaterThanOrEqual(0)
+    expect(staleIndex).toBeGreaterThanOrEqual(0)
+    expect(lines).toHaveLength(10) // header + 9 rules
+    for (const line of lines.slice(1)) {
+      const cells = line.split(',')
+      expect(cells[validIndex]).toBe('false')
+      expect(cells[staleIndex]).toBe('true')
+    }
   })
 })
 
 describe('JSON report content', () => {
   it('carries the envelope and the SAME counts, with raw typed values', () => {
     const { report } = fixtureReport()
-    const text = new TextDecoder().decode(buildReportJson(buildReportExportRows(report), META))
+    const rows = buildReportExportRows(report)
+    const text = new TextDecoder().decode(buildReportJson(rows, META))
+    // One entry point dispatches both formats to the same bytes.
+    expect(new TextDecoder().decode(buildReportBytes('json', report, META))).toBe(text)
+    expect(new TextDecoder().decode(buildReportBytes('csv', report, META))).toBe(
+      new TextDecoder().decode(buildReportCsv(rows, META)),
+    )
     const payload = JSON.parse(text) as {
       report: string
       contract: { name: string; version: number }
@@ -278,14 +286,6 @@ describe('JSON report content', () => {
     expect(allowed?.failCount).toBe(1)
     expect(allowed?.failPercent).toBe(14)
     expect(text.endsWith('\n')).toBe(true)
-  })
-
-  it('builds both formats through one entry point', () => {
-    const { report } = fixtureReport()
-    const bytes = buildReportBytes('json', report, META)
-    expect(() => JSON.parse(new TextDecoder().decode(bytes))).not.toThrow()
-    const csv = new TextDecoder().decode(buildReportBytes('csv', report, META))
-    expect(csv.startsWith('rule_id,column,rule,')).toBe(true)
   })
 })
 
@@ -336,12 +336,13 @@ describe('destination + delivery (the m4-5 patterns)', () => {
 
   it('writes FSA bytes through the picked handle; download path delivers a Blob', async () => {
     const written: Uint8Array[] = []
+    const close = vi.fn(async () => undefined)
     const handle = {
       createWritable: async () => ({
         write: async (chunk: Uint8Array) => {
           written.push(chunk)
         },
-        close: async () => {},
+        close,
       }),
     }
     const strategy = await writeReportCopy(
@@ -350,14 +351,34 @@ describe('destination + delivery (the m4-5 patterns)', () => {
     )
     expect(strategy).toBe('file-system-access')
     expect(new TextDecoder().decode(written[0])).toBe('a,b\n1,2\n')
+    expect(close).toHaveBeenCalledTimes(1)
 
-    // The download path is browser-delivered; assert it produces the strategy
-    // without throwing under happy-dom (the anchor click is fire-and-forget).
-    const downloadStrategy = await writeReportCopy(
-      { via: 'download' },
-      { bytes: new TextEncoder().encode('{}\n'), format: 'json' },
-    )
-    expect(downloadStrategy).toBe('download')
+    // The download path hands a typed Blob to a hidden anchor and clicks it.
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:report')
+    const clicked: Array<{ href: string; download: string; rel: string }> = []
+    const anchorClick = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      clicked.push({ href: this.href, download: this.download, rel: this.rel })
+    })
+    try {
+      const downloadStrategy = await writeReportCopy(
+        { via: 'download' },
+        { bytes: new TextEncoder().encode('{}\n'), format: 'json' },
+      )
+      expect(downloadStrategy).toBe('download')
+      expect(createObjectURL).toHaveBeenCalledTimes(1)
+      const blob = createObjectURL.mock.calls[0]?.[0] as Blob
+      expect(blob.type).toBe('application/json')
+      expect(await blob.text()).toBe('{}\n')
+      expect(anchorClick).toHaveBeenCalledTimes(1)
+      expect(clicked).toEqual([
+        { href: 'blob:report', download: 'assay-validation-report.json', rel: 'noopener' },
+      ])
+    } finally {
+      createObjectURL.mockRestore()
+      anchorClick.mockRestore()
+    }
   })
 })
 

@@ -5,26 +5,25 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
+import { viewNameForComparisonId } from './comparison-registry.js'
 import { createViewSql, quotedIdentifier } from './format-view.js'
 import { classifyProfileColumnType } from './profile-classify.js'
 import { composeProfileBaseSql, composeProfileTopKSql } from './profile-query.js'
 
 /**
- * B3 — the **real-engine** pin for `engine/profile-comparison`: profiling the
- * staged comparison view (`assay_diff_dN`) must answer exactly what profiling
- * the same dataset as a registered table (`assay_tN`) answers.
+ * B3 — the **real-engine** pin for the profile SQL that
+ * `engine/profile-comparison` reuses: the op resolves the staged comparison
+ * view (`viewNameForComparisonId`) and calls the identical `profileView` read
+ * path as `engine/profile` (the comparison-slot wiring itself is owned by
+ * `engine-executor.test.ts`).
  *
- * The test runs the engine's OWN composed SQL (one `DESCRIBE`, the combined
+ * This test runs the engine's OWN composed SQL (one `DESCRIBE`, the combined
  * aggregate from `profile-query.ts`, and one top-k scan per categorical
- * column) twice over two views created from the same file by the engine's own
- * `createViewSql` composer. The only difference between the two runs is the
- * view NAME — which is the whole claim: the op resolves a different address
- * and reuses the identical read path, so the statistics cannot diverge.
- *
- * Equality alone could be vacuous (two empty results are equal), so the
- * profile's concrete values are also pinned against the fixture below
- * (rowCount, nullCount, distinctCount, min/max/mean, and the top-k with its
- * value-ascending tie order).
+ * column) against the pinned DuckDB CLI over a fixture with real statistics:
+ * a numeric column with a NULL, a categorical, a nulls-only column, and a
+ * top-k count tie. The concrete values are pinned (rowCount, nullCount,
+ * distinctCount, min/max/mean, and the top-k count-descending/value-ascending
+ * tie order) so the profile SQL semantics are not checked vacuously.
  *
  * The CLI is the pinned DuckDB build (`DUCKDB`, default `/tmp/duckdb`) — the
  * same one the engine's other CLI-backed pins spawn; when it is absent the
@@ -101,26 +100,22 @@ function profileOf(viewName: string): ViewProfile {
   return { columns, base: runJson(base.sql), topK }
 }
 
-describe.skipIf(!hasDuckDbCli)('B3: profile-comparison on a real DuckDB engine', () => {
-  it('answers exactly the table profile for the same dataset (statistics identical)', () => {
-    const table = profileOf('assay_t1')
-    const comparison = profileOf('assay_diff_d1')
+describe.skipIf(!hasDuckDbCli)('B3: profile-comparison profile SQL on a real DuckDB engine', () => {
+  it('pins the profile statistics and the top-k tie order for the staged comparison view', () => {
+    const profile = profileOf(viewNameForComparisonId('d1'))
 
-    // Equality of the whole computed payload — schema/kind classification,
-    // every aggregate slot and every top-k list, in order.
-    expect(comparison).toEqual(table)
-    // ...and the compared payload is non-trivial (the fixture's real values).
-    expect(
-      comparison.columns.map((column) => `${column.name}:${column.type}:${column.kind}`),
-    ).toEqual([
-      'score:BIGINT:numeric',
-      'label:VARCHAR:categorical',
-      'flag:BOOLEAN:categorical',
-      'empty:VARCHAR:categorical',
-      'when:DATE:categorical',
-      'tier:VARCHAR:categorical',
-    ])
-    const base = comparison.base as Record<string, unknown>[]
+    // The schema/kind classification comes from the real DESCRIBE output.
+    expect(profile.columns.map((column) => `${column.name}:${column.type}:${column.kind}`)).toEqual(
+      [
+        'score:BIGINT:numeric',
+        'label:VARCHAR:categorical',
+        'flag:BOOLEAN:categorical',
+        'empty:VARCHAR:categorical',
+        'when:DATE:categorical',
+        'tier:VARCHAR:categorical',
+      ],
+    )
+    const base = profile.base as Record<string, unknown>[]
     expect(base).toHaveLength(1)
     const row = base[0]!
     // c0 = row count; the numeric block (score) starts at c1: non-null,
@@ -137,17 +132,17 @@ describe.skipIf(!hasDuckDbCli)('B3: profile-comparison on a real DuckDB engine',
     expect(row['c9']).toBe(2)
     // Top-k: count descending, ties by value ascending; the nulls-only column
     // has none.
-    expect(comparison.topK['label']).toEqual([
+    expect(profile.topK['label']).toEqual([
       { v: 'alpha', n: 3 },
       { v: 'beta', n: 2 },
     ])
     // Count descending (tie by value ascending): the count tie orders gold
     // before silver, and the single-count value sorts last.
-    expect(comparison.topK['tier']).toEqual([
+    expect(profile.topK['tier']).toEqual([
       { v: 'gold', n: 2 },
       { v: 'silver', n: 2 },
       { v: 'bronze', n: 1 },
     ])
-    expect(comparison.topK['empty']).toEqual([])
+    expect(profile.topK['empty']).toEqual([])
   })
 })

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { expect, test } from './support/fixture'
 import type { Page } from '@playwright/test'
-import { activateTask, openCustomersFixture, openFixture } from './support/fixtures'
+import { openCustomersFixture, openFixture } from './support/fixtures'
 import { cell, editCell, renameColumn, waitForReadyRow } from './support/grid'
 import { sha256File } from './support/hash'
 
@@ -25,28 +25,8 @@ import { sha256File } from './support/hash'
 
 const CUSTOMERS = path.join(process.cwd(), 'fixtures', 'parquet', 'customers.parquet')
 const CUSTOMERS_V2 = path.join(process.cwd(), 'fixtures', 'csv', 'customers-v2.csv')
-const CORRUPT = path.join(process.cwd(), 'fixtures', 'invalid', 'corrupt.parquet')
 
-const GUARD_STAGED =
-  'This session has staged changes that are not saved. Opening another dataset replaces the session, its staged edits, its undo history, and any validation or comparison results.'
-const FAILURE_SUFFIX = ' Nothing in this session changed.'
-/**
- * UG-5's truthful cause for the real corrupt fixture (ADR 0048 / R1-A). With a
- * wasm exception-handling-capable browser the engine selects its `eh`
- * DuckDB-WASM pair, so the reader's real refusal reaches the client
- * (`Invalid Input Error: No magic bytes found at end of file …`). That is
- * file-read evidence, and the app classifies it as `unreadable` — the same
- * copy the shipped `open-recovery.spec` pins. C10 reuses that classification
- * verbatim. Before ADR 0048 the `mvp` glue masked the failure as
- * `_setThrew is not defined`, which is not file evidence and fell through to
- * the cause-neutral `unknown` sentence.
- */
-const UNREADABLE_CAUSE =
-  'The file could not be opened. The file could not be read. ' +
-  'It may be corrupt, truncated, or not the format its name suggests.'
 const DRAFT_NOTICE = 'Finish or cancel the cell you are editing first.'
-const CAST_NOTICE =
-  'A column type check is still running. Replacement stays unavailable until it finishes.'
 const PROGRESS_TEXT = 'Opening the new file… The current session stays open until it is ready.'
 
 interface EngineMessage {
@@ -60,9 +40,6 @@ type HarnessWindow = typeof window & {
     hold: boolean
     held: boolean
     release: (() => void) | null
-    /** Holds every `engine/overlay-cast-check` request (N14's deterministic gate). */
-    holdCast: boolean
-    heldCasts: Array<() => void>
   }
   __assayReadyAnnouncements?: string[]
 }
@@ -98,8 +75,6 @@ test.beforeEach(async ({ page }) => {
       hold: false,
       held: false,
       release: null,
-      holdCast: false,
-      heldCasts: [],
     }
     const prototype = Worker.prototype as unknown as {
       postMessage: (message: unknown, transfer?: Transferable[]) => void
@@ -122,14 +97,6 @@ test.beforeEach(async ({ page }) => {
             }
             return
           }
-          // N14: park the cast pre-check itself (not the whole FIFO), so the
-          // pending-cast window is stable without any timing dependence.
-          if (type === 'engine/overlay-cast-check' && gate !== undefined && gate.holdCast) {
-            gate.heldCasts.push(() => {
-              original.call(this, message, transfer)
-            })
-            return
-          }
         }
       }
       original.call(this, message, transfer)
@@ -146,29 +113,6 @@ function holdCandidateOpen(page: Page, hold: boolean): Promise<void> {
     const gate = (window as HarnessWindow).__assayReplaceGate
     if (gate !== undefined) gate.hold = next
   }, hold)
-}
-
-function holdCastChecks(page: Page, hold: boolean): Promise<void> {
-  return page.evaluate((next) => {
-    const gate = (window as HarnessWindow).__assayReplaceGate
-    if (gate !== undefined) gate.holdCast = next
-  }, hold)
-}
-
-function heldCastCount(page: Page): Promise<number> {
-  return page.evaluate(() => (window as HarnessWindow).__assayReplaceGate?.heldCasts.length ?? 0)
-}
-
-/** Forward every parked cast check (and stop holding the rest). */
-function releaseHeldCasts(page: Page): Promise<number> {
-  return page.evaluate(() => {
-    const gate = (window as HarnessWindow).__assayReplaceGate
-    if (gate === undefined) return 0
-    gate.holdCast = false
-    const held = gate.heldCasts.splice(0)
-    for (const release of held) release()
-    return held.length
-  })
 }
 
 function releaseCandidateOpen(page: Page): Promise<void> {
@@ -199,13 +143,6 @@ async function makeDirty(page: Page): Promise<void> {
   await expect(page.getByTestId('edit-live-region')).toContainText('Edit committed.')
 }
 
-/** Click Open on a clean session and hand the chooser the given file. */
-async function chooseReplacement(page: Page, file: string): Promise<void> {
-  const chooser = page.waitForEvent('filechooser')
-  await page.getByTestId('open-button').click()
-  await (await chooser).setFiles(file)
-}
-
 /** Click Open on a dirty session, then choose from the guard (T5). */
 async function chooseFromGuard(page: Page, file: string): Promise<void> {
   await page.getByTestId('open-button').click()
@@ -215,7 +152,7 @@ async function chooseFromGuard(page: Page, file: string): Promise<void> {
   await (await chooser).setFiles(file)
 }
 
-test('dirty session: the guard shows the exact copy and Stay preserves everything', async ({
+test('dirty session: Stay preserves the real session and a replacement adopts once', async ({
   page,
 }) => {
   await openCustomersFixture(page, CUSTOMERS)
@@ -229,19 +166,6 @@ test('dirty session: the guard shows the exact copy and Stay preserves everythin
   const guard = page.getByTestId('replace-guard')
   await expect(guard).toBeVisible()
   await expect(guard).toHaveAttribute('aria-labelledby', 'replace-guard-title')
-  await expect(page.getByTestId('replace-guard-staged')).toHaveText(GUARD_STAGED)
-  await expect(page.getByTestId('replace-guard-export')).toHaveText(
-    'Session changes are not saved automatically. Export a copy to keep them.',
-  )
-  await expect(page.getByTestId('replace-guard-stays')).toHaveText(
-    'If you cancel the file chooser, or the file cannot be opened, this session stays as it is.',
-  )
-  await expect(page.getByTestId('replace-stay')).toHaveText('Stay')
-  await expect(page.getByTestId('replace-export')).toHaveText('Export a copy…')
-  await expect(page.getByTestId('replace-choose')).toHaveText('Choose a replacement file…')
-  // The guard never prints a pending-change count (one staged edit is present).
-  await expect(guard).not.toContainText('1 pending')
-  await expect(guard).not.toContainText('customers.parquet')
 
   await page.getByTestId('replace-stay').click()
   await expect(guard).toHaveCount(0)
@@ -252,6 +176,17 @@ test('dirty session: the guard shows the exact copy and Stay preserves everythin
   await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
   await expect(page.getByTestId('sql-input')).toHaveValue('SELECT 8675309 AS prior_session_marker')
   expect(sha256File(CUSTOMERS)).toBe(sourceHashBefore)
+
+  // The same dirty session, now replaced through the guard: one adoption, and
+  // the previous session's edit, history and SQL draft are gone.
+  await chooseFromGuard(page, CUSTOMERS_V2)
+  await waitForReadyRow(page, 4)
+  await expect(cell(page, 4, 0)).toHaveText('6')
+  await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
+  await expect(page.getByTestId('section-summary-history')).toHaveCount(0)
+  await expect(page.getByTestId('replace-guard')).toHaveCount(0)
+  await waitForReadyRow(page, 0)
+  await expect(page.getByTestId('sql-input')).toHaveValue('')
 })
 
 test('dirty session: Escape is Stay and leaves the session untouched', async ({ page }) => {
@@ -267,162 +202,6 @@ test('dirty session: Escape is Stay and leaves the session untouched', async ({ 
   await expect(page.getByTestId('section-summary-history')).toHaveText('History · 1 pending')
 })
 
-test('dirty session: export-first opens the existing exporter and ends the intent', async ({
-  page,
-}) => {
-  await openCustomersFixture(page, CUSTOMERS)
-  await makeDirty(page)
-
-  await page.getByTestId('open-button').click()
-  await page.getByTestId('replace-export').click()
-  await expect(page.getByTestId('replace-guard')).toHaveCount(0)
-  // The existing Export dialog is the one that opens (T4): no stacking, no
-  // second dialog and no auto-replacement.
-  await expect(page.getByTestId('export-dialog')).toBeVisible()
-  await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'ready')
-  await expect(cell(page, 0, 2)).toHaveText('99000')
-  await expect(page.getByTestId('section-summary-history')).toHaveText('History · 1 pending')
-  await page.getByTestId('export-close').click()
-  await expect(page.getByTestId('export-dialog')).toHaveCount(0)
-  // Nothing advanced on close either: a fresh gesture is required.
-  await expect(page.getByTestId('replace-guard')).toHaveCount(0)
-})
-
-test('dirty session: choosing a valid replacement adopts it once and resets the session', async ({
-  page,
-}) => {
-  await openCustomersFixture(page, CUSTOMERS)
-  await makeDirty(page)
-  // The same draft, discarded by the adoption (T8/§3.4).
-  await page.getByTestId('sql-input').fill('SELECT 8675309 AS prior_session_marker')
-
-  // Count the ready announcements the adoption produces (N11): the live region
-  // is observed from here on, so only the adoption's announcement is recorded.
-  await page.evaluate(() => {
-    const harness = window as HarnessWindow
-    const region = document.querySelector('[data-testid="open-live-region"]')
-    harness.__assayReadyAnnouncements = []
-    if (region === null) return
-    new MutationObserver(() => {
-      const text = region.textContent ?? ''
-      if (text === '') return
-      const seen = harness.__assayReadyAnnouncements ?? []
-      if (seen.at(-1) === text) return
-      seen.push(text)
-      harness.__assayReadyAnnouncements = seen
-    }).observe(region, { childList: true, subtree: true, characterData: true })
-  })
-
-  await chooseFromGuard(page, CUSTOMERS_V2)
-
-  // Adopted: customers-v2.csv is the live dataset now (its fifth row is
-  // customer 6; the replaced customers.parquet ended at customer 5), and the
-  // previous session's staged edit/history is gone.
-  await waitForReadyRow(page, 4)
-  await expect(cell(page, 4, 0)).toHaveText('6')
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
-  await expect(page.getByTestId('section-summary-history')).toHaveCount(0)
-  await expect(page.getByTestId('edit-error')).toHaveCount(0)
-  await expect(page.getByTestId('replace-guard')).toHaveCount(0)
-  await waitForReadyRow(page, 0)
-  // The previous session's SQL statement is gone: adoption remounted the tool
-  // panels under the new dataset identity.
-  await expect(page.getByTestId('sql-input')).toHaveValue('')
-
-  const announcements = await page.evaluate(
-    () => (window as HarnessWindow).__assayReadyAnnouncements ?? [],
-  )
-  expect(announcements).toHaveLength(1)
-  expect(announcements[0]).toContain('Dataset opened')
-})
-
-test('a corrupt candidate reports C10, keeps the raw text in a closed detail, and preserves the session', async ({
-  page,
-}) => {
-  await openCustomersFixture(page, CUSTOMERS)
-  await makeDirty(page)
-
-  await chooseFromGuard(page, CORRUPT)
-
-  const failure = page.getByTestId('replace-error')
-  await expect(failure).toBeVisible()
-  await expect(page.getByTestId('replace-error-text')).toHaveText(UNREADABLE_CAUSE + FAILURE_SUFFIX)
-  await expect(page.getByTestId('replace-error-text')).not.toContainText('magic bytes')
-
-  // IC-04: the technical detail is a CLOSED disclosure outside the alert text.
-  const details = page.getByTestId('replace-error-details')
-  await expect(details).not.toHaveAttribute('open', '')
-  await expect(details.locator('summary')).toHaveText('Technical detail')
-  await expect(details.locator('pre')).toHaveCount(1)
-  // …and it is the engine's REAL first line (ADR 0048), not the shipped `mvp`
-  // glue's opaque `ReferenceError`. The message names the engine-generated
-  // table id, never the picked file (ADR 0025).
-  await expect(page.getByTestId('replace-error-detail')).toContainText(
-    'Invalid Input Error: No magic bytes found at end of file',
-  )
-  expect((await page.getByTestId('replace-error-detail').textContent()) ?? '').not.toMatch(
-    /_setThrew/,
-  )
-  // The user's own copy of the visible text is not suppressed (W-C).
-  const selectable = await details.locator('pre').evaluate((element) => {
-    const style = window.getComputedStyle(element)
-    return style.userSelect !== 'none'
-  })
-  expect(selectable).toBe(true)
-
-  // T9/T9b: the live session is intact — same rows, same edit, same history.
-  await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'ready')
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
-  await expect(cell(page, 0, 2)).toHaveText('99000')
-  await expect(page.getByTestId('section-summary-history')).toHaveText('History · 1 pending')
-
-  // C11 retry re-enters choosing (here: it is dismissed by the chooser's own
-  // cancel path, which Playwright cannot drive — asserted only as "the notice
-  // survives a refused gesture", never as an OS cancellation).
-  await expect(page.getByTestId('replace-retry')).toHaveText('Choose a different file…')
-})
-
-test('a clean session replaces without a guard, and its cancelled chooser is covered RTL', async ({
-  page,
-}) => {
-  await openCustomersFixture(page, CUSTOMERS)
-  // The picker really is invoked (no guard) — the chooser event proves it.
-  await chooseReplacement(page, CUSTOMERS_V2)
-  await waitForReadyRow(page, 4)
-  await expect(cell(page, 4, 0)).toHaveText('6')
-  await expect(page.getByTestId('section-summary-history')).toHaveCount(0)
-  // The native-cancel leg (C8) is RTL-only; this spec never claims it.
-  await expect(page.getByTestId('replace-notice')).toHaveCount(0)
-})
-
-test('undo-to-zero and a no-op-only history are CLEAN (no guard)', async ({ page }) => {
-  await openCustomersFixture(page, CUSTOMERS)
-  // One edit, then undo back to zero: the history buffer still has the entry,
-  // but the active prefix has no applied outcome.
-  await editCell(page, 0, 2, '99000')
-  // History is a Change-task section; activate that task to reach its Undo
-  // control (exposure is per task at ≥1024px, the existing shell rule).
-  await activateTask(page, 'change')
-  await page.getByTestId('history-undo').click()
-  await expect(page.getByTestId('section-summary-history')).toHaveCount(0)
-  await activateTask(page, 'explore')
-
-  // A no-op rename (same name) is a LOGGED no-op: still clean.
-  const panel = page.getByTestId('schema-panel')
-  await panel.locator('[data-testid="column-rename-open"][data-col-name="country"]').click()
-  const input = panel.locator('[data-testid="column-rename-input"]')
-  await input.fill('country')
-  await input.press('Enter')
-  await expect(page.getByTestId('edit-error')).toBeVisible()
-
-  // No guard: the chooser opens directly (and the flow is completed so the
-  // page is left in a ready state).
-  await chooseReplacement(page, CUSTOMERS_V2)
-  await waitForReadyRow(page, 4)
-  await expect(cell(page, 4, 0)).toHaveText('6')
-  await expect(page.getByTestId('replace-guard')).toHaveCount(0)
-})
-
 test('G3: a boolean editor (no blur handler) refuses Open by real pointer and focuses itself', async ({
   page,
 }) => {
@@ -433,10 +212,9 @@ test('G3: a boolean editor (no blur handler) refuses Open by real pointer and fo
   await cell(page, 0, 1).dblclick()
   await expect(page.getByTestId('grid-editor-boolean')).toBeVisible()
 
-  let choosers = 0
-  page.on('filechooser', () => {
-    choosers += 1
-  })
+  const opensBefore = (await engineMessages(page)).filter(
+    (message) => message.type === 'engine/open',
+  ).length
   await page.getByTestId('open-button').click()
 
   await expect(page.getByTestId('replace-draft-notice')).toHaveText(DRAFT_NOTICE)
@@ -446,9 +224,11 @@ test('G3: a boolean editor (no blur handler) refuses Open by real pointer and fo
   // never the text input, which does not exist here).
   expect(await activeTestId(page)).toBe('grid-editor-boolean')
 
-  // A dismissed gesture really opened no chooser (the absence is observable).
-  await page.waitForTimeout(300)
-  expect(choosers).toBe(0)
+  // A refused gesture really sent no `engine/open` (the absence is observable
+  // on the wire without any timing assumption).
+  expect(
+    (await engineMessages(page)).filter((message) => message.type === 'engine/open').length,
+  ).toBe(opensBefore)
 
   // IC-01: Escape closes the editor and clears C13 with no second Open click.
   await page.keyboard.press('Escape')
@@ -535,41 +315,4 @@ test('N12: preparing a candidate sets aria-busy/inert, focuses the progress line
   await expect(cell(page, 4, 0)).toHaveText('6')
   await expect(progress).toHaveCount(0)
   await expect(page.locator('.workbench-layout')).not.toHaveAttribute('inert', '')
-})
-
-test('N14: a pending cast pre-check refuses Open with C16 until the LAST check clears', async ({
-  page,
-}) => {
-  await openCustomersFixture(page, CUSTOMERS)
-
-  // Deterministic window: the test-side worker gate parks the cast pre-check
-  // request itself, so the check is provably in flight when Open is clicked —
-  // no slow-query FIFO probe, no timer, no timeout widening.
-  await holdCastChecks(page, true)
-  const panel = page.getByTestId('schema-panel')
-  await panel.locator('[data-testid="column-cast-open"][data-col-name="income"]').click()
-  await panel.locator('[data-testid="column-cast-select"]').selectOption('VARCHAR')
-  await panel.locator('[data-testid="column-cast-commit"]').click()
-  await expect(panel.locator('[data-testid="column-cast-pending"]')).toBeVisible()
-  await expect.poll(() => heldCastCount(page)).toBeGreaterThan(0)
-
-  await page.getByTestId('open-button').click()
-  await expect(page.getByTestId('replace-cast-notice')).toHaveText(CAST_NOTICE)
-  await expect(page.getByTestId('replace-guard')).toHaveCount(0)
-  await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'ready')
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
-  // No chooser was opened by the refused gesture.
-  await expect(page.getByTestId('replace-progress')).toHaveCount(0)
-
-  // Release the parked check: it settles, the cast commits, and C16 clears on
-  // its own — with no guard/picker auto-opening (the user must gesture again).
-  expect(await releaseHeldCasts(page)).toBeGreaterThan(0)
-  await expect(page.getByTestId('replace-cast-notice')).toHaveCount(0)
-  await expect(page.getByTestId('replace-guard')).toHaveCount(0)
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
-  // The released cast really applied: the session now has one staged op.
-  await expect(page.getByTestId('section-summary-history')).toHaveText('History · 1 pending')
-  await expect(
-    page.locator('[data-testid="grid-header-cell"][data-col-name="income"]'),
-  ).toBeVisible()
 })

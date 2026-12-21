@@ -42,28 +42,25 @@ describe('progress — TTY-gated, quiet-suppressed, stderr-only', () => {
     ])
   })
 
-  it('is the shared no-op when stderr is piped (not a TTY)', () => {
-    const stream = fakeStream(false)
-    const reporter = createProgressReporter({ stream, quiet: false })
-    expect(reporter).toBe(silentProgress)
-    reporter.step('ignored')
-    reporter.done()
-    expect(stream.writes).toEqual([])
-  })
-
-  it('--quiet suppresses progress even on a TTY', () => {
-    const stream = fakeStream(true)
-    const reporter = createProgressReporter({ stream, quiet: true })
-    expect(reporter).toBe(silentProgress)
-    reporter.step('ignored')
-    reporter.done()
-    expect(stream.writes).toEqual([])
-  })
-
-  it('shouldShowProgress is the single decision function', () => {
-    expect(shouldShowProgress({ isTTY: true, quiet: false })).toBe(true)
-    expect(shouldShowProgress({ isTTY: true, quiet: true })).toBe(false)
-    expect(shouldShowProgress({ isTTY: false, quiet: false })).toBe(false)
-    expect(shouldShowProgress({ isTTY: false, quiet: true })).toBe(false)
-  })
+  it.each([
+    ['TTY without --quiet enables progress', true, false, true],
+    ['piped stderr (not a TTY) is the shared no-op', false, false, false],
+    ['--quiet suppresses progress even on a TTY', true, true, false],
+    ['piped stderr with --quiet is the shared no-op', false, true, false],
+  ] as const)(
+    'shouldShowProgress / createProgressReporter policy: %s',
+    (_name, isTTY, quiet, enabled) => {
+      expect(shouldShowProgress({ isTTY, quiet })).toBe(enabled)
+      const stream = fakeStream(isTTY)
+      const reporter = createProgressReporter({ stream, quiet })
+      if (!enabled) {
+        expect(reporter).toBe(silentProgress)
+        reporter.step('ignored')
+        reporter.done()
+        expect(stream.writes).toEqual([])
+        return
+      }
+      expect(reporter.enabled).toBe(true)
+    },
+  )
 })

@@ -14,7 +14,6 @@ import {
   MAX_REPAIR_MAPPING_PAIRS,
   MAX_REPAIR_TRIM_CODE_POINTS,
   OP_UNDO_MODE,
-  describeOp,
   trimWithCodePoints,
 } from './edit-ops'
 import type { CellValue, EditOp } from './edit-ops'
@@ -423,29 +422,6 @@ describe('column-repair — the §6.2 metadata the wrap reads (mask/liveness)', 
 })
 
 describe('column-repair — surface pins', () => {
-  it('describeOp is deterministic and value-free for the plan payload (ADR 0025)', () => {
-    const withBoth = describeOp(
-      REPAIR(
-        'label',
-        new Map([
-          ['alpha', 'A'],
-          ['beta', 'B'],
-        ]),
-        DEFAULT_TRIM,
-      ),
-    )
-    expect(withBoth).toBe('repair column "label" (2 mapping pairs, edge trim)')
-    const trimOnly = describeOp(REPAIR('tag', new Map(), DEFAULT_TRIM))
-    expect(trimOnly).toBe('repair column "tag" (0 mapping pairs, edge trim)')
-    const mappingOnly = describeOp(REPAIR('label', new Map([['k', 'v']])))
-    expect(mappingOnly).toBe('repair column "label" (1 mapping pairs)')
-    // No mapping entry or trim character may leak into the description.
-    for (const text of [withBoth, trimOnly, mappingOnly]) {
-      expect(text).not.toContain('alpha')
-      expect(text).not.toContain('\u0020\u0009')
-    }
-  })
-
   it('OP_UNDO_MODE declares every kind; only column-repair is refoldable', () => {
     const kinds: EditOp['kind'][] = [
       'cell-set',

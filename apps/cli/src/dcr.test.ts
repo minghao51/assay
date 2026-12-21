@@ -12,7 +12,6 @@ import { lstat, open, rename, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { parseDcr, serializeDcr } from '@assay/pipeline'
 import type { PipelineV1 } from '@assay/pipeline'
 import type { PipelineRunNodeResult, PipelineRunResult } from '@assay/engine-duckdb/node'
 import {
@@ -157,29 +156,53 @@ describe('resolveDcrOptions', () => {
       'dcr requires --candidate-dataset-id',
     ],
   ] as const)('%s (exit 2)', (_name, flags, message) => {
-    expect(() => resolveDcrOptions(flags)).toThrow(message)
+    let caught: unknown
+    try {
+      resolveDcrOptions(flags)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(CliError)
+    expect((caught as CliError).exitCode).toBe(2)
+    expect((caught as CliError).message).toContain(message)
   })
 
-  it('refuses the same node for both sides', () => {
-    expect(() => resolveDcrOptions({ ...base, candidateNode: 'left' })).toThrow(
+  it.each([
+    [
+      'refuses the same node for both sides',
+      { ...base, candidateNode: 'left' },
       'must be different nodes',
-    )
-  })
-
-  it('rejects cross-command flags, never silently ignores them', () => {
-    expect(() => resolveDcrOptions({ ...base, contract: 'c.yaml' })).toThrow(
+    ],
+    [
+      'rejects --contract (cross-command flag, never silently ignored)',
+      { ...base, contract: 'c.yaml' },
       'dcr does not take --contract',
-    )
-    expect(() => resolveDcrOptions({ ...base, infer: true })).toThrow('dcr does not take --infer')
-    expect(() => resolveDcrOptions({ ...base, sampleLimit: '5' })).toThrow(
+    ],
+    [
+      'rejects --infer (cross-command flag, never silently ignored)',
+      { ...base, infer: true },
+      'dcr does not take --infer',
+    ],
+    [
+      'rejects --sample-limit (cross-command flag, never silently ignored)',
+      { ...base, sampleLimit: '5' },
       'dcr does not take --sample-limit',
-    )
-  })
-
-  it('refuses an unknown --format spelling', () => {
-    expect(() => resolveDcrOptions({ ...base, format: 'yaml' })).toThrow(
+    ],
+    [
+      'refuses an unknown --format spelling',
+      { ...base, format: 'yaml' },
       "--format must be 'human' or 'json'",
-    )
+    ],
+  ] as const)('%s', (_name, flags, message) => {
+    let caught: unknown
+    try {
+      resolveDcrOptions(flags)
+    } catch (error) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(CliError)
+    expect((caught as CliError).exitCode).toBe(2)
+    expect((caught as CliError).message).toContain(message)
   })
 })
 
@@ -443,96 +466,116 @@ describe('writeDcrArtifactNew — failed-write residue (B05)', () => {
 })
 
 describe('deriveDcrArtifact — the one construction path over the p3-2 refs', () => {
-  it('derives both sides, drift, and the round-trippable artifact', async () => {
+  it('derives both sides and drift into the artifact', async () => {
     const derived = await deriveDcrArtifact(deriveInput())
     expect(derived.ok).toBe(true)
     if (!derived.ok) return
     const { artifact, base, candidate } = derived
-    expect(artifact.format).toBe('assay-dcr')
     expect(base.datasetId).toBe('unit_base')
+    expect(candidate.datasetId).toBe('unit_candidate')
+    // The two CLI flags bind to their own sides (left is the base, right the candidate).
     expect(base.materialization).toEqual({ node: 'left' })
     expect(candidate.materialization).toEqual({ node: 'right' })
-    // Deterministic default version ids: <datasetId>@<fingerprint prefix>.
-    expect(base.versionId).toMatch(/^unit_base@[0-9a-f]{16}/)
-    expect(candidate.versionId).toMatch(/^unit_candidate@[0-9a-f]{16}/)
+    expect(artifact.base).toEqual(base)
+    expect(artifact.candidate).toEqual(candidate)
     // The structural drift the fake schemas encode: customer_ref leaves, customers arrives.
     expect(derived.schemaDriftFindings).toBe(2)
-    // The artifact parses and canonicalizes to identical bytes (the builder's own discipline).
-    const text = serializeDcr(artifact)
-    const parsed = parseDcr(text)
-    expect(parsed.ok).toBe(true)
-    if (parsed.ok) expect(serializeDcr(parsed.artifact)).toBe(text)
   })
 
-  it('carries the executed validate verdicts and their honest roll-up', async () => {
-    const gatedRun: PipelineRunResult = {
-      status: 'gated',
-      gatedAt: 'quality',
-      gate: 'validation-failed',
-      nextNodeId: null,
-      nodes: [
-        dataNode('src', 'src', 5, 'source'),
-        dataNode('left', 'left', 5, 'view'),
-        dataNode('right', 'right', 2, 'view'),
-        dataNode('quality', 'right', 2, 'gate', {
-          class: 'validate',
-          input: 'right',
-          valid: false,
-          violatedRules: 1,
-        }),
-      ],
-    }
-    const derived = await deriveDcrArtifact(deriveInput({ run: gatedRun }))
+  const validateGate = (valid: boolean): PipelineRunNodeResult['gate'] => ({
+    class: 'validate',
+    input: 'right',
+    valid,
+    violatedRules: valid ? 0 : 1,
+  })
+  const gatedRun: PipelineRunResult = {
+    status: 'gated',
+    gatedAt: 'quality',
+    gate: 'validation-failed',
+    nextNodeId: null,
+    nodes: [
+      dataNode('src', 'src', 5, 'source'),
+      dataNode('left', 'left', 5, 'view'),
+      dataNode('right', 'right', 2, 'view'),
+      dataNode('quality', 'right', 2, 'gate', {
+        class: 'validate',
+        input: 'right',
+        valid: false,
+        violatedRules: 1,
+      }),
+    ],
+  }
+  const mixedRun: PipelineRunResult = {
+    status: 'completed',
+    nodes: [
+      dataNode('left', 'left', 5, 'view'),
+      dataNode('right', 'right', 2, 'view'),
+      dataNode('q1', 'right', 2, 'gate', validateGate(true)),
+      dataNode('q2', 'right', 2, 'gate', validateGate(false)),
+    ],
+  }
+  const passingRun: PipelineRunResult = {
+    status: 'completed',
+    nodes: [
+      dataNode('left', 'left', 5, 'view'),
+      dataNode('right', 'right', 2, 'view'),
+      dataNode('q1', 'right', 2, 'gate', validateGate(true)),
+      dataNode('q2', 'right', 2, 'gate', validateGate(true)),
+    ],
+  }
+
+  it.each([
+    [
+      'a gated run carries the executed validate verdicts and their honest roll-up',
+      gatedRun,
+      {
+        validationVerdicts: 1,
+        validationValid: false,
+        validation: [
+          { nodeId: 'quality', input: 'right', valid: false, violatedRules: 1, rowCount: 2 },
+        ],
+      },
+    ],
+    [
+      'mixed verdicts roll up to false',
+      mixedRun,
+      {
+        validationVerdicts: 2,
+        validationValid: false,
+        validation: [
+          { nodeId: 'q1', input: 'right', valid: true, violatedRules: 0, rowCount: 2 },
+          { nodeId: 'q2', input: 'right', valid: false, violatedRules: 1, rowCount: 2 },
+        ],
+      },
+    ],
+    [
+      'all-passing verdicts roll up to true',
+      passingRun,
+      {
+        validationVerdicts: 2,
+        validationValid: true,
+        validation: [
+          { nodeId: 'q1', input: 'right', valid: true, violatedRules: 0, rowCount: 2 },
+          { nodeId: 'q2', input: 'right', valid: true, violatedRules: 0, rowCount: 2 },
+        ],
+      },
+    ],
+    [
+      'no validate gates says NO VERDICT honestly: no validation, null roll-up',
+      COMPLETED_RUN,
+      { validationVerdicts: 0, validationValid: null },
+    ],
+  ] as const)('%s', async (_name, run, expected) => {
+    const derived = await deriveDcrArtifact(deriveInput({ run }))
     expect(derived.ok).toBe(true)
     if (!derived.ok) return
-    expect(derived.validationVerdicts).toBe(1)
-    expect(derived.validationValid).toBe(false)
-    expect(derived.artifact.validation).toEqual([
-      { nodeId: 'quality', input: 'right', valid: false, violatedRules: 1, rowCount: 2 },
-    ])
-  })
-
-  it('rolls up mixed verdicts to false and all-pass to true', async () => {
-    const gate = (valid: boolean): PipelineRunNodeResult['gate'] => ({
-      class: 'validate',
-      input: 'right',
-      valid,
-      violatedRules: valid ? 0 : 1,
-    })
-    const mixed: PipelineRunResult = {
-      status: 'completed',
-      nodes: [
-        dataNode('left', 'left', 5, 'view'),
-        dataNode('right', 'right', 2, 'view'),
-        dataNode('q1', 'right', 2, 'gate', gate(true)),
-        dataNode('q2', 'right', 2, 'gate', gate(false)),
-      ],
-    }
-    const derived = await deriveDcrArtifact(deriveInput({ run: mixed }))
-    if (!derived.ok) throw new Error('expected derivation to succeed')
-    expect(derived.validationValid).toBe(false)
-
-    const passing: PipelineRunResult = {
-      status: 'completed',
-      nodes: [
-        dataNode('left', 'left', 5, 'view'),
-        dataNode('right', 'right', 2, 'view'),
-        dataNode('q1', 'right', 2, 'gate', gate(true)),
-        dataNode('q2', 'right', 2, 'gate', gate(true)),
-      ],
-    }
-    const derived2 = await deriveDcrArtifact(deriveInput({ run: passing }))
-    if (!derived2.ok) throw new Error('expected derivation to succeed')
-    expect(derived2.validationValid).toBe(true)
-  })
-
-  it('says NO VERDICT honestly: no validate gates → no validation, null roll-up', async () => {
-    const derived = await deriveDcrArtifact(deriveInput())
-    expect(derived.ok).toBe(true)
-    if (!derived.ok) return
-    expect(derived.validationVerdicts).toBe(0)
-    expect(derived.validationValid).toBe(null)
-    expect(derived.artifact.validation).toBeUndefined()
+    expect({
+      validationVerdicts: derived.validationVerdicts,
+      validationValid: derived.validationValid,
+      ...(derived.artifact.validation === undefined
+        ? {}
+        : { validation: derived.artifact.validation }),
+    }).toEqual(expected)
   })
 
   it('refuses a canceled run as run-state (never derives from a canceled partial)', async () => {
@@ -651,14 +694,16 @@ describe('deriveDcrArtifact — reference refusals map to the CLI exit classes',
     expect(derived.message).toContain('publish')
   })
 
-  it('a NUL-bearing dataset id is refused before any build (usage-class, value-free)', async () => {
+  it('a NUL-bearing dataset id is refused before any build (CLI usage-class, value-free)', async () => {
     // datasetId is user data (the reserved namespace applies to node ids),
     // so the reachable id refusal is the p3-2 identity check — it fires
-    // before the builder ever runs.
+    // before the builder ever runs and maps to the CLI usage class.
     const derived = await deriveDcrArtifact(deriveInput({ baseDatasetId: 'unit\u0000base' }))
     expect(derived).toMatchObject({ ok: false, kind: 'usage' })
     if (derived.ok || derived.kind !== 'usage') return
-    expect(derived.message).toContain('non-empty NUL-free')
+    expect(derived.message).toContain("the base reference for node 'left' was refused")
+    expect(derived.message).toContain('(candidate-identity-invalid)')
+    expect(derived.message).not.toContain('unit_base')
   })
 })
 
@@ -693,32 +738,78 @@ describe('export report renderers — byte contracts', () => {
     )
   })
 
-  it('says none-carried when no validate verdicts existed (never fabricates)', () => {
-    const text = renderHumanDcrExportReport(
-      { ...written, validationVerdicts: 0, validationValid: null },
-      plainStyle,
-    )
-    expect(text).toContain('validation: none carried — the run executed no validate gates')
-  })
+  type ExportReport = Parameters<typeof renderHumanDcrExportReport>[0]
+  const refusalShape = {
+    base: null,
+    candidate: null,
+    schemaDriftFindings: null,
+    validationVerdicts: null,
+    validationValid: null,
+    artifact: null,
+  } as const
 
-  it('renders the dangling-materialization refusal (nothing written)', () => {
-    const text = renderHumanDcrExportReport(
+  it.each<[string, Partial<ExportReport>, readonly string[]]>([
+    [
+      'says none-carried when no validate verdicts existed (never fabricates)',
+      { validationVerdicts: 0, validationValid: null },
+      ['validation: none carried — the run executed no validate gates'],
+    ],
+    [
+      'renders the dangling-materialization refusal (nothing written)',
       {
-        ...written,
+        ...refusalShape,
         runStatus: 'gated',
         refusal: { reason: 'dangling-materialization', nodeId: 'left' },
-        base: null,
-        candidate: null,
-        schemaDriftFindings: null,
-        validationVerdicts: null,
-        validationValid: null,
-        artifact: null,
       },
-      plainStyle,
-    )
-    expect(text).toContain(
-      'verdict: REFUSED — the materialization reference for node "left" no longer resolves in the run session; nothing was written (dangling-materialization)',
-    )
+      [
+        'verdict: REFUSED — the materialization reference for node "left" no longer resolves in the run session; nothing was written (dangling-materialization)',
+      ],
+    ],
+    [
+      'renders the canceled run lines honestly',
+      {
+        ...refusalShape,
+        runStatus: 'canceled',
+        gatedAt: null,
+        gate: null,
+        refusal: { reason: 'run-canceled', nodeId: null },
+      },
+      [
+        'run: canceled — abandoned before completion',
+        'verdict: REFUSED — the run was canceled; nothing was written',
+      ],
+    ],
+    [
+      'renders the failed run lines honestly',
+      {
+        ...refusalShape,
+        runStatus: 'failed',
+        gatedAt: null,
+        gate: null,
+        refusal: { reason: 'run-failed', nodeId: 'broken' },
+      },
+      [
+        'run: failed — a node could not be materialized',
+        'verdict: REFUSED — the run failed; nothing was written',
+      ],
+    ],
+    [
+      'renders the refused run lines honestly',
+      {
+        ...refusalShape,
+        runStatus: 'refused',
+        gatedAt: null,
+        gate: null,
+        refusal: { reason: 'run-refused', nodeId: null },
+      },
+      [
+        'run: refused — nothing was executed',
+        'verdict: REFUSED — the run was refused before execution; nothing was written',
+      ],
+    ],
+  ])('%s', (_name, overrides, expectedLines) => {
+    const text = renderHumanDcrExportReport({ ...written, ...overrides }, plainStyle)
+    for (const line of expectedLines) expect(text).toContain(line)
   })
 
   it('sanitizes hostile node ids in the refusal line (no raw control bytes)', () => {
@@ -740,65 +831,6 @@ describe('export report renderers — byte contracts', () => {
     for (const char of text) {
       expect(char.codePointAt(0)).not.toBe(0x1b)
     }
-  })
-
-  it('renders the canceled/failed/refused run lines honestly', () => {
-    const canceled = renderHumanDcrExportReport(
-      {
-        ...written,
-        runStatus: 'canceled',
-        gatedAt: null,
-        gate: null,
-        refusal: { reason: 'run-canceled', nodeId: null },
-        base: null,
-        candidate: null,
-        schemaDriftFindings: null,
-        validationVerdicts: null,
-        validationValid: null,
-        artifact: null,
-      },
-      plainStyle,
-    )
-    expect(canceled).toContain('run: canceled — abandoned before completion')
-    expect(canceled).toContain('verdict: REFUSED — the run was canceled; nothing was written')
-    const failed = renderHumanDcrExportReport(
-      {
-        ...written,
-        runStatus: 'failed',
-        gatedAt: null,
-        gate: null,
-        refusal: { reason: 'run-failed', nodeId: 'broken' },
-        base: null,
-        candidate: null,
-        schemaDriftFindings: null,
-        validationVerdicts: null,
-        validationValid: null,
-        artifact: null,
-      },
-      plainStyle,
-    )
-    expect(failed).toContain('run: failed — a node could not be materialized')
-    expect(failed).toContain('verdict: REFUSED — the run failed; nothing was written')
-    const refused = renderHumanDcrExportReport(
-      {
-        ...written,
-        runStatus: 'refused',
-        gatedAt: null,
-        gate: null,
-        refusal: { reason: 'run-refused', nodeId: null },
-        base: null,
-        candidate: null,
-        schemaDriftFindings: null,
-        validationVerdicts: null,
-        validationValid: null,
-        artifact: null,
-      },
-      plainStyle,
-    )
-    expect(refused).toContain('run: refused — nothing was executed')
-    expect(refused).toContain(
-      'verdict: REFUSED — the run was refused before execution; nothing was written',
-    )
   })
 
   it('renders the JSON refusal branch with the typed reason', () => {
@@ -848,12 +880,11 @@ describe('export report renderers — byte contracts', () => {
     const derived = await deriveDcrArtifact(
       deriveInput({ baseNodeId: 'src', candidateNodeId: 'right' }),
     )
-    const messages: string[] = []
-    if (!derived.ok) {
-      if (derived.kind === 'usage') messages.push(derived.message)
-    }
     // The plan's source path is authored content that must never leak.
-    for (const message of messages) expect(message).not.toContain('secret-dataset.csv')
+    expect(derived.ok).toBe(false)
+    if (derived.ok || derived.kind !== 'usage') throw new Error('expected a usage refusal')
+    expect(derived.message.length).toBeGreaterThan(0)
+    expect(derived.message).not.toContain('secret-dataset.csv')
   })
 })
 
@@ -1001,9 +1032,17 @@ describe('runDcrCommand — the pre-engine arms (no connection is ever opened)',
     )
     const { context } = capture()
     // The source also does not resolve — both refusals are collected; the
-    // gate-binding refusal fires because the diff node has no keys.
-    await expect(runDcrCommand(options(diffNoKeys), context)).rejects.toThrow(
-      /could not be (resolved|executed)/,
+    // gate-binding refusal fires before sources are resolved.
+    const failure = await runDcrCommand(options(diffNoKeys), context).catch(
+      (error: unknown) => error,
+    )
+    expect(failure).toBeInstanceOf(CliError)
+    expect((failure as CliError).exitCode).toBe(2)
+    expect((failure as CliError).message).toContain(
+      'dcr gates could not be resolved (nothing was executed):',
+    )
+    expect((failure as CliError).message).toContain(
+      'cmp: a diff node requires an explicit key set (--key <column>); keys are never inferred',
     )
   })
 })

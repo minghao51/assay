@@ -13,53 +13,68 @@ import {
   composeProfileTopKSql,
   PROFILE_BASE_SLOT,
   PROFILE_TOP_K,
+  type ProfileColumnSpec,
 } from './profile-query'
 
+interface BaseSqlCase {
+  readonly name: string
+  readonly viewName: string
+  readonly columns: readonly ProfileColumnSpec[]
+  readonly expectedOffsets: readonly number[]
+  readonly expectedSql: string
+}
+
 describe('composeProfileBaseSql (m2-5)', () => {
-  it('composes the single-scan aggregate with positional slots and quoted identifiers', () => {
-    const plan = composeProfileBaseSql({
+  it.each([
+    {
+      name: 'composes the single-scan aggregate with positional slots and quoted identifiers',
       viewName: 'assay_t1',
       columns: [
         { name: 'income', kind: 'numeric' },
         { name: 'country', kind: 'categorical' },
       ],
-    })
-    // Slot 0 is the row count; then one block per column (numeric width 7,
-    // plain width 2); offsets come from the composer (single source of truth).
-    expect(plan.offsets).toEqual([1, 8])
-    expect(plan.sql).toBe(
-      'SELECT count(*)::BIGINT AS "c0", ' +
+      expectedOffsets: [1, 8],
+      expectedSql:
+        'SELECT count(*)::BIGINT AS "c0", ' +
         'count("income")::BIGINT AS "c1", count(DISTINCT "income")::BIGINT AS "c2", ' +
         'min("income")::DOUBLE AS "c3", max("income")::DOUBLE AS "c4", ' +
         'avg("income")::DOUBLE AS "c5", stddev_samp("income")::DOUBLE AS "c6", ' +
         'quantile_cont("income", [0.5,0.9,0.95,0.99])::DOUBLE[] AS "c7", ' +
         'count("country")::BIGINT AS "c8", count(DISTINCT "country")::BIGINT AS "c9" ' +
         'FROM "assay_t1"',
-    )
-    // The slot contract the executor reads by.
-    expect(PROFILE_BASE_SLOT.nonNull).toBe(0)
-    expect(PROFILE_BASE_SLOT.distinct).toBe(1)
-    expect(PROFILE_BASE_SLOT.quantiles).toBe(6)
-  })
-
-  it('quotes hostile column names so they stay inside identifier context', () => {
-    const plan = composeProfileBaseSql({
+    },
+    {
+      name: 'quotes hostile column names so they stay inside identifier context',
       viewName: 'assay_t1',
       columns: [{ name: 'in"come" ; DROP VIEW; --', kind: 'categorical' }],
-    })
-    expect(plan.sql).toBe(
-      'SELECT count(*)::BIGINT AS "c0", ' +
+      expectedOffsets: [1],
+      expectedSql:
+        'SELECT count(*)::BIGINT AS "c0", ' +
         'count("in""come"" ; DROP VIEW; --")::BIGINT AS "c1", ' +
         'count(DISTINCT "in""come"" ; DROP VIEW; --")::BIGINT AS "c2" ' +
         'FROM "assay_t1"',
-    )
-  })
-
-  it('handles a zero-column spec (count-only profile)', () => {
-    const plan = composeProfileBaseSql({ viewName: 'assay_t1', columns: [] })
-    expect(plan.offsets).toEqual([])
-    expect(plan.sql).toBe('SELECT count(*)::BIGINT AS "c0" FROM "assay_t1"')
-  })
+    },
+    {
+      name: 'handles a zero-column spec (count-only profile)',
+      viewName: 'assay_t1',
+      columns: [],
+      expectedOffsets: [],
+      expectedSql: 'SELECT count(*)::BIGINT AS "c0" FROM "assay_t1"',
+    },
+  ] satisfies readonly BaseSqlCase[])(
+    '$name',
+    ({ viewName, columns, expectedOffsets, expectedSql }) => {
+      const plan = composeProfileBaseSql({ viewName, columns })
+      // Slot 0 is the row count; then one block per column (numeric width 7,
+      // plain width 2); offsets come from the composer (single source of truth).
+      expect(plan.offsets).toEqual(expectedOffsets)
+      expect(plan.sql).toBe(expectedSql)
+      // The slot contract the executor reads by.
+      expect(PROFILE_BASE_SLOT.nonNull).toBe(0)
+      expect(PROFILE_BASE_SLOT.distinct).toBe(1)
+      expect(PROFILE_BASE_SLOT.quantiles).toBe(6)
+    },
+  )
 
   it('classifies-then-composes round-trips the golden-fixture schema', () => {
     // customers.parquet's DESCRIBE output, classified, composed: numeric slots
@@ -86,20 +101,31 @@ describe('composeProfileBaseSql (m2-5)', () => {
   })
 })
 
+interface TopKSqlCase {
+  readonly name: string
+  readonly query: { readonly viewName: string; readonly column: string; readonly k?: number }
+  readonly expectedSql: string
+}
+
 describe('composeProfileTopKSql (m2-5)', () => {
-  it('composes the bounded grouped scan with NULL exclusion and value-ascending ties', () => {
-    expect(composeProfileTopKSql({ viewName: 'assay_t1', column: 'country' })).toBe(
-      'SELECT CAST("country" AS VARCHAR) AS "v", count(*)::BIGINT AS "n" ' +
+  it.each([
+    {
+      name: 'composes the bounded grouped scan with NULL exclusion and value-ascending ties',
+      query: { viewName: 'assay_t1', column: 'country' },
+      expectedSql:
+        'SELECT CAST("country" AS VARCHAR) AS "v", count(*)::BIGINT AS "n" ' +
         'FROM "assay_t1" WHERE "country" IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 ASC ' +
         `LIMIT ${String(PROFILE_TOP_K)}`,
-    )
-  })
-
-  it('quotes hostile column names and honors an explicit k', () => {
-    expect(composeProfileTopKSql({ viewName: 'assay_t1', column: 'fl"ag', k: 3 })).toBe(
-      'SELECT CAST("fl""ag" AS VARCHAR) AS "v", count(*)::BIGINT AS "n" ' +
+    },
+    {
+      name: 'quotes hostile column names and honors an explicit k',
+      query: { viewName: 'assay_t1', column: 'fl"ag', k: 3 },
+      expectedSql:
+        'SELECT CAST("fl""ag" AS VARCHAR) AS "v", count(*)::BIGINT AS "n" ' +
         'FROM "assay_t1" WHERE "fl""ag" IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 3',
-    )
+    },
+  ] satisfies readonly TopKSqlCase[])('$name', ({ query, expectedSql }) => {
+    expect(composeProfileTopKSql(query)).toBe(expectedSql)
   })
 
   it('rejects a non-positive or non-integer k (composer-owned constant guard)', () => {

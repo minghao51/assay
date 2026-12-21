@@ -12,6 +12,18 @@ import {
   taskName,
   taskOfSection,
 } from './tasks'
+import type { WorkbenchSectionId, WorkbenchTaskId } from './tasks'
+
+const ORDER_ROWS: readonly {
+  readonly task: WorkbenchTaskId
+  readonly order: readonly WorkbenchSectionId[]
+}[] = [
+  { task: 'explore', order: ['schema', 'filters', 'sql', 'profile'] },
+  { task: 'check', order: ['validation', 'compare'] },
+  // History precedes Export so staged operations are reviewed before delivery.
+  { task: 'change', order: ['editing', 'history', 'export'] },
+  { task: 'prepare', order: ['pipeline'] },
+]
 
 describe('UI-RD-01 task membership', () => {
   it('keeps the four tasks in the reading order with Prepare last', () => {
@@ -41,12 +53,13 @@ describe('UI-RD-01 task membership', () => {
     }
   })
 
-  it('maps each task section back to its owning task', () => {
-    for (const task of WORKBENCH_TASKS) {
-      expect(sectionsForTask(task.id)).toEqual(task.sections)
-      for (const id of task.sections) expect(taskOfSection(id)).toBe(task.id)
-    }
-  })
+  it.each(ORDER_ROWS)(
+    'round-trips the $task sections in their journey order',
+    ({ task, order }) => {
+      expect(sectionsForTask(task)).toEqual(order)
+      for (const id of order) expect(taskOfSection(id)).toBe(task)
+    },
+  )
 
   it('keeps every section title and R-14 purpose byte-exact', () => {
     expect(WORKBENCH_SECTIONS.map((section) => section.id)).toEqual([...WORKBENCH_SECTION_IDS])
@@ -91,11 +104,5 @@ describe('UI-RD-01 task membership', () => {
 
   it('defaults to Explore', () => {
     expect(DEFAULT_WORKBENCH_TASK).toBe('explore')
-  })
-
-  it('keeps the Explore and Change journey order', () => {
-    expect(sectionsForTask('explore')).toEqual(['schema', 'filters', 'sql', 'profile'])
-    // History precedes Export so staged operations are reviewed before delivery.
-    expect(sectionsForTask('change')).toEqual(['editing', 'history', 'export'])
   })
 })

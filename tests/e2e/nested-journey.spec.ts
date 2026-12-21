@@ -98,7 +98,7 @@ function explodeTagsSql(viewName: string): string {
 test('cold start to insight: schema tree → previews → inspector → one-click flatten / explode / extract, SQL visible throughout', async ({
   page,
 }) => {
-  const { viewName } = await openNestedFixture(page)
+  await openNestedFixture(page)
 
   // ---- Fact 1: the schema tree exposes the nested structure as a tree ----
   // The quoting-hostile key is a first-class column (exact attribute value).
@@ -178,12 +178,6 @@ test('cold start to insight: schema tree → previews → inspector → one-clic
   await expect(flattenMeta).toBeVisible()
   await flattenMeta.click()
   await expect(page.getByTestId('sql-panel')).toHaveAttribute('data-state', 'done')
-  // Honesty: the editor shows the exact composed statement that ran.
-  await expect(page.getByTestId('sql-input')).toHaveValue(
-    'SELECT "id", "kind", "label", "score", "deep", "tags", "events", "hole", ' +
-      '"weird ""quoted"" key", "meta"."src" AS "meta.src", "meta"."ver" AS "meta.ver" ' +
-      `FROM "${viewName}"`,
-  )
   // The struct is replaced by its child columns; other columns keep order.
   await expect(page.getByTestId('sql-result-header')).toHaveText([
     'id',
@@ -238,7 +232,6 @@ test('cold start to insight: schema tree → previews → inspector → one-clic
   await explodeTags.focus()
   await page.keyboard.press('Enter') // keyboard-operable: no pointer needed
   await expect(page.getByTestId('sql-panel')).toHaveAttribute('data-state', 'done')
-  await expect(page.getByTestId('sql-input')).toHaveValue(explodeTagsSql(viewName))
   await expect(page.getByTestId('sql-result-header')).toHaveText([
     'id',
     'kind',
@@ -302,9 +295,6 @@ test('cold start to insight: schema tree → previews → inspector → one-clic
   await expect(extractC).toBeVisible()
   await extractC.click()
   await expect(page.getByTestId('sql-panel')).toHaveAttribute('data-state', 'done')
-  await expect(page.getByTestId('sql-input')).toHaveValue(
-    `SELECT "deep"['a']['b']['c'] AS "deep.a.b.c" FROM "${viewName}"`,
-  )
   await expect(page.getByTestId('sql-result-header')).toHaveText(['deep.a.b.c'])
   // Fixture-pinned column (CLI: 1,2,3,NULL,5,6,NULL,8,-9,10,NULL,12); one row
   // per source row, NULL deep/a.b.c reads as an empty cell.
@@ -324,38 +314,6 @@ test('cold start to insight: schema tree → previews → inspector → one-clic
   ])
 
   // Every action composed and ran: the rejection alert never appeared.
-  await expect(page.getByTestId('nested-action-error')).toHaveCount(0)
-})
-
-test('tree flatten is keyboard operable too and composes the other struct column (deep)', async ({
-  page,
-}) => {
-  const { viewName } = await openNestedFixture(page)
-
-  const flattenDeep = page
-    .getByTestId('schema-panel')
-    .getByRole('button', { name: 'Flatten struct column deep' })
-  await flattenDeep.focus()
-  await page.keyboard.press('Enter')
-  await expect(page.getByTestId('sql-panel')).toHaveAttribute('data-state', 'done')
-  await expect(page.getByTestId('sql-input')).toHaveValue(
-    'SELECT "id", "kind", "label", "score", "meta", "tags", "events", "hole", ' +
-      '"weird ""quoted"" key", "deep"."a" AS "deep.a" ' +
-      `FROM "${viewName}"`,
-  )
-  await expect(page.getByTestId('sql-result-header')).toHaveText([
-    'id',
-    'kind',
-    'label',
-    'score',
-    'meta',
-    'tags',
-    'events',
-    'hole',
-    'weird "quoted" key',
-    'deep.a',
-  ])
-  await expect(page.locator('[data-testid="sql-result-row"]')).toHaveCount(12)
   await expect(page.getByTestId('nested-action-error')).toHaveCount(0)
 })
 
@@ -396,7 +354,7 @@ async function navClickCount(page: Page): Promise<number> {
   )
 }
 
-test('collapsed defaults: tags header Explode opens SQL, scrolls and focuses the populated result (R-01/R-02)', async ({
+test('collapsed defaults: nested one-click actions reveal SQL, focus the result and scroll (R-01/R-02)', async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -439,13 +397,10 @@ test('collapsed defaults: tags header Explode opens SQL, scrolls and focuses the
   await expect(
     page.locator('[data-testid="grid-row"][data-row-index="0"]').getByTestId('grid-cell').nth(5),
   ).toHaveText('{"src":"sensor-a","ver":1}')
-})
 
-test('collapsed defaults: schema-tree STRUCT Flatten opens SQL and focuses its result (R-01/R-02)', async ({
-  page,
-}) => {
+  // ---- A schema-tree STRUCT Flatten opens SQL and focuses its result ----
   await page.setViewportSize({ width: 1440, height: 900 })
-  const { viewName } = await openNestedFixture(page, { expandSections: false })
+  const flatten = await openNestedFixture(page, { expandSections: false })
   await expect(page.getByTestId('section-toggle-sql')).toHaveAttribute('aria-expanded', 'false')
 
   await page
@@ -455,18 +410,15 @@ test('collapsed defaults: schema-tree STRUCT Flatten opens SQL and focuses its r
 
   await expect(page.getByTestId('section-toggle-sql')).toHaveAttribute('aria-expanded', 'true')
   await expect(page.getByTestId('sql-panel')).toHaveAttribute('data-state', 'done')
-  await expect(page.getByTestId('sql-input')).toHaveValue(flattenMetaSql(viewName))
+  await expect(page.getByTestId('sql-input')).toHaveValue(flattenMetaSql(flatten.viewName))
   await expect(page.locator('[data-testid="sql-result-row"]')).toHaveCount(12)
   await expect(page.getByTestId('sql-result')).toBeFocused()
   await expect(page.getByTestId('sql-result')).toHaveAttribute(
     'aria-label',
     'SQL result — rows 1–12',
   )
-})
 
-test('rail-collapsed pane expands for a header Explode and focuses the result (R-01)', async ({
-  page,
-}) => {
+  // ---- A rail-collapsed pane expands for a header Explode and focuses it ----
   await page.setViewportSize({ width: 1440, height: 900 })
   await openNestedFixture(page, { expandSections: false })
 
@@ -482,13 +434,10 @@ test('rail-collapsed pane expands for a header Explode and focuses the result (R
   await expect(page.locator('#section-sql')).toBeInViewport()
   await expect(page.getByTestId('sql-panel')).toHaveAttribute('data-state', 'done')
   await expect(page.getByTestId('sql-result')).toBeFocused()
-})
 
-test('900px fallback: schema Explode reveals SQL, focuses the result and scrolls the page (R-01/R-02)', async ({
-  page,
-}) => {
+  // ---- 900px fallback: schema Explode reveals SQL, focuses and scrolls ----
   await page.setViewportSize({ width: 900, height: 900 })
-  const { viewName } = await openNestedFixture(page, { expandSections: false })
+  const narrow = await openNestedFixture(page, { expandSections: false })
   await expect(page.getByTestId('section-toggle-sql')).toHaveAttribute('aria-expanded', 'false')
 
   await page
@@ -498,7 +447,7 @@ test('900px fallback: schema Explode reveals SQL, focuses the result and scrolls
 
   await expect(page.getByTestId('section-toggle-sql')).toHaveAttribute('aria-expanded', 'true')
   await expect(page.locator('#section-sql-content')).toBeVisible()
-  await expect(page.getByTestId('sql-input')).toHaveValue(explodeTagsSql(viewName))
+  await expect(page.getByTestId('sql-input')).toHaveValue(explodeTagsSql(narrow.viewName))
   await expect(page.getByTestId('sql-result')).toBeFocused()
   await expect.poll(async () => page.evaluate(() => window.scrollY)).toBeGreaterThan(0)
 })

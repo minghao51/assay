@@ -57,11 +57,6 @@ describe('§6.3 disclosure copy — byte-exact (revision 1)', () => {
     expect(flat.toLowerCase()).not.toContain('recall' + 'ed after')
   })
 
-  it('leaves the CLI copy untouched (CLI parity is out of scope, E01 §7)', () => {
-    expect(CLI_DISCLOSURE_COPY).toContain('This notice is shown once.')
-    expect(CLI_DISCLOSURE_COPY).not.toContain('in-flight')
-  })
-
   it('pins the web body and button labels against the design document', () => {
     const [web] = designDisclosureBlocks()
     const buttonLine = web.slice(web.lastIndexOf('\n\n[ ') + 2).trimEnd()

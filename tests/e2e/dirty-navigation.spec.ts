@@ -9,11 +9,11 @@ import { cell, editCell } from './support/grid'
  * WA-01 — the BEST-EFFORT native beforeunload warning for applied session
  * work. Playwright can arm a real dialog handler and dismiss/accept it; no
  * production hook or custom modal is used. The browser may omit the event on
- * some clients, so these cases prove the Chromium path the audit measured,
+ * some clients, so this case proves the Chromium path the audit measured,
  * not a universal guarantee.
  *
- * Stay must leave the engine and overlay live enough to serve another grid
- * action; Leave may discard in-memory work and start a fresh session.
+ * Stay leaves the engine and overlay live enough to serve another grid
+ * action; Leave discards in-memory work and starts a fresh session.
  */
 const CUSTOMERS = path.join(process.cwd(), 'fixtures', 'parquet', 'customers.parquet')
 
@@ -37,23 +37,11 @@ async function stageOneEdit(page: import('@playwright/test').Page): Promise<stri
   return before
 }
 
-test('clean session reloads without a native warning', async ({ page }) => {
-  await openCustomersFixture(page, CUSTOMERS)
-  let dialogs = 0
-  page.on('dialog', (dialog) => {
-    dialogs += 1
-    void dialog.dismiss()
-  })
-
-  await page.reload()
-  await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'idle')
-  expect(dialogs).toBe(0)
-})
-
-test('dismissed warning keeps the session, engine and undo usable', async ({ page }) => {
+test('a real beforeunload warning: dismissing keeps the session, accepting leaves a fresh session', async ({
+  page,
+}) => {
   await openCustomersFixture(page, CUSTOMERS)
   const before = await stageOneEdit(page)
-  const types: string[] = []
 
   // Arm the handler BEFORE navigation: relying on Playwright's default
   // auto-dismiss would not prove the app actually requested the prompt.
@@ -65,10 +53,9 @@ test('dismissed warning keeps the session, engine and undo usable', async ({ pag
     setTimeout(() => window.location.reload(), 0)
   })
   const raised = await dialog
-  types.push(raised.type())
+  expect(raised.type()).toBe('beforeunload')
   await raised.dismiss()
 
-  expect(types).toEqual(['beforeunload'])
   await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'ready')
   await expect(cell(page, 0, 2)).toHaveText('99000')
   await expect(page.getByTestId('section-summary-history')).toHaveText('History · 1 pending')
@@ -80,22 +67,18 @@ test('dismissed warning keeps the session, engine and undo usable', async ({ pag
   await page.getByTestId('history-undo').click()
   await expect(cell(page, 0, 2)).toHaveText(before)
   await expect(page.getByTestId('section-summary-history')).toHaveCount(0)
-})
 
-test('accepted warning leaves a fresh session and does not change the source', async ({ page }) => {
-  await openCustomersFixture(page, CUSTOMERS)
-  await stageOneEdit(page)
-  const types: string[] = []
-
-  const dialog = page.waitForEvent('dialog')
+  // Accepting the same warning leaves a fresh session and does not change
+  // the source: stage an edit again, reload, then accept the dialog.
+  await editCell(page, 0, 2, '99000')
+  await expect(cell(page, 0, 2)).toHaveText('99000')
+  const acceptDialog = page.waitForEvent('dialog')
   await page.evaluate(() => {
     setTimeout(() => window.location.reload(), 0)
   })
-  const raised = await dialog
-  types.push(raised.type())
-  await raised.accept()
-
-  expect(types).toEqual(['beforeunload'])
+  const accepted = await acceptDialog
+  expect(accepted.type()).toBe('beforeunload')
+  await accepted.accept()
   await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'idle')
   await expect(page.getByTestId('grid-total-rows')).toHaveCount(0)
 })

@@ -29,15 +29,28 @@ const stubResponse = { status: 200, text: async () => '{}', headers: { get: () =
 const endpoint = 'https://assay-dataworkbench.netlify.app/.netlify/functions/collect'
 
 describe('guardTarget', () => {
-  it('passes a request addressed to the endpoint under test', () => {
-    const request = { url: endpoint }
-    expect(guardTarget(request, endpoint)).toBe(request)
-  })
-
-  it('names both URLs when a probe is addressed elsewhere', () => {
-    const request = { url: 'https://collector.example.invalid/.netlify/functions/collect' }
-    expect(() => guardTarget(request, endpoint)).toThrow(/collector\.example\.invalid/)
-    expect(() => guardTarget(request, endpoint)).toThrow(/assay-dataworkbench/)
+  it.each([
+    {
+      name: 'passes a request addressed to the endpoint under test',
+      url: endpoint,
+      mismatch: false,
+    },
+    {
+      name: 'names both URLs when a probe is addressed elsewhere',
+      url: 'https://collector.example.invalid/.netlify/functions/collect',
+      mismatch: true,
+    },
+  ])('$name', ({ url, mismatch }) => {
+    const request = { url }
+    if (!mismatch) {
+      expect(guardTarget(request, endpoint)).toBe(request)
+      return
+    }
+    // One combined matcher instead of calling twice: the mismatch must name both
+    // the request's URL and the deployment under test, in a single thrown error.
+    expect(() => guardTarget(request, endpoint)).toThrow(
+      /^(?=[\s\S]*collector\.example\.invalid)(?=[\s\S]*assay-dataworkbench)/,
+    )
   })
 })
 

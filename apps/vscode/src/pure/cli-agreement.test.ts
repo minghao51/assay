@@ -43,6 +43,15 @@ const fields = [
 describe('agreeSemantics', () => {
   it('agrees on common semantics while excluding surface-only fields', () => {
     expect(agreeSemantics(report(), report())).toEqual({ agreed: true, mismatchedFields: [] })
+    // CLI-only and desktop-only fields may diverge without disagreeing.
+    const desktop = report()
+    const cli = report()
+    desktop.stale = true
+    cli.report = 'different'
+    cli.reportVersion = 999
+    cli.a = 'different'
+    cli.b = 'different'
+    expect(agreeSemantics(desktop, cli).agreed).toBe(true)
   })
   it.each(fields)('detects a mismatch in %s', (field) => {
     const desktop = report()
@@ -94,15 +103,5 @@ describe('agreeSemantics', () => {
     expect(
       agreeSemantics(desktop, cli, { excludeFields: ['baseViewOnly'] }).mismatchedFields,
     ).toEqual(['identical'])
-  })
-  it('explicitly ignores CLI-only and desktop-only fields', () => {
-    const desktop = report()
-    const cli = report()
-    desktop.stale = true
-    cli.report = 'different'
-    cli.reportVersion = 999
-    cli.a = 'different'
-    cli.b = 'different'
-    expect(agreeSemantics(desktop, cli).agreed).toBe(true)
   })
 })

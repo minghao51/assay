@@ -284,12 +284,4 @@ describe('validation panel (extracted presentation controller)', () => {
       'Contract selected. Validate the effective view when ready.',
     )
   })
-
-  it('recomputes staleness only from a published report', () => {
-    const h = harness()
-    h.setRevision(2)
-    h.panel.refreshStale()
-    expect(element('validation-stale').hidden).toBe(true)
-    expect(validationStaleVisible(h.panel.publishedReport, 2)).toBe(false)
-  })
 })

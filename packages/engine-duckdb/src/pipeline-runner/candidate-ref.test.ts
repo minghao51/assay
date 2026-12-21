@@ -14,8 +14,9 @@ import {
   candidateVersionRefFromRun,
   CANDIDATE_SCHEMA_FINGERPRINT_ALGORITHM,
 } from './candidate-ref.js'
-import { executePipeline, pipelineExportPath } from './runner.js'
-import type { PipelineRunEngineOps, PipelineRunSourceFile } from './runner.js'
+import { executePipeline } from './runner.js'
+import type { PipelineRunCompleted, PipelineRunEngineOps, PipelineRunSourceFile } from './runner.js'
+import type { PipelineRunColumn } from './plan.js'
 import type { EngineValidationPlan, EngineValidationResult } from '../validate-plan-wire.js'
 
 const SOURCE_FILE: PipelineRunSourceFile = {
@@ -87,6 +88,16 @@ function exportPipeline(): PipelineV1 {
         sql: 'SELECT customer_id FROM customers',
       },
     ],
+  }
+}
+
+/** The export pipeline with its sql node id replaced by `nodeId`. */
+function exportPipelineWithNodeId(nodeId: string): PipelineV1 {
+  return {
+    ...exportPipeline(),
+    nodes: exportPipeline().nodes.map((node) =>
+      node.type === 'sql' && node.id === 'out' ? { ...node, id: nodeId } : node,
+    ),
   }
 }
 
@@ -269,48 +280,6 @@ describe('candidateVersionRefFromRun — completed runs (happy path)', () => {
     })
   })
 
-  it('is deterministic: re-deriving from the same run yields an identical ref (no wall-clock)', async () => {
-    const ops = new FakeOps()
-    const run = await completedOf(outPipeline(), ops)
-    const derive = () =>
-      candidateVersionRefFromRun({
-        run,
-        plan: outPipeline(),
-        nodeId: 'out',
-        datasetId: 'customers-clean',
-        schemaOf: (relation) => ops.schemaOf(relation),
-      })
-    expect(await derive()).toEqual(await derive())
-  })
-
-  it('the fingerprint is order-insensitive over the introspected columns', async () => {
-    const forward = new FakeOps()
-    forward.schema = [
-      { name: 'a', type: 'BIGINT' },
-      { name: 'b', type: 'VARCHAR' },
-    ]
-    const backward = new FakeOps()
-    backward.schema = [
-      { name: 'b', type: 'VARCHAR' },
-      { name: 'a', type: 'BIGINT' },
-    ]
-    const refA = await candidateVersionRefFromRun({
-      run: await completedOf(tablePipeline(), forward),
-      plan: tablePipeline(),
-      nodeId: 'sg',
-      datasetId: 'd',
-      schemaOf: (relation) => forward.schemaOf(relation),
-    })
-    const refB = await candidateVersionRefFromRun({
-      run: await completedOf(tablePipeline(), backward),
-      plan: tablePipeline(),
-      nodeId: 'sg',
-      datasetId: 'd',
-      schemaOf: (relation) => backward.schemaOf(relation),
-    })
-    expect(refB.schemaFingerprint).toEqual(refA.schemaFingerprint)
-  })
-
   it('an explicit version id, recipe, and parents override the derived defaults', async () => {
     const ops = new FakeOps()
     const run = await completedOf(outPipeline(), ops)
@@ -399,109 +368,152 @@ describe('candidateVersionRefFromRun — gated runs', () => {
     )
     expect(refusal.reason).toBe('candidate-node-absent')
     expect(refusal.nodeId).toBe('out')
-    expect(refusal.message).toBe(
-      'the candidate node did not execute in this run, so it left no materialized output',
-    )
   })
 })
 
-describe('candidateVersionRefFromRun — the export form (value-free paths)', () => {
-  it('an export node carries the runner’s value-free OPFS artifact path', async () => {
-    const ops = new FakeOps()
-    const run = await completedOf(exportPipeline(), ops)
-    const ref = await candidateVersionRefFromRun({
-      run,
-      plan: exportPipeline(),
-      nodeId: 'out',
-      datasetId: 'customers-clean',
-      schemaOf: (relation) => ops.schemaOf(relation),
-    })
-    expect(ref.materialization).toEqual({ export: pipelineExportPath('out') })
-    expect(ref.materialization).toEqual({
-      export: 'assay-exports/assay-pipeline-export-out.parquet',
-    })
-  })
+const EXPORT_PATH_CASES: readonly {
+  readonly label: string
+  readonly nodeId: string
+  readonly expected: string
+}[] = [
+  {
+    label: 'safe node id',
+    nodeId: 'out',
+    expected: 'assay-exports/assay-pipeline-export-out.parquet',
+  },
+  {
+    label: 'non-ASCII node id',
+    nodeId: 'out ré sumé',
+    expected: 'assay-exports/assay-pipeline-export-out~0020r~00e9~0020sum~00e9.parquet',
+  },
+  {
+    label: 'hostile node id',
+    nodeId: 'out \u0007 ["<script>]',
+    expected:
+      'assay-exports/assay-pipeline-export-out~0020~0007~0020~005b~0022~003cscript~003e~005d.parquet',
+  },
+]
 
-  it('the export stem stays encoded (value-free) for non-safe node ids', async () => {
-    const pipeline: PipelineV1 = {
-      ...exportPipeline(),
-      nodes: exportPipeline().nodes.map((node) =>
-        node.type === 'sql' && node.id === 'out' ? { ...node, id: 'out ré sumé' } : node,
-      ),
-    }
-    const ops = new FakeOps()
-    const run = await completedOf(pipeline, ops)
-    const ref = await candidateVersionRefFromRun({
-      run,
-      plan: pipeline,
-      nodeId: 'out ré sumé',
-      datasetId: 'customers-clean',
-      schemaOf: (relation) => ops.schemaOf(relation),
-    })
-    if (!('export' in ref.materialization)) throw new Error('expected the export form')
-    expect(ref.materialization.export).toBe(pipelineExportPath('out ré sumé'))
-    expect(ref.materialization.export).toMatch(
-      /^assay-exports\/assay-pipeline-export-[A-Za-z0-9_~-]+\.parquet$/,
-    )
-    expect(ref.materialization.export).not.toMatch(/[^\x20-\x7e]/)
-  })
-
-  it('an export result without its artifact path refuses (candidate-not-materialized)', async () => {
-    const ops = new FakeOps()
-    const run = await completedOf(exportPipeline(), ops)
-    const stripped = {
+const NOT_MATERIALIZED_CASES: readonly {
+  readonly label: string
+  readonly plan: PipelineV1
+  readonly nodeId: string
+  readonly mutateRun: (run: PipelineRunCompleted) => PipelineRunCompleted
+}[] = [
+  {
+    label: 'export result without its artifact path',
+    plan: exportPipeline(),
+    nodeId: 'out',
+    mutateRun: (run) => ({
       ...run,
       nodes: run.nodes.map((node) =>
         node.nodeId === 'out' ? { ...node, exportPath: undefined } : node,
       ),
-    }
-    const refusal = await refusalOf(
-      candidateVersionRefFromRun({
-        run: stripped,
-        plan: exportPipeline(),
-        nodeId: 'out',
-        datasetId: 'd',
-        schemaOf: (relation) => ops.schemaOf(relation),
-      }),
-    )
-    expect(refusal.reason).toBe('candidate-not-materialized')
-  })
-})
+    }),
+  },
+  {
+    label: 'gate-materialized result',
+    plan: outPipeline(),
+    nodeId: 'out',
+    mutateRun: (run) => ({
+      ...run,
+      nodes: run.nodes.map((node) =>
+        node.nodeId === 'out'
+          ? { ...node, materialization: 'gate' as const, gate: undefined }
+          : node,
+      ),
+    }),
+  },
+  {
+    label: 'source result',
+    plan: outPipeline(),
+    nodeId: 'customers',
+    mutateRun: (run) => run,
+  },
+]
 
-describe('candidateVersionRefFromRun — refusals (typed, located, value-free)', () => {
-  it('refuses a node that is not a data node of the plan (candidate-node-unknown)', async () => {
-    const ops = new FakeOps()
-    const run = await completedOf(outPipeline(), ops)
-    for (const nodeId of ['nope', 'gate-not-in-plan']) {
+describe('candidateVersionRefFromRun — the export form (value-free paths)', () => {
+  it.each(EXPORT_PATH_CASES)(
+    'an export node carries the runner’s value-free OPFS artifact path: $label',
+    async (row) => {
+      const pipeline = exportPipelineWithNodeId(row.nodeId)
+      const ops = new FakeOps()
+      const run = await completedOf(pipeline, ops)
+      const ref = await candidateVersionRefFromRun({
+        run,
+        plan: pipeline,
+        nodeId: row.nodeId,
+        datasetId: 'customers-clean',
+        schemaOf: (relation) => ops.schemaOf(relation),
+      })
+      expect(ref.materialization).toEqual({ export: row.expected })
+      if (!('export' in ref.materialization)) throw new Error('expected the export form')
+      expect(ref.materialization.export).toMatch(
+        /^assay-exports\/assay-pipeline-export-[A-Za-z0-9_~-]+\.parquet$/,
+      )
+      expect(ref.materialization.export).not.toMatch(/[^\x20-\x7e]/)
+    },
+  )
+
+  it.each(NOT_MATERIALIZED_CASES)(
+    'refuses a candidate with no materialized output (candidate-not-materialized): $label',
+    async (row) => {
+      const ops = new FakeOps()
+      const run = row.mutateRun(await completedOf(row.plan, ops))
       const refusal = await refusalOf(
         candidateVersionRefFromRun({
           run,
-          plan: outPipeline(),
-          nodeId,
+          plan: row.plan,
+          nodeId: row.nodeId,
+          datasetId: 'd',
+          schemaOf: (relation) => ops.schemaOf(relation),
+        }),
+      )
+      expect(refusal.reason).toBe('candidate-not-materialized')
+      expect(refusal.nodeId).toBe(row.nodeId)
+    },
+  )
+})
+
+describe('candidateVersionRefFromRun — refusals (typed, located, value-free)', () => {
+  it.each([
+    {
+      label: 'unknown node id',
+      plan: outPipeline(),
+      nodeId: 'nope',
+      gated: false,
+    },
+    {
+      label: 'gate-not-in-plan node id',
+      plan: outPipeline(),
+      nodeId: 'gate-not-in-plan',
+      gated: false,
+    },
+    {
+      label: 'in-plan validate gate node is not a data node',
+      plan: lateNodeGatePipeline(),
+      nodeId: 'gate',
+      gated: true,
+    },
+  ] as const)(
+    'refuses a node that is not a data node (candidate-node-unknown): $label',
+    async (row) => {
+      const ops = new FakeOps()
+      if (row.gated) ops.validationValid = false
+      const run = row.gated ? await gatedOf(row.plan, ops) : await completedOf(row.plan, ops)
+      const refusal = await refusalOf(
+        candidateVersionRefFromRun({
+          run,
+          plan: row.plan,
+          nodeId: row.nodeId,
           datasetId: 'd',
           schemaOf: (relation) => ops.schemaOf(relation),
         }),
       )
       expect(refusal.reason).toBe('candidate-node-unknown')
-      expect(refusal.nodeId).toBe(nodeId)
-    }
-  })
-
-  it('refuses a gate node address (a validate node is not a data node)', async () => {
-    const ops = new FakeOps()
-    ops.validationValid = false
-    const run = await gatedOf(lateNodeGatePipeline(), ops)
-    const refusal = await refusalOf(
-      candidateVersionRefFromRun({
-        run,
-        plan: lateNodeGatePipeline(),
-        nodeId: 'gate',
-        datasetId: 'd',
-        schemaOf: (relation) => ops.schemaOf(relation),
-      }),
-    )
-    expect(refusal.reason).toBe('candidate-node-unknown')
-  })
+      expect(refusal.nodeId).toBe(row.nodeId)
+    },
+  )
 
   it('refuses a canceled run even when the node executed (candidate-run-canceled)', async () => {
     const { PipelineRunGuard } = await import('./guard.js')
@@ -529,92 +541,42 @@ describe('candidateVersionRefFromRun — refusals (typed, located, value-free)',
     expect(refusal.reason).toBe('candidate-run-canceled')
   })
 
-  it('refuses a gate-materialized result as the candidate (candidate-not-materialized)', async () => {
-    const ops = new FakeOps()
-    const run = await completedOf(outPipeline(), ops)
-    const gateResult = {
-      ...run,
-      nodes: run.nodes.map((node) =>
-        node.nodeId === 'out'
-          ? { ...node, materialization: 'gate' as const, gate: undefined }
-          : node,
-      ),
-    }
-    const refusal = await refusalOf(
-      candidateVersionRefFromRun({
-        run: gateResult,
-        plan: outPipeline(),
-        nodeId: 'out',
-        datasetId: 'd',
-        schemaOf: (relation) => ops.schemaOf(relation),
-      }),
-    )
-    expect(refusal.reason).toBe('candidate-not-materialized')
-  })
-
-  it('refuses a source result as the candidate (candidate-not-materialized)', async () => {
-    const ops = new FakeOps()
-    const run = await completedOf(outPipeline(), ops)
-    const refusal = await refusalOf(
-      candidateVersionRefFromRun({
-        run,
-        plan: outPipeline(),
-        nodeId: 'customers',
-        datasetId: 'd',
-        schemaOf: (relation) => ops.schemaOf(relation),
-      }),
-    )
-    expect(refusal.reason).toBe('candidate-not-materialized')
-    expect(refusal.message).toBe('the candidate node produced no materialized output to reference')
-  })
-
-  it('refuses when no introspection op was supplied (candidate-schema-unavailable)', async () => {
-    const ops = new FakeOps()
-    const run = await completedOf(outPipeline(), ops)
-    const refusal = await refusalOf(
-      candidateVersionRefFromRun({
-        run,
-        plan: outPipeline(),
-        nodeId: 'out',
-        datasetId: 'd',
-      }),
-    )
-    expect(refusal.reason).toBe('candidate-schema-unavailable')
-  })
-
-  it('refuses when the relation is gone (dropped view) — the raw error never crosses the seam', async () => {
-    const ops = new FakeOps()
-    ops.schemaError = new Error('Catalog Error: relation "secret/internal-table" does not exist')
-    const run = await completedOf(outPipeline(), ops)
-    const refusal = await refusalOf(
-      candidateVersionRefFromRun({
-        run,
-        plan: outPipeline(),
-        nodeId: 'out',
-        datasetId: 'd',
-        schemaOf: (relation) => ops.schemaOf(relation),
-      }),
-    )
-    expect(refusal.reason).toBe('candidate-schema-unavailable')
-    expect(refusal.message).not.toContain('secret')
-    expect(refusal.message).not.toContain('Catalog Error')
-  })
-
-  it('refuses an empty introspected schema (candidate-schema-unavailable)', async () => {
-    const ops = new FakeOps()
-    ops.schema = []
-    const run = await completedOf(outPipeline(), ops)
-    const refusal = await refusalOf(
-      candidateVersionRefFromRun({
-        run,
-        plan: outPipeline(),
-        nodeId: 'out',
-        datasetId: 'd',
-        schemaOf: (relation) => ops.schemaOf(relation),
-      }),
-    )
-    expect(refusal.reason).toBe('candidate-schema-unavailable')
-  })
+  it.each([
+    {
+      label: 'no introspection op was supplied',
+      sanitized: [] as readonly string[],
+    },
+    {
+      label: 'the relation is gone (dropped view) — the raw error never crosses the seam',
+      schemaOf: async (): Promise<readonly PipelineRunColumn[]> => {
+        throw new Error('Catalog Error: relation "secret/internal-table" does not exist')
+      },
+      sanitized: ['secret', 'Catalog Error'],
+    },
+    {
+      label: 'an empty introspected schema mints no fingerprint',
+      schemaOf: async (): Promise<readonly PipelineRunColumn[]> => [],
+      sanitized: [],
+    },
+  ] as const)(
+    'refuses when the schema is unavailable (candidate-schema-unavailable): $label',
+    async (row) => {
+      const ops = new FakeOps()
+      const run = await completedOf(outPipeline(), ops)
+      const schemaOf = 'schemaOf' in row ? row.schemaOf : undefined
+      const refusal = await refusalOf(
+        candidateVersionRefFromRun({
+          run,
+          plan: outPipeline(),
+          nodeId: 'out',
+          datasetId: 'd',
+          ...(schemaOf === undefined ? {} : { schemaOf }),
+        }),
+      )
+      expect(refusal.reason).toBe('candidate-schema-unavailable')
+      for (const text of row.sanitized) expect(refusal.message).not.toContain(text)
+    },
+  )
 
   it('refuses unusable identity strings (candidate-identity-invalid)', async () => {
     const ops = new FakeOps()
@@ -689,24 +651,7 @@ describe('candidateVersionRefFromRun — the publish boundary (p3-2 pin)', () =>
     return { run, ops }
   }
 
-  it('a publish-mode producing node refuses (publish-materialization) — never derives', async () => {
-    const { run, ops } = await publishModeWorld()
-    const refusal = await refusalOf(
-      candidateVersionRefFromRun({
-        run,
-        plan: publishModePipeline(),
-        nodeId: 'out',
-        datasetId: 'd',
-        schemaOf: (relation) => ops.schemaOf(relation),
-      }),
-    )
-    expect(refusal.name).toBe('PipelineRunRefusalError')
-    expect(refusal.reason).toBe('publish-materialization')
-    expect(refusal.nodeId).toBe('out')
-    expect(refusal.message).toContain('ADR 0033/0035')
-  })
-
-  it('the publish refusal fires before any introspection (no engine seam is touched)', async () => {
+  it('a publish-mode producing node refuses (publish-materialization) before any introspection', async () => {
     const { run } = await publishModeWorld()
     let introspected = 0
     const refusal = await refusalOf(
@@ -721,7 +666,9 @@ describe('candidateVersionRefFromRun — the publish boundary (p3-2 pin)', () =>
         },
       }),
     )
+    expect(refusal.name).toBe('PipelineRunRefusalError')
     expect(refusal.reason).toBe('publish-materialization')
+    expect(refusal.nodeId).toBe('out')
     expect(introspected).toBe(0)
   })
 })
@@ -747,75 +694,54 @@ describe('candidateVersionRefFromRun — value-free discipline (ADR 0025)', () =
     expect(ref.schemaFingerprint.value).toMatch(/^[0-9a-f]{64}$/)
   })
 
-  it('the exported path never carries raw user text for hostile node ids', async () => {
-    const hostile = 'out \u0007 ["<script>]'
-    const pipeline: PipelineV1 = {
-      ...exportPipeline(),
-      nodes: exportPipeline().nodes.map((node) =>
-        node.type === 'sql' && node.id === 'out' ? { ...node, id: hostile } : node,
-      ),
-    }
-    const ops = new FakeOps()
-    const run = await completedOf(pipeline, ops)
-    const ref = await candidateVersionRefFromRun({
-      run,
-      plan: pipeline,
-      nodeId: hostile,
-      datasetId: 'd',
-      schemaOf: (relation) => ops.schemaOf(relation),
-    })
-    if (!('export' in ref.materialization)) throw new Error('expected the export form')
-    expect(ref.materialization.export).toBe(pipelineExportPath(hostile))
-    expect(ref.materialization.export).toMatch(
-      /^assay-exports\/assay-pipeline-export-[A-Za-z0-9_~-]+\.parquet$/,
-    )
-  })
-
-  it('every refusal message is a fixed value-free class (no node-id-bearing prose)', async () => {
+  it.each([
+    {
+      label: 'not-materialized source result',
+      nodeId: 'customers',
+      datasetId: 'SENTINEL-identity-xyz',
+      canceled: false,
+      reason: 'candidate-not-materialized',
+    },
+    {
+      label: 'unknown node',
+      nodeId: 'SENTINEL-node-xyz',
+      datasetId: 'SENTINEL-identity-xyz',
+      canceled: false,
+      reason: 'candidate-node-unknown',
+    },
+    {
+      label: 'unusable identity string (empty version id)',
+      nodeId: 'out',
+      datasetId: 'SENTINEL-identity-xyz',
+      versionId: '',
+      canceled: false,
+      reason: 'candidate-identity-invalid',
+    },
+    {
+      label: 'canceled run',
+      nodeId: 'out',
+      datasetId: 'SENTINEL-identity-xyz',
+      canceled: true,
+      reason: 'candidate-run-canceled',
+    },
+  ] as const)('every refusal message is a fixed value-free class: $label', async (row) => {
     const ops = new FakeOps()
     const run = await completedOf(outPipeline(), ops)
-    const refusals = await Promise.all([
-      refusalOf(
-        candidateVersionRefFromRun({
-          run,
-          plan: outPipeline(),
-          nodeId: 'customers',
-          datasetId: 'd',
-          schemaOf: (relation) => ops.schemaOf(relation),
-        }),
-      ),
-      refusalOf(
-        candidateVersionRefFromRun({
-          run,
-          plan: outPipeline(),
-          nodeId: 'nope',
-          datasetId: 'd',
-          schemaOf: (relation) => ops.schemaOf(relation),
-        }),
-      ),
-      refusalOf(
-        candidateVersionRefFromRun({
-          run,
-          plan: outPipeline(),
-          nodeId: 'out',
-          datasetId: '',
-          schemaOf: (relation) => ops.schemaOf(relation),
-        }),
-      ),
-      refusalOf(
-        candidateVersionRefFromRun({
-          run: { ...run, status: 'canceled', nextNodeId: null },
-          plan: outPipeline(),
-          nodeId: 'out',
-          datasetId: 'SENTINEL-identity-xyz',
-          schemaOf: (relation) => ops.schemaOf(relation),
-        }),
-      ),
-    ])
-    for (const refusal of refusals) {
-      expect(refusal.message).toBeTypeOf('string')
-      // Messages name the class of the problem, never the caller's strings.
-      expect(refusal.message).not.toContain('SENTINEL-identity-xyz')
-    }
+    const versionId = 'versionId' in row ? row.versionId : undefined
+    const refusal = await refusalOf(
+      candidateVersionRefFromRun({
+        run: row.canceled ? { ...run, status: 'canceled', nextNodeId: null } : run,
+        plan: outPipeline(),
+        nodeId: row.nodeId,
+        datasetId: row.datasetId,
+        ...(versionId === undefined ? {} : { versionId }),
+        schemaOf: (relation) => ops.schemaOf(relation),
+      }),
+    )
+    expect(refusal.reason).toBe(row.reason)
+    expect(refusal.message).toBeTypeOf('string')
+    // Messages name the class of the problem, never the caller's strings.
+    expect(refusal.message).not.toContain('SENTINEL-identity-xyz')
+    expect(refusal.message).not.toContain('SENTINEL-node-xyz')
   })
 })

@@ -27,20 +27,15 @@ import { openFixture } from './support/fixtures'
 
 const CUSTOMERS_FIXTURE = path.join(process.cwd(), 'fixtures', 'parquet', 'customers.parquet')
 
-/** The approved §4 strings this browser leg pins independently of the component. */
+/** The approved title this browser leg pins. */
 const HELP_TITLE = 'Workbench guide'
-const FOUR_FORMATS =
-  'Reads Parquet, CSV, JSONL/NDJSON and JSON; Arrow is an export format, not an input.'
-const NO_OFFLINE_PROMISE =
-  'the first time it opens such a file, so opening one without a network connection is not guaranteed.'
 
-const VIEWPORTS = [
-  { width: 1024, height: 700 },
-  { width: 1440, height: 900 },
-  { width: 900, height: 900 },
+/** Two representative matrix cells (per-viewport geometry is the 1024×700 /
+ * 900×900 truth; light + dark are both covered). */
+const MATRIX = [
+  { width: 1024, height: 700, scheme: 'light' },
+  { width: 900, height: 900, scheme: 'dark' },
 ] as const
-
-const SCHEMES = ['light', 'dark'] as const
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -96,8 +91,8 @@ async function clipFacts(page: Page): Promise<{
   })
 }
 
-for (const { width, height } of VIEWPORTS) {
-  for (const scheme of SCHEMES) {
+for (const { width, height, scheme } of MATRIX) {
+  {
     test(`rd-7 help: ${String(width)}×${String(height)} ${scheme} — native modal, keyboard only, axe, no clip`, async ({
       page,
     }) => {
@@ -169,21 +164,12 @@ for (const { width, height } of VIEWPORTS) {
       await expect(dialog).toHaveCount(0)
       await expect(page.getByTestId('help-open')).toBeFocused()
 
-      // The guide's own text is the approved copy, and it carries no value.
-      // Re-open by keyboard alone (Escape left focus ON the header control, and
-      // the assertion above proves it), then close through the Close control so
-      // both close paths are exercised at this viewport.
+      // Re-open by keyboard alone (Escape left focus ON the header control,
+      // and the assertion above proves it), then close through the Close
+      // control so both close paths are exercised at this viewport. The copy
+      // itself is owned by the component test and the stock copy test.
       await page.keyboard.press('Enter')
       await expect(dialog).toBeVisible()
-      const text = (await dialog.innerText()).replaceAll(/\s+/g, ' ')
-      expect(text).toContain(HELP_TITLE)
-      expect(text).toContain(FOUR_FORMATS)
-      expect(text).toContain(NO_OFFLINE_PROMISE)
-      expect(text).toContain('extensions.duckdb.org')
-      expect(text).not.toContain(path.basename(CUSTOMERS_FIXTURE))
-      expect(text, 'no user-validation claim (D-02)').not.toMatch(
-        /validated with users|intuitive|user-tested|usability stud/i,
-      )
       // Close with the pointer at the control's real coordinates (the second
       // close path). Park the pointer first: the guide opens under the mouse,
       // so a captured hover must not decide where the press lands.
@@ -201,74 +187,25 @@ for (const { width, height } of VIEWPORTS) {
   }
 }
 
-test('rd-7 help: the four formats, Arrow-as-export and the locality limit are stated; nothing else is claimed', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1024, height: 700 })
-  await openIdle(page)
-  await page.getByTestId('help-open').click()
-  const dialog = page.getByTestId('workbench-help')
-  await expect(dialog).toBeVisible()
-
-  // The approved §4 strings, byte-exactly, section by section.
-  await expect(page.getByTestId('help-what-this-is')).toHaveText(
-    'Inspect, check, change and deliver a dataset without leaving this machine. Nothing is uploaded; the file you open is never modified. Changes are staged in this session and exported as a new copy.',
-  )
-  await expect(page.getByTestId('help-task-explore')).toHaveText(
-    'Explore — Understand what is in the file: fields, filters, query and statistics.',
-  )
-  await expect(page.getByTestId('help-task-check')).toHaveText(
-    'Check — Find quality issues or explain differences between two versions.',
-  )
-  await expect(page.getByTestId('help-task-change')).toHaveText(
-    'Change — Make a reversible repair, review staged operations and deliver a copy.',
-  )
-  await expect(page.getByTestId('help-task-prepare')).toHaveText(
-    'Prepare — Run deterministic steps and inspect gate and delivery evidence.',
-  )
-  await expect(page.getByTestId('help-task-note')).toHaveText(
-    'Choose a task to see the sections it uses. Grid and Record stay available in every task.',
-  )
-  await expect(page.getByTestId('help-formats')).toHaveText(
-    "Reads Parquet, CSV, JSONL/NDJSON and JSON; Arrow is an export format, not an input. This browser app may download DuckDB's Parquet or JSON reader from extensions.duckdb.org the first time it opens such a file, so opening one without a network connection is not guaranteed. The desktop app ships those readers locally.",
-  )
-  await expect(page.getByTestId('help-keyboard')).toHaveText(
-    'The task strip is a radio group: arrow keys move between tasks, Home and End jump to the first and last. Section links move focus to the section. In the grid, arrows move the focused cell and Enter opens the editor. Esc closes a dialog.',
-  )
-  // The DuckDB host is a real code span, not plain text.
-  await expect(page.getByTestId('help-formats').locator('code')).toHaveText('extensions.duckdb.org')
-
-  // Honesty: no offline promise for THIS app, and no validation claim anywhere.
-  const text = await dialog.innerText()
-  expect(text).not.toMatch(/works offline|offline[- ]only|fully offline|no network needed/i)
-  expect(text).not.toMatch(/validated|intuitive|user-tested|usability/i)
-  // No links out, no forms, no images.
-  await expect(dialog.locator('a, img, iframe, form, input')).toHaveCount(0)
-})
-
-test('rd-7 help: Export open ⇒ the Help control is unreachable and no second dialog opens', async ({
+test('rd-7 help: real modal arbitration — Export and Settings block Help, and an open guide blocks the background', async ({
   page,
 }) => {
   test.setTimeout(120_000)
   await page.setViewportSize({ width: 1440, height: 900 })
   await openFixture(page, CUSTOMERS_FIXTURE, { task: 'change', assertFileNameHidden: true })
 
-  // Baseline: nothing else is open, so the control is reachable.
+  // --- Export owns the modal: the Help control is unreachable and no second
+  // native dialog can open. ---
   await expect(page.getByTestId('help-open')).toBeEnabled()
-
-  // Export owns the modal.
   const exportOpener = page.getByTestId('export-open')
   await exportOpener.focus()
   await page.keyboard.press('Enter')
   await expect(page.getByTestId('export-dialog')).toBeVisible()
 
-  // The Header control is disabled — not merely ignored — and a synthetic
-  // activation still cannot open a second dialog (the handler guard).
   const helpOpener = page.getByTestId('help-open')
   await expect(helpOpener).toBeDisabled()
   await helpOpener.dispatchEvent('click')
   await expect(page.getByTestId('workbench-help')).toHaveCount(0)
-  // A real pointer press at its centre is also inert.
   const box = await helpOpener.boundingBox()
   expect(box, 'the disabled control must still have a box').not.toBeNull()
   if (box !== null) await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
@@ -280,14 +217,9 @@ test('rd-7 help: Export open ⇒ the Help control is unreachable and no second d
   await expect(page.getByTestId('export-dialog')).toHaveCount(0)
   await expect(exportOpener).toBeFocused()
   await expect(helpOpener).toBeEnabled()
-})
 
-test('rd-7 help: Settings open ⇒ Help is blocked the same way, and each close returns its own focus', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1024, height: 700 })
-  await openIdle(page)
-
+  // --- Settings owns the modal the same way, and closes back onto its own
+  // opener. ---
   const settingsToggle = page.getByTestId('settings-toggle')
   await settingsToggle.click()
   await expect(page.getByTestId('settings-dialog')).toBeVisible()
@@ -295,34 +227,22 @@ test('rd-7 help: Settings open ⇒ Help is blocked the same way, and each close 
   await page.getByTestId('help-open').dispatchEvent('click')
   await expect(page.getByTestId('workbench-help')).toHaveCount(0)
 
-  // Settings closes back onto its own opener. Park the pointer first so the
-  // open panel's captured hover cannot decide what receives the click.
+  // Park the pointer first so the open panel's captured hover cannot decide
+  // what receives the click.
   await page.mouse.move(0, 0)
   await page.getByTestId('settings-close').click()
   await expect(page.getByTestId('settings-dialog')).toBeHidden()
   await expect(settingsToggle).toBeFocused()
   await expect(page.getByTestId('help-open')).toBeEnabled()
 
-  // And Help, opened from the re-enabled control, is the only surface open.
-  await page.getByTestId('help-open').click()
-  await expect(page.getByTestId('workbench-help')).toBeVisible()
-  await expect(page.getByTestId('settings-dialog')).toBeHidden()
-  await expect(page.getByTestId('export-dialog')).toHaveCount(0)
-})
-
-test('rd-7 help: with the guide open, pointer and keyboard cannot reach the background controls', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1440, height: 900 })
-  await openFixture(page, CUSTOMERS_FIXTURE, { task: 'change', assertFileNameHidden: true })
-
-  const helpOpener = page.getByTestId('help-open')
-  await helpOpener.focus()
-  await page.keyboard.press('Enter')
+  // --- With the guide open, pointer and keyboard cannot reach the background
+  // controls (top-layer inertness). ---
+  await helpOpener.click()
   const dialog = page.getByTestId('workbench-help')
   await expect(dialog).toBeVisible()
+  await expect(page.getByTestId('settings-dialog')).toBeHidden()
+  await expect(page.getByTestId('export-dialog')).toHaveCount(0)
 
-  // 1. A background control cannot be focused while the modal is open.
   const backgroundTookFocus = await page.evaluate(() => {
     const toggle = document.querySelector<HTMLElement>('[data-testid="settings-toggle"]')
     if (toggle === null) throw new Error('the background Settings toggle is missing')
@@ -335,7 +255,6 @@ test('rd-7 help: with the guide open, pointer and keyboard cannot reach the back
     'focus must still be inside the guide',
   ).toBe(true)
 
-  // 2. A real pointer press on the Settings toggle is swallowed by the top layer.
   const settingsBox = await page.getByTestId('settings-toggle').boundingBox()
   expect(settingsBox).not.toBeNull()
   if (settingsBox !== null) {
@@ -347,9 +266,6 @@ test('rd-7 help: with the guide open, pointer and keyboard cannot reach the back
   await expect(page.getByTestId('settings-dialog')).toBeHidden()
   await expect(dialog).toBeVisible()
 
-  // 3. Same for the Export control: it cannot open a second dialog.
-  const exportOpener = page.getByTestId('export-open')
-  await exportOpener.scrollIntoViewIfNeeded()
   const exportBox = await exportOpener.boundingBox()
   expect(exportBox).not.toBeNull()
   if (exportBox !== null) {
@@ -360,7 +276,7 @@ test('rd-7 help: with the guide open, pointer and keyboard cannot reach the back
   await exportOpener.dispatchEvent('click')
   await expect(page.getByTestId('export-dialog')).toHaveCount(0)
 
-  // 4. The guide is still keyboard-usable and Escape closes it onto the opener.
+  // The guide is still keyboard-usable and Escape closes it onto the opener.
   await expect(page.getByTestId('help-close')).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)

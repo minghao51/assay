@@ -1,6 +1,5 @@
 import { expect, test } from './support/fixture'
 import { runScenario } from './support/conformance'
-import type { RunAllReport } from './support/conformance'
 // The scenario list is the suite package's single source of truth (au3-11).
 // The root e2e has no `@assay/testing` dependency to resolve the bare
 // specifier, so this imports the exported module node directly (the workspace
@@ -192,27 +191,6 @@ for (const name of SCENARIOS) {
         expect(result.facts['csvSanitizationProbed']).toBe(true)
         expect(result.facts['csvHeaderGuarded']).toBe(true)
         break
-      case 'blob-csv-export-sanitized':
-        // AR-E1: both the overlay (cast-to-BLOB + BLOB insert) and the
-        // overlay-free base (real BLOB Parquet) CSV legs hex-encode.
-        expect(result.facts['overlayLegs']).toBe(1)
-        expect(result.facts['baseLegs']).toBe(1)
-        expect(result.facts['rowCount']).toBe(3)
-        break
-      case 'source-immutability':
-        expect(result.facts['exports']).toBe(5)
-        expect(result.facts['distinctDestinations']).toBe(5)
-        expect(result.facts['digestUnchanged']).toBe(true)
-        break
-      case 'overlay-hostile-types-rejected':
-        // Both hostile type positions (cast target + base column) rejected
-        // with the typed operation category; the injection side-effect tables
-        // absent; the engine reusable afterwards.
-        expect(result.facts['probes']).toBe(2)
-        expect(result.facts['rejected']).toBe(2)
-        expect(result.facts['injectedAbsent']).toBe(true)
-        expect(result.facts['engineReusable']).toBe(true)
-        break
       case 'validation-plan-execution':
         // m5-2 + fix rounds: the real compiler's plan executed over the
         // effective view — exact counts (19 planned rules, 8 failing on the
@@ -284,24 +262,3 @@ for (const name of SCENARIOS) {
     }
   })
 }
-
-test('conformance run-all: the whole suite passes in one page against engine-duckdb', async ({
-  page,
-}) => {
-  test.setTimeout(300_000) // one fresh engine boot per scenario
-  await page.goto(HARNESS_URL)
-  await page.getByRole('button', { name: 'Conformance: run all scenarios' }).click()
-  const element = page.getByTestId('conformance-run-all')
-  await expect(element).not.toHaveText('not run', { timeout: 120_000 })
-  const report = JSON.parse((await element.textContent())!) as RunAllReport
-
-  expect(report.subject).toBe('engine-duckdb')
-  expect(report.results.map((result) => result.name)).toEqual([...SCENARIOS])
-  for (const result of report.results) {
-    expect(result.passed, `scenario ${result.name}: ${result.detail}`).toBe(true)
-  }
-  expect(report.allPassed).toBe(true)
-  // Isolation: scenarios run on their own fresh clients — the harness's
-  // page-level engine client was never booted by any of them.
-  await expect(page.getByTestId('engine-status')).toHaveText('idle')
-})

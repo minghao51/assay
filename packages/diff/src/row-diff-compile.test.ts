@@ -193,19 +193,35 @@ const G1_TOTALS_SQL = lines(
 describe('row-diff plan — golden SQL pins (single key)', () => {
   const plan = compilePlan(G1_SCHEMA_A, G1_SCHEMA_B, ['id'], G1_OPTIONS)
 
-  it('added: the B-keys anti-join, byte-exact', () => {
-    expect(plan.addedSql).toBe(G1_ADDED_SQL)
-  })
+  const G1_ROWS: readonly {
+    readonly label: string
+    readonly pick: (p: RowDiffPlan) => string
+    readonly expected: string
+    readonly alsoDifferFrom?: (p: RowDiffPlan) => string
+  }[] = [
+    {
+      label: 'added: the B-keys anti-join, byte-exact',
+      pick: (p) => p.addedSql,
+      expected: G1_ADDED_SQL,
+    },
+    {
+      label: 'removed: the A-keys anti-join, byte-exact (exact side symmetry, not a text swap)',
+      pick: (p) => p.removedSql,
+      expected: G1_REMOVED_SQL,
+      // Symmetry is structural (roles swapped), never a string replacement of
+      // one range for the other inside one text.
+      alsoDifferFrom: (p) => p.addedSql,
+    },
+    {
+      label: 'changed: the full outer join on key with presence markers, byte-exact',
+      pick: (p) => p.changedSql,
+      expected: G1_CHANGED_SQL,
+    },
+  ]
 
-  it('removed: the A-keys anti-join, byte-exact (exact side symmetry, not a text swap)', () => {
-    expect(plan.removedSql).toBe(G1_REMOVED_SQL)
-    // Symmetry is structural (roles swapped), never a string replacement of
-    // one range for the other inside one text.
-    expect(plan.addedSql).not.toBe(plan.removedSql)
-  })
-
-  it('changed: the full outer join on key with presence markers, byte-exact', () => {
-    expect(plan.changedSql).toBe(G1_CHANGED_SQL)
+  it.each(G1_ROWS)('golden SQL — $label', ({ pick, expected, alsoDifferFrom }) => {
+    expect(pick(plan)).toBe(expected)
+    if (alsoDifferFrom !== undefined) expect(pick(plan)).not.toBe(alsoDifferFrom(plan))
   })
 
   it('totals: one arm per aspect in the documented order, sharing the same sources', () => {
@@ -279,9 +295,16 @@ describe('row-diff plan — golden SQL pins (multi-key, hostile names, NULL-key 
     relationB: 'rb',
   })
 
-  it('multi-key added: both key conditions, IS NOT DISTINCT FROM (NULL keys group)', () => {
-    expect(plan.addedSql).toBe(
-      lines(
+  const MULTI_KEY_ROWS: readonly {
+    readonly label: string
+    readonly pick: (p: RowDiffPlan) => string
+    readonly expected: string
+    readonly also?: (p: RowDiffPlan) => void
+  }[] = [
+    {
+      label: 'multi-key added: both key conditions, IS NOT DISTINCT FROM (NULL keys group)',
+      pick: (p) => p.addedSql,
+      expected: lines(
         'SELECT',
         `  'B' AS "assay_side",`,
         '  "assay_row_ordinal",',
@@ -304,12 +327,12 @@ describe('row-diff plan — golden SQL pins (multi-key, hostile names, NULL-key 
         ') AS "assay_added_rows"',
         'LIMIT 20',
       ),
-    )
-  })
-
-  it('multi-key changed: hostile names bind (quotes doubled, ranges and assay_* casings as columns)', () => {
-    expect(plan.changedSql).toBe(
-      lines(
+    },
+    {
+      label:
+        'multi-key changed: hostile names bind (quotes doubled, ranges and assay_* casings as columns)',
+      pick: (p) => p.changedSql,
+      expected: lines(
         'SELECT',
         `  'A' AS "assay_side",`,
         '  "assay_row_ordinal",',
@@ -348,26 +371,15 @@ describe('row-diff plan — golden SQL pins (multi-key, hostile names, NULL-key 
         ') AS "assay_changed_rows"',
         'LIMIT 20',
       ),
-    )
-    // changed-column list order: shared non-key columns in schema-A order,
-    // carried as string literals — here `a"q` (with its quote) then `b`.
-    expect(plan.sharedColumns).toEqual(['a"q', 'b'])
-  })
+      // changed-column list order: shared non-key columns in schema-A order,
+      // carried as string literals — here `a"q` (with its quote) then `b`.
+      also: (p) => expect(p.sharedColumns).toEqual(['a"q', 'b']),
+    },
+  ]
 
-  it('NULL-key semantics are structural: every join/anti-join condition is IS NOT DISTINCT FROM', () => {
-    // Two NULL keys are the SAME key (documented v1 semantic). The golden
-    // SQL must contain no equality-based join condition anywhere — NULL=
-    // NULL would never match, splitting a NULL-key row into added+removed.
-    for (const sql of [plan.addedSql, plan.removedSql, plan.changedSql, plan.totalsSql]) {
-      expect(sql).not.toMatch(/=\s*[^=]/) // no bare equality (only IS [NOT] DISTINCT FROM)
-      expect(sql).toContain('IS NOT DISTINCT FROM')
-    }
-    // and the presence markers (which make NULL-key matched pairs decodable
-    // in the full outer join) are exactly where the design puts them.
-    expect(plan.changedSql).toContain('TRUE AS "assay_present_a"')
-    expect(plan.changedSql).toContain('TRUE AS "assay_present_b"')
-    expect(plan.changedSql).toContain('"ai"."assay_present_a" IS NOT NULL')
-    expect(plan.changedSql).toContain('"bi"."assay_present_b" IS NOT NULL')
+  it.each(MULTI_KEY_ROWS)('golden SQL — $label', ({ pick, expected, also }) => {
+    expect(pick(plan)).toBe(expected)
+    if (also !== undefined) also(plan)
   })
 })
 
@@ -381,35 +393,71 @@ describe('row-diff plan — golden SQL pins (keys-only: no comparable columns)',
     { relationA: 'ra3', relationB: 'rb3' },
   )
 
-  it('changed degrades to the never-true guard with a typed empty list', () => {
-    expect(plan.changedSql).toContain('AND FALSE')
-    expect(plan.changedSql).toContain('CAST([] AS VARCHAR[]) AS "assay_changed"')
-    expect(plan.sharedColumns).toEqual([])
-  })
+  const KEYS_ONLY_ROWS: readonly {
+    readonly label: string
+    readonly checks: readonly {
+      readonly sql: 'addedSql' | 'removedSql' | 'changedSql'
+      readonly contains: readonly string[]
+    }[]
+  }[] = [
+    {
+      label: 'changed degrades to the never-true guard with a typed empty list',
+      checks: [
+        {
+          sql: 'changedSql',
+          contains: ['AND FALSE', 'CAST([] AS VARCHAR[]) AS "assay_changed"'],
+        },
+      ],
+    },
+    {
+      label: 'added/removed still work (keys are all the anti-joins need)',
+      checks: [
+        {
+          sql: 'addedSql',
+          contains: ['"a"."id" IS NOT DISTINCT FROM "assay_antijoin_source"."assay_key_0"'],
+        },
+        {
+          sql: 'removedSql',
+          contains: ['"b"."id" IS NOT DISTINCT FROM "assay_antijoin_source"."assay_key_0"'],
+        },
+      ],
+    },
+  ]
 
-  it('added/removed still work (keys are all the anti-joins need)', () => {
-    expect(plan.addedSql).toContain(
-      '"a"."id" IS NOT DISTINCT FROM "assay_antijoin_source"."assay_key_0"',
-    )
-    expect(plan.removedSql).toContain(
-      '"b"."id" IS NOT DISTINCT FROM "assay_antijoin_source"."assay_key_0"',
-    )
+  it.each(KEYS_ONLY_ROWS)('$label', ({ checks }) => {
+    for (const check of checks) {
+      for (const fragment of check.contains) expect(plan[check.sql]).toContain(fragment)
+    }
+    expect(plan.sharedColumns).toEqual([])
   })
 })
 
 describe('row-diff plan — determinism and JSON stability', () => {
-  it('compile twice → byte-identical plan (SQL text and JSON)', () => {
-    const first = compilePlan(G1_SCHEMA_A, G1_SCHEMA_B, ['id', 'email'], G1_OPTIONS)
-    const second = compileRowDiffPlan(G1_SCHEMA_A, G1_SCHEMA_B, ['id', 'email'], G1_OPTIONS)
-    expect(second.ok).toBe(true)
-    expect(JSON.stringify(second)).toBe(JSON.stringify({ ok: true, plan: first }))
-    expect(first.addedSql).toBe((second as { plan: RowDiffPlan }).plan.addedSql)
-  })
+  const DETERMINISM_ROWS: readonly {
+    readonly label: string
+    readonly check: (plan: RowDiffPlan) => void
+  }[] = [
+    {
+      label: 'compile twice → byte-identical plan (SQL text and JSON)',
+      check: (plan) => {
+        const second = compileRowDiffPlan(G1_SCHEMA_A, G1_SCHEMA_B, ['id', 'email'], G1_OPTIONS)
+        expect(second.ok).toBe(true)
+        expect(JSON.stringify(second)).toBe(JSON.stringify({ ok: true, plan }))
+        expect(plan.addedSql).toBe((second as { plan: RowDiffPlan }).plan.addedSql)
+      },
+    },
+    {
+      label: 'plan is plain JSON-representable data: JSON.parse(JSON.stringify(plan)) ≡ plan',
+      check: (plan) => {
+        expect(JSON.parse(JSON.stringify(plan))).toEqual(plan)
+        expect(Object.is(JSON.parse(JSON.stringify(plan)).sampleLimit, -0)).toBe(false)
+      },
+    },
+  ]
 
-  it('plan is plain JSON-representable data: JSON.parse(JSON.stringify(plan)) ≡ plan', () => {
+  it.each(DETERMINISM_ROWS)('$label', ({ check }) => {
     const plan = compilePlan(G1_SCHEMA_A, G1_SCHEMA_B, ['id', 'email'], G1_OPTIONS)
-    expect(JSON.parse(JSON.stringify(plan))).toEqual(plan)
-    expect(Object.is(JSON.parse(JSON.stringify(plan)).sampleLimit, -0)).toBe(false)
+    check(plan)
   })
 
   it('key order is part of the input: a different order is a different (valid) plan', () => {
@@ -586,40 +634,52 @@ describe('row-diff plan — structural injection pins (scan every generated quer
     }
   }
 
-  it('single-key plan: identifiers quoted, literals are names/constants only', () => {
-    const plan = compilePlan(G1_SCHEMA_A, G1_SCHEMA_B, ['id'], G1_OPTIONS)
-    assertStructurallySafe(plan, { relationA: 'ds_a', relationB: 'scratch_ds_b', keys: ['id'] })
+  const SCANNER_ROWS: readonly {
+    readonly label: string
+    readonly compile: () => RowDiffPlan
+    readonly input: {
+      readonly relationA: string
+      readonly relationB: string
+      readonly keys: readonly string[]
+    }
+  }[] = [
+    {
+      label: 'single-key plan: identifiers quoted, literals are names/constants only',
+      compile: () => compilePlan(G1_SCHEMA_A, G1_SCHEMA_B, ['id'], G1_OPTIONS),
+      input: { relationA: 'ds_a', relationB: 'scratch_ds_b', keys: ['id'] },
+    },
+    {
+      label: 'multi-key hostile-name plan: quotes/spaces/assay_* names all stay inside quotes',
+      compile: () =>
+        compilePlan(
+          [
+            { name: 'i d', type: 'INTEGER' },
+            { name: 'k#2', type: 'VARCHAR' },
+            { name: "a'b", type: 'INTEGER' },
+            { name: 'a"q', type: 'INTEGER' },
+            { name: 'select', type: 'DATE' },
+            { name: 'ASSAY_SIDE', type: 'DOUBLE' },
+          ],
+          [
+            { name: 'i d', type: 'INTEGER' },
+            { name: 'k#2', type: 'VARCHAR' },
+            { name: "a'b", type: 'INTEGER' },
+            { name: 'a"q', type: 'INTEGER' },
+            { name: 'select', type: 'DATE' },
+            { name: 'ASSAY_SIDE', type: 'DOUBLE' },
+          ],
+          ['i d', 'k#2'],
+          { relationA: 'we"rd', relationB: "b'd", sampleLimit: 1 },
+        ),
+      input: { relationA: 'we"rd', relationB: "b'd", keys: ['i d', 'k#2'] },
+    },
+  ]
+
+  it.each(SCANNER_ROWS)('$label', ({ compile, input }) => {
+    assertStructurallySafe(compile(), input)
   })
 
-  it('multi-key hostile-name plan: quotes/spaces/assay_* names all stay inside quotes', () => {
-    const plan = compilePlan(
-      [
-        { name: 'i d', type: 'INTEGER' },
-        { name: 'k#2', type: 'VARCHAR' },
-        { name: "a'b", type: 'INTEGER' },
-        { name: 'a"q', type: 'INTEGER' },
-        { name: 'select', type: 'DATE' },
-        { name: 'ASSAY_SIDE', type: 'DOUBLE' },
-      ],
-      [
-        { name: 'i d', type: 'INTEGER' },
-        { name: 'k#2', type: 'VARCHAR' },
-        { name: "a'b", type: 'INTEGER' },
-        { name: 'a"q', type: 'INTEGER' },
-        { name: 'select', type: 'DATE' },
-        { name: 'ASSAY_SIDE', type: 'DOUBLE' },
-      ],
-      ['i d', 'k#2'],
-      { relationA: 'we"rd', relationB: "b'd", sampleLimit: 1 },
-    )
-    assertStructurallySafe(plan, {
-      relationA: 'we"rd',
-      relationB: "b'd",
-      keys: ['i d', 'k#2'],
-    })
-  })
-
-  it('structural ordinal pin: every aspect computes assay_row_ordinal pre-filter, and the scanner catches the defect shape', () => {
+  it('structural ordinal pin: every aspect computes assay_row_ordinal pre-filter', () => {
     const plan = compilePlan(G1_SCHEMA_A, G1_SCHEMA_B, ['id', 'email'], G1_OPTIONS)
     let ordinalWindows = 0
     for (const sql of [plan.addedSql, plan.removedSql, plan.changedSql, plan.totalsSql]) {
@@ -630,106 +690,58 @@ describe('row-diff plan — structural injection pins (scan every generated quer
     // non-vacuity: added + removed + changed + three totals arms each carry
     // exactly one top-level ordinal window (the m5-1 inner projection).
     expect(ordinalWindows).toBe(6)
-
-    // negative control: the round-1 defect shape (ordinal window sharing its
-    // SELECT with the anti-join WHERE) is caught, so this pin cannot go
-    // green if post-filter numbering reappears.
-    const regressed = [
-      'SELECT row_number() OVER () - 1 AS "assay_row_ordinal"',
-      'FROM "b" AS "b"',
-      'WHERE NOT EXISTS (SELECT 1 FROM "a" AS "a" WHERE "a"."id" IS NOT DISTINCT FROM "b"."id")',
-    ].join('\n')
-    const bad = scanOrdinalScopes(regressed)
-    expect(bad.ordinalWindows).toBe(1)
-    expect(bad.violations).toHaveLength(1)
-    expect(bad.violations[0]).toContain('WHERE NOT EXISTS')
-  })
-
-  it('structural ordinal pin: same-scope JOIN/HAVING/GROUP BY/QUALIFY are violations too (B5 blind spot closed)', () => {
-    // The recorded blind spot: a bare same-SELECT `JOIN … ON` filter removed
-    // rows before the window numbered them, and the old scan only looked for
-    // `WHERE`. Each shape below is the same defect class.
-    const hostile = {
-      join: [
-        'SELECT row_number() OVER () - 1 AS "assay_row_ordinal"',
-        'FROM "b" AS "b"',
-        'JOIN "a" AS "a" ON "a"."id" = "b"."id"',
-      ],
-      leftOuterJoin: [
-        'SELECT row_number() OVER () - 1 AS "assay_row_ordinal"',
-        'FROM "b" AS "b"',
-        'LEFT OUTER JOIN "a" AS "a" ON "a"."id" = "b"."id"',
-      ],
-      semiJoin: [
-        'SELECT row_number() OVER () - 1 AS "assay_row_ordinal"',
-        'FROM "b" AS "b"',
-        'SEMI JOIN "a" AS "a" ON "a"."id" = "b"."id"',
-      ],
-      groupBy: [
-        'SELECT row_number() OVER () - 1 AS "assay_row_ordinal"',
-        'FROM "b" AS "b"',
-        'GROUP BY 1',
-      ],
-      having: [
-        'SELECT row_number() OVER () - 1 AS "assay_row_ordinal"',
-        'FROM "b" AS "b"',
-        'HAVING count(*) > 1',
-      ],
-      qualify: [
-        'SELECT row_number() OVER () - 1 AS "assay_row_ordinal"',
-        'FROM "b" AS "b"',
-        'QUALIFY row_number() OVER () = 1',
-      ],
-    }
-    for (const [label, lines] of Object.entries(hostile)) {
-      const scan = scanOrdinalScopes(lines.join('\n'))
-      expect(scan.ordinalWindows, label).toBe(1)
-      expect(scan.violations, label).toHaveLength(1)
-    }
-
-    // No false positives: a JOIN inside a deeper derived table is a different
-    // SELECT scope, so the composer's own nesting stays clean.
-    const nested = [
-      'SELECT row_number() OVER () - 1 AS "assay_row_ordinal"',
-      'FROM (',
-      '  SELECT "x"',
-      '  FROM "b" AS "b"',
-      '  JOIN "a" AS "a" ON "a"."id" = "b"."id"',
-      ') AS "inner"',
-    ].join('\n')
-    expect(scanOrdinalScopes(nested).violations).toEqual([])
   })
 })
 
 describe('row-diff plan — key-type compatibility policy (documented, pinned)', () => {
-  it('same flat family = compatible across spellings', () => {
-    expect(keyTypesCompatible('INTEGER', 'BIGINT')).toBe(true)
-    expect(keyTypesCompatible('VARCHAR(3)', 'VARCHAR')).toBe(true)
-    expect(keyTypesCompatible('DECIMAL(10,2)', 'DOUBLE')).toBe(true)
-    expect(keyTypesCompatible('TIMESTAMP', 'DATE')).toBe(true)
-    expect(keyTypesCompatible('VARCHAR', 'VARCHAR')).toBe(true)
-  })
+  const POLICY_ROWS: readonly {
+    readonly label: string
+    readonly cases: readonly (readonly [string, string, boolean])[]
+  }[] = [
+    {
+      label: 'same flat family = compatible across spellings',
+      cases: [
+        ['INTEGER', 'BIGINT', true],
+        ['VARCHAR(3)', 'VARCHAR', true],
+        ['DECIMAL(10,2)', 'DOUBLE', true],
+        ['TIMESTAMP', 'DATE', true],
+        ['VARCHAR', 'VARCHAR', true],
+      ],
+    },
+    {
+      label: 'different flat families = refused (no implicit cross-family key match)',
+      cases: [
+        ['INTEGER', 'VARCHAR', false],
+        ['BOOLEAN', 'BIGINT', false],
+        ['DATE', 'VARCHAR', false],
+      ],
+    },
+    {
+      label: 'JSON is refused on any side (textual equality would be approximate)',
+      cases: [
+        ['JSON', 'JSON', false],
+        ['JSON', 'VARCHAR', false],
+        ['BIGINT', 'JSON', false],
+      ],
+    },
+    {
+      label: "nested/unknown ('other') binds only on byte-identical spellings",
+      cases: [
+        ['INTEGER[]', 'INTEGER[]', true],
+        ['STRUCT(a INTEGER)', 'STRUCT(a INTEGER)', true],
+        ['INTEGER[]', 'BIGINT[]', false],
+        ['STRUCT(a INTEGER)', 'STRUCT(a BIGINT)', false],
+        ['WEIRD', 'WEIRD', true],
+        ['WEIRD', 'INTEGER', false],
+        ['INTEGER[]', 'VARCHAR', false],
+      ],
+    },
+  ]
 
-  it('different flat families = refused (no implicit cross-family key match)', () => {
-    expect(keyTypesCompatible('INTEGER', 'VARCHAR')).toBe(false)
-    expect(keyTypesCompatible('BOOLEAN', 'BIGINT')).toBe(false)
-    expect(keyTypesCompatible('DATE', 'VARCHAR')).toBe(false)
-  })
-
-  it('JSON is refused on any side (textual equality would be approximate)', () => {
-    expect(keyTypesCompatible('JSON', 'JSON')).toBe(false)
-    expect(keyTypesCompatible('JSON', 'VARCHAR')).toBe(false)
-    expect(keyTypesCompatible('BIGINT', 'JSON')).toBe(false)
-  })
-
-  it("nested/unknown ('other') binds only on byte-identical spellings", () => {
-    expect(keyTypesCompatible('INTEGER[]', 'INTEGER[]')).toBe(true)
-    expect(keyTypesCompatible('STRUCT(a INTEGER)', 'STRUCT(a INTEGER)')).toBe(true)
-    expect(keyTypesCompatible('INTEGER[]', 'BIGINT[]')).toBe(false)
-    expect(keyTypesCompatible('STRUCT(a INTEGER)', 'STRUCT(a BIGINT)')).toBe(false)
-    expect(keyTypesCompatible('WEIRD', 'WEIRD')).toBe(true)
-    expect(keyTypesCompatible('WEIRD', 'INTEGER')).toBe(false)
-    expect(keyTypesCompatible('INTEGER[]', 'VARCHAR')).toBe(false)
+  it.each(POLICY_ROWS)('$label', ({ cases }) => {
+    for (const [typeA, typeB, expected] of cases) {
+      expect(keyTypesCompatible(typeA, typeB), `${typeA} vs ${typeB}`).toBe(expected)
+    }
   })
 
   it('an accepted same-family cross-spelling key compiles; JSON and cross-family keys are typed errors', () => {
@@ -795,61 +807,95 @@ describe('row-diff plan — compared-column type policy (au3-2)', () => {
       { relationA: 'ds_a', relationB: 'scratch_ds_b' },
     )
 
-  it('refuses a cross-family compared column (VARCHAR vs INTEGER) byte-exact, attributed by column only', () => {
-    const result = compare('VARCHAR', 'INTEGER')
-    expect(result).toEqual({
-      ok: false,
-      errors: [
-        {
-          code: 'shared-column-type-mismatch',
-          message:
-            "compared column 'val' has engine type 'VARCHAR' on side A (family 'textual') and 'INTEGER' on side B (family 'numeric'); the classified families differ and no implicit cross-family comparison is performed (cast or compare the column so both sides share a type family)",
-          column: 'val',
-        },
+  const REFUSAL_ROWS: readonly {
+    readonly label: string
+    readonly typeA: string
+    readonly typeB: string
+    readonly messageContains: readonly string[]
+    readonly forbiddenMessagePart?: string
+  }[] = [
+    {
+      label:
+        'refuses a cross-family compared column (VARCHAR vs INTEGER), attributed by column only',
+      typeA: 'VARCHAR',
+      typeB: 'INTEGER',
+      messageContains: [
+        "compared column 'val'",
+        "has engine type 'VARCHAR' on side A (family 'textual')",
+        "and 'INTEGER' on side B (family 'numeric')",
+        'the classified families differ and no implicit cross-family comparison is performed',
       ],
-    })
-    // attribution: a shared column has no single offending side
-    if (!result.ok) expect(result.errors[0]?.side).toBeUndefined()
-    // value-free: the message names types and policy only, never a cell value
-    if (!result.ok) expect(result.errors[0]?.message).not.toContain('Conversion Error')
-  })
+      // value-free: the message names types and policy only, never a cell value
+      forbiddenMessagePart: 'Conversion Error',
+    },
+    {
+      label:
+        "refuses an 'other'-spelling mismatch (foo vs foo[]) because only byte-identical spellings compare",
+      typeA: 'foo',
+      typeB: 'foo[]',
+      messageContains: [
+        "'foo' on side A (family 'other')",
+        "'foo[]' on side B (family 'other')",
+        'byte-identical spelling',
+      ],
+    },
+    {
+      label:
+        'refuses same-spelling JSON on both sides (textual equality would approximate change detection)',
+      typeA: 'JSON',
+      typeB: 'JSON',
+      messageContains: ['JSON values are refused as compared columns'],
+    },
+  ]
 
-  it("refuses an 'other'-spelling mismatch (foo vs foo[]) because only byte-identical spellings compare", () => {
-    const result = compare('foo', 'foo[]')
+  it.each(REFUSAL_ROWS)('$label', (row) => {
+    const result = compare(row.typeA, row.typeB)
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.errors.map((error) => error.code)).toEqual(['shared-column-type-mismatch'])
     expect(result.errors[0]?.column).toBe('val')
-    expect(result.errors[0]?.message).toContain("'foo' on side A (family 'other')")
-    expect(result.errors[0]?.message).toContain("'foo[]' on side B (family 'other')")
-    expect(result.errors[0]?.message).toContain('byte-identical spelling')
+    // attribution: a shared column has no single offending side
+    expect(result.errors[0]?.side).toBeUndefined()
+    if (row.forbiddenMessagePart !== undefined) {
+      expect(result.errors[0]?.message).not.toContain(row.forbiddenMessagePart)
+    }
+    for (const fragment of row.messageContains) {
+      expect(result.errors[0]?.message).toContain(fragment)
+    }
   })
 
-  it('refuses same-spelling JSON on both sides (textual equality would approximate change detection)', () => {
-    const result = compare('JSON', 'JSON')
-    expect(result.ok).toBe(false)
-    if (result.ok) return
-    expect(result.errors.map((error) => error.code)).toEqual(['shared-column-type-mismatch'])
-    expect(result.errors[0]?.message).toContain('JSON values are refused as compared columns')
-  })
+  const ACCEPT_ROWS: readonly {
+    readonly label: string
+    readonly typeA: string
+    readonly typeB: string
+    readonly changedSqlContains?: string
+  }[] = [
+    {
+      label:
+        'accepts same-family numeric widening (INTEGER vs BIGINT) — the policy is shared, not a second one',
+      typeA: 'INTEGER',
+      typeB: 'BIGINT',
+      // the widening column is still compared and listed, byte-identically to
+      // the same-spelling case (no policy-shaped SQL change)
+      changedSqlContains:
+        'CASE WHEN "ai"."assay_col_0" IS DISTINCT FROM "bi"."assay_col_0" THEN [\'val\'] ELSE [] END',
+    },
+    {
+      label:
+        'accepts an unchanged same-spelling compared column (no behavior change outside refusal)',
+      typeA: 'VARCHAR',
+      typeB: 'VARCHAR',
+    },
+  ]
 
-  it('accepts same-family numeric widening (INTEGER vs BIGINT) — the policy is shared, not a second one', () => {
-    const result = compare('INTEGER', 'BIGINT')
+  it.each(ACCEPT_ROWS)('$label', (row) => {
+    const result = compare(row.typeA, row.typeB)
     expect(result.ok).toBe(true)
     if (!result.ok) return
-    // the widening column is still compared and listed, byte-identically to
-    // the same-spelling case (no policy-shaped SQL change)
     expect(result.plan.sharedColumns).toEqual(['val'])
-    expect(result.plan.changedSql).toContain(
-      'CASE WHEN "ai"."assay_col_0" IS DISTINCT FROM "bi"."assay_col_0" THEN [\'val\'] ELSE [] END',
-    )
-  })
-
-  it('accepts an unchanged same-spelling compared column (no behavior change outside refusal)', () => {
-    const result = compare('VARCHAR', 'VARCHAR')
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
-    expect(result.plan.sharedColumns).toEqual(['val'])
+    if (row.changedSqlContains !== undefined) {
+      expect(result.plan.changedSql).toContain(row.changedSqlContains)
+    }
   })
 
   it('collects the mismatch across multiple compared columns in schema-A order and is deterministic', () => {

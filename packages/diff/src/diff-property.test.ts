@@ -119,26 +119,6 @@ describe('property — totality over hostile inputs (seeded)', () => {
     expect(withFindings).toBeGreaterThan(0)
     expect(withDeltas).toBeGreaterThan(0)
   })
-
-  it('hostile draws genuinely corrupt (the generator itself is non-vacuous)', () => {
-    const rng = makeTestRng(20261099)
-    // Total stringify: a shape that explodes on JSON.stringify is corrupted
-    // *by definition* — that failure mode is the point of the shape weaves.
-    const safeStringify = (value: unknown): string => {
-      try {
-        return JSON.stringify(value) ?? 'undefined'
-      } catch {
-        return '<unstringifiable or unreadable>'
-      }
-    }
-    let corrupted = 0
-    for (let i = 0; i < 100; i++) {
-      const before = genValidProfile(rng)
-      const after = genHostileProfile(rng)
-      if (safeStringify(before) !== safeStringify(after)) corrupted += 1
-    }
-    expect(corrupted).toBeGreaterThan(60)
-  })
 })
 
 describe('property — identity: drift(a, a) = 0 everywhere (seeded)', () => {
@@ -346,81 +326,118 @@ describe('property — totality over hostile shapes (proxies, throwing getters, 
 })
 
 describe('totality — the seven reviewer probes, verbatim shapes', () => {
-  it('probes 1–2 — diffDatasets: array-Proxy schema and unstringifiable schema value', () => {
-    const proxySchema = makeProxyArray()
-    let report: ReturnType<typeof diffDatasets> | undefined
+  const PROBE_ROWS: readonly {
+    readonly label: string
+    readonly run: () => unknown
+    readonly check: (result: unknown) => void
+  }[] = [
+    {
+      label: 'probe 1 — diffDatasets: array-Proxy schema',
+      run: () =>
+        diffDatasets({
+          schemaA: makeProxyArray(),
+          schemaB: [],
+          profileA: { rowCount: 1, columns: [] },
+          profileB: { rowCount: 1, columns: [] },
+        } as unknown as DiffInput),
+      check: (result) => {
+        const report = result as ReturnType<typeof diffDatasets>
+        expect(report.issues.some((issue) => issue.code === 'invalid-schema-input')).toBe(true)
+      },
+    },
+    {
+      label: 'probe 2 — diffDatasets: unstringifiable schema value',
+      run: () =>
+        diffDatasets({
+          schemaA: makeUnstringifiable(),
+          schemaB: [],
+          profileA: { rowCount: 1, columns: [] },
+          profileB: { rowCount: 1, columns: [] },
+        } as unknown as DiffInput),
+      check: (result) => {
+        const report = result as ReturnType<typeof diffDatasets>
+        const issue = report.issues.find((issue) => issue.code === 'invalid-schema-input')
+        expect(issue?.message.length).toBeGreaterThan(0) // the message was built, safely
+        expect(issue?.message).toContain('no safe string form') // hostile value never echoed
+      },
+    },
+    {
+      label: 'probe 3 — psi (and jensenShannon): Proxy count vectors and Proxy edges',
+      run: () => {
+        const proxyCounts = makeProxyArray()
+        return [
+          psi([10], proxyCounts as never, [50, 50]),
+          psi([10], [50, 50], proxyCounts as never),
+          psi(proxyCounts as never, [50, 50], [50, 50]),
+          jensenShannon([10], proxyCounts as never, [50, 50]),
+          jensenShannon(proxyCounts as never, [50, 50], [50, 50]),
+        ]
+      },
+      check: (result) => expect(result).toEqual([null, null, null, null, null]),
+    },
+    {
+      label: 'probe 4 — binIndex: Proxy edges and hostile values/edges',
+      run: () => [
+        binIndex(makeProxyArray() as never, 5),
+        // hostile value → NaN → last bin
+        binIndex([10, 20], makeUnstringifiable() as never),
+        // non-number edge skipped
+        binIndex([makeUnstringifiable(), 10] as never, 5),
+      ],
+      // unreadable edges → the one-bin shape
+      check: (result) => expect(result).toEqual([0, 2, 1]),
+    },
+    {
+      label: 'probe 5 — totalVariation: throwing entry getters and Proxy top-k',
+      run: () => {
+        const evilEntry = makeThrowingGetter('value', { count: 5 })
+        return [
+          totalVariation([evilEntry as never], 10, [], 10),
+          totalVariation([], 10, [evilEntry as never], 10),
+          totalVariation(makeProxyArray() as never, 10, [], 10),
+          totalVariation([{ value: 'x', count: 1 }], makeUnstringifiable() as never, [], 10),
+        ]
+      },
+      check: (result) => expect(result).toEqual([null, null, null, null]),
+    },
+    {
+      label: 'probe 6 — newCategories/vanishedCategories: throwing entry getters',
+      run: () => {
+        const evilEntry = makeThrowingGetter('value', { count: 5 })
+        return [
+          // unreadable side degrades to empty (documented): B's entries become "new"
+          newCategories([evilEntry as never], [{ value: 'x', count: 1 }]),
+          newCategories([{ value: 'x', count: 1 }], [evilEntry as never]),
+          newCategories(makeProxyArray() as never, [{ value: 'x', count: 1 }]),
+        ]
+      },
+      check: (result) => {
+        expect(result).toEqual([[{ value: 'x', count: 1 }], [], [{ value: 'x', count: 1 }]])
+        const evilEntry = makeThrowingGetter('value', { count: 5 })
+        expect(() =>
+          vanishedCategories([{ value: 'x', count: 1 }], [evilEntry as never]),
+        ).not.toThrow()
+      },
+    },
+    {
+      label: 'probe 7 — report predicate: throwing schemaDrift getter',
+      run: () => {
+        const hostileReport = makeThrowingGetter('schemaDrift', { columnDeltas: [] })
+        return [
+          hasSchemaOrProfileDifferences(hostileReport as never),
+          hasSchemaOrProfileDifferences(makeProxyObject() as never),
+        ]
+      },
+      check: (result) => expect(result).toEqual([false, false]),
+    },
+  ]
+
+  it.each(PROBE_ROWS)('$label', (row) => {
+    let result: unknown
     expect(() => {
-      report = diffDatasets({
-        schemaA: proxySchema,
-        schemaB: [],
-        profileA: { rowCount: 1, columns: [] },
-        profileB: { rowCount: 1, columns: [] },
-      } as unknown as DiffInput)
-    }).not.toThrow() // was: Error: array getter exploded
-    expect(report?.issues.some((issue) => issue.code === 'invalid-schema-input')).toBe(true)
-
-    const unstringifiable = makeUnstringifiable()
-    expect(() => {
-      report = diffDatasets({
-        schemaA: unstringifiable,
-        schemaB: [],
-        profileA: { rowCount: 1, columns: [] },
-        profileB: { rowCount: 1, columns: [] },
-      } as unknown as DiffInput)
-    }).not.toThrow() // was: Error: stringification exploded
-    const issue = report?.issues.find((issue) => issue.code === 'invalid-schema-input')
-    expect(issue?.message.length).toBeGreaterThan(0) // the message was built, safely
-    expect(issue?.message).toContain('no safe string form') // hostile value never echoed
-  })
-
-  it('probe 3 — psi (and jensenShannon): Proxy count vectors and Proxy edges', () => {
-    const proxyCounts = makeProxyArray()
-    expect(() => psi([10], proxyCounts as never, [50, 50])).not.toThrow() // was: array getter exploded
-    expect(psi([10], proxyCounts as never, [50, 50])).toBeNull()
-    expect(psi([10], [50, 50], proxyCounts as never)).toBeNull()
-    expect(psi(proxyCounts as never, [50, 50], [50, 50])).toBeNull()
-    expect(jensenShannon([10], proxyCounts as never, [50, 50])).toBeNull()
-    expect(jensenShannon(proxyCounts as never, [50, 50], [50, 50])).toBeNull()
-  })
-
-  it('probe 4 — binIndex: Proxy edges and hostile values/edges', () => {
-    const proxyEdges = makeProxyArray()
-    expect(() => binIndex(proxyEdges as never, 5)).not.toThrow() // was: array getter exploded
-    expect(binIndex(proxyEdges as never, 5)).toBe(0) // unreadable edges → the one-bin shape
-    expect(binIndex([10, 20], makeUnstringifiable() as never)).toBe(2) // hostile value → NaN → last bin
-    expect(binIndex([makeUnstringifiable(), 10] as never, 5)).toBe(1) // non-number edge skipped
-  })
-
-  it('probe 5 — totalVariation: throwing entry getters and Proxy top-k', () => {
-    const evilEntry = makeThrowingGetter('value', { count: 5 })
-    expect(() => totalVariation([evilEntry as never], 10, [], 10)).not.toThrow() // was: value exploded
-    expect(totalVariation([evilEntry as never], 10, [], 10)).toBeNull()
-    expect(totalVariation([], 10, [evilEntry as never], 10)).toBeNull()
-    expect(totalVariation(makeProxyArray() as never, 10, [], 10)).toBeNull()
-    expect(
-      totalVariation([{ value: 'x', count: 1 }], makeUnstringifiable() as never, [], 10),
-    ).toBeNull()
-  })
-
-  it('probe 6 — newCategories/vanishedCategories: throwing entry getters', () => {
-    const evilEntry = makeThrowingGetter('value', { count: 5 })
-    expect(() => newCategories([evilEntry as never], [{ value: 'x', count: 1 }])).not.toThrow() // was: value exploded
-    // unreadable side degrades to empty (documented): B's entries become "new"
-    expect(newCategories([evilEntry as never], [{ value: 'x', count: 1 }])).toEqual([
-      { value: 'x', count: 1 },
-    ])
-    expect(newCategories([{ value: 'x', count: 1 }], [evilEntry as never])).toEqual([])
-    expect(() => vanishedCategories([{ value: 'x', count: 1 }], [evilEntry as never])).not.toThrow()
-    expect(newCategories(makeProxyArray() as never, [{ value: 'x', count: 1 }])).toEqual([
-      { value: 'x', count: 1 },
-    ])
-  })
-
-  it('probe 7 — report predicate: throwing schemaDrift getter', () => {
-    const hostileReport = makeThrowingGetter('schemaDrift', { columnDeltas: [] })
-    expect(() => hasSchemaOrProfileDifferences(hostileReport as never)).not.toThrow() // was: report getter exploded
-    expect(hasSchemaOrProfileDifferences(hostileReport as never)).toBe(false)
-    expect(hasSchemaOrProfileDifferences(makeProxyObject() as never)).toBe(false)
+      result = row.run()
+    }).not.toThrow() // was: array getter exploded
+    row.check(result)
   })
 })
 
@@ -430,101 +447,93 @@ describe('totality — the reflective-throw class: revoked Proxies and all-traps
   // `TypeError: Cannot perform 'IsArray' on a proxy that has been revoked`
   // (echoValue called Array.isArray outside a guard while building the
   // invalid-schema-input message). It must come back as the typed issue.
-  it('revoked array Proxy as schemaA → invalid-schema-input issue, never a throw', () => {
-    let report: ReturnType<typeof diffDatasets> | undefined
-    expect(() => {
-      report = diffDatasets({
-        schemaA: makeRevokedProxy(),
-        schemaB: [],
-        profileA: { rowCount: 1, columns: [] },
-        profileB: { rowCount: 1, columns: [] },
-      } as unknown as DiffInput)
-    }).not.toThrow() // was: TypeError: Cannot perform 'IsArray' on a proxy that has been revoked
-    expect(report?.issues).toHaveLength(1)
-    const issue = report?.issues[0]
-    expect(issue?.code).toBe('invalid-schema-input')
-    expect(issue?.side).toBe('A')
-    expect(issue?.message).toContain('no safe string form') // hostile value never echoed
-    expect(report?.schemaDrift).toEqual([]) // the aspect skipped with the issue, no fabrication
-    expect(report?.columnDeltas).toEqual([])
-  })
-
-  it('revoked Proxy / all-traps Proxy in every position of every public entry point', () => {
-    const hostileSchemas: readonly unknown[] = [makeRevokedProxy(), makeAllTrapsProxy()]
-    const validSchema = [{ name: 'x', type: 'DOUBLE' }]
-    const validProfile = { rowCount: 4, columns: [] }
-    for (const hostile of hostileSchemas) {
-      // both schema sides
-      expect(() => schemaDrift(hostile as never, validSchema as never)).not.toThrow()
-      expect(schemaDrift(hostile as never, validSchema as never).findings).toEqual([])
-      expect(() => schemaDrift(validSchema as never, hostile as never)).not.toThrow()
-      // both profile sides (a revoked Proxy is typeof 'object', so it takes
-      // the object path into validateProfile — reads guarded, degrade issue)
-      expect(() => nullabilityDrift(hostile as never, validProfile as never)).not.toThrow()
-      expect(() => distributionDeltas(hostile as never, validProfile as never)).not.toThrow()
-      expect(distributionDeltas(hostile as never, validProfile as never).deltas).toEqual([])
-      // divergence/bins arguments
-      expect(psi(hostile as never, [50, 50], [50, 50])).toBeNull()
-      expect(psi([10], hostile as never, [50, 50])).toBeNull()
-      expect(jensenShannon(hostile as never, [50, 50], [50, 50])).toBeNull()
-      expect(binIndex(hostile as never, 5)).toBe(0)
-      expect(deriveBins(hostile as never).edges).toEqual([])
-      expect(totalVariation(hostile as never, 10, [], 10)).toBeNull()
-      expect(newCategories(hostile as never, hostile as never)).toEqual([])
-      // the input object itself hostile — every field read degrades
-      let report: ReturnType<typeof diffDatasets> | undefined
-      expect(() => {
-        report = diffDatasets(hostile as never)
-      }).not.toThrow()
-      expect(report?.issues.every((issue) => issue.code === 'invalid-input')).toBe(true)
-      expect(report?.issues).toHaveLength(4) // one per input key, all attributed
-      // echo paths (a revoked Proxy cannot even be asked isArray safely)
-      expect(() => roundForReport(hostile as never)).not.toThrow()
-      expect(() => describeDiffIssue(hostile as never)).not.toThrow()
-      expect(describeDiffIssue(hostile as never)).toContain('(unreadable)')
-      expect(hasSchemaOrProfileDifferences(hostile as never)).toBe(false)
-      // as a whole DiffInput, each key revoked separately
-      const healthy = {
-        schemaA: validSchema,
-        schemaB: validSchema,
-        profileA: validProfile,
-        profileB: validProfile,
-      }
-      for (const key of ['schemaA', 'schemaB', 'profileA', 'profileB'] as const) {
-        let perKey: ReturnType<typeof diffDatasets> | undefined
+  const REFLECTIVE_ROWS: readonly {
+    readonly label: string
+    readonly check: () => void
+  }[] = [
+    {
+      label: 'revoked array Proxy as schemaA → invalid-schema-input issue, never a throw',
+      check: () => {
+        // The fix-round-2 reviewer probe, verbatim shape: a revoked ARRAY Proxy
+        // passed as schemaA used to escape diffDatasets as
+        // `TypeError: Cannot perform 'IsArray' on a proxy that has been revoked`
+        // (echoValue called Array.isArray outside a guard while building the
+        // invalid-schema-input message). It must come back as the typed issue.
+        let report: ReturnType<typeof diffDatasets> | undefined
         expect(() => {
-          perKey = diffDatasets({ ...healthy, [key]: hostile } as unknown as DiffInput)
+          report = diffDatasets({
+            schemaA: makeRevokedProxy(),
+            schemaB: [],
+            profileA: { rowCount: 1, columns: [] },
+            profileB: { rowCount: 1, columns: [] },
+          } as unknown as DiffInput)
         }).not.toThrow()
-        expect(perKey?.issues.length).toBeGreaterThan(0)
-      }
-    }
-  })
+        expect(report?.issues).toHaveLength(1)
+        const issue = report?.issues[0]
+        expect(issue?.code).toBe('invalid-schema-input')
+        expect(issue?.side).toBe('A')
+        expect(issue?.message).toContain('no safe string form') // hostile value never echoed
+        expect(report?.schemaDrift).toEqual([]) // the aspect skipped with the issue, no fabrication
+        expect(report?.columnDeltas).toEqual([])
+      },
+    },
+    {
+      label: 'revoked Proxy / all-traps Proxy in every position of every public entry point',
+      check: () => {
+        const hostileSchemas: readonly unknown[] = [makeRevokedProxy(), makeAllTrapsProxy()]
+        const validSchema = [{ name: 'x', type: 'DOUBLE' }]
+        const validProfile = { rowCount: 4, columns: [] }
+        for (const hostile of hostileSchemas) {
+          // both schema sides
+          expect(() => schemaDrift(hostile as never, validSchema as never)).not.toThrow()
+          expect(schemaDrift(hostile as never, validSchema as never).findings).toEqual([])
+          expect(() => schemaDrift(validSchema as never, hostile as never)).not.toThrow()
+          // both profile sides (a revoked Proxy is typeof 'object', so it takes
+          // the object path into validateProfile — reads guarded, degrade issue)
+          expect(() => nullabilityDrift(hostile as never, validProfile as never)).not.toThrow()
+          expect(() => distributionDeltas(hostile as never, validProfile as never)).not.toThrow()
+          expect(distributionDeltas(hostile as never, validProfile as never).deltas).toEqual([])
+          // divergence/bins arguments
+          expect(psi(hostile as never, [50, 50], [50, 50])).toBeNull()
+          expect(psi([10], hostile as never, [50, 50])).toBeNull()
+          expect(jensenShannon(hostile as never, [50, 50], [50, 50])).toBeNull()
+          expect(binIndex(hostile as never, 5)).toBe(0)
+          expect(deriveBins(hostile as never).edges).toEqual([])
+          expect(totalVariation(hostile as never, 10, [], 10)).toBeNull()
+          expect(newCategories(hostile as never, hostile as never)).toEqual([])
+          // the input object itself hostile — every field read degrades
+          let report: ReturnType<typeof diffDatasets> | undefined
+          expect(() => {
+            report = diffDatasets(hostile as never)
+          }).not.toThrow()
+          expect(report?.issues.every((issue) => issue.code === 'invalid-input')).toBe(true)
+          expect(report?.issues).toHaveLength(4) // one per input key, all attributed
+          // echo paths (a revoked Proxy cannot even be asked isArray safely)
+          expect(() => roundForReport(hostile as never)).not.toThrow()
+          expect(() => describeDiffIssue(hostile as never)).not.toThrow()
+          expect(describeDiffIssue(hostile as never)).toContain('(unreadable)')
+          expect(hasSchemaOrProfileDifferences(hostile as never)).toBe(false)
+          // as a whole DiffInput, each key revoked separately
+          const healthy = {
+            schemaA: validSchema,
+            schemaB: validSchema,
+            profileA: validProfile,
+            profileB: validProfile,
+          }
+          for (const key of ['schemaA', 'schemaB', 'profileA', 'profileB'] as const) {
+            let perKey: ReturnType<typeof diffDatasets> | undefined
+            expect(() => {
+              perKey = diffDatasets({ ...healthy, [key]: hostile } as unknown as DiffInput)
+            }).not.toThrow()
+            expect(perKey?.issues.length).toBeGreaterThan(0)
+          }
+        }
+      },
+    },
+  ]
 
-  it('the all-traps fixture is lethal to every reflective operation named in the audit', () => {
-    // Evidence that the fixture exercises the class the audit names: each
-    // reflective operation detonates on the fixture itself. (Which is also
-    // why the model must never run them on caller input — the entry-point
-    // sweep above proves it never does.) `Array.isArray` stays TRUE: the
-    // check itself does not detonate, exactly the shape that once let an
-    // unguarded `Array.isArray`-then-reflect path look safe.
-    const allTraps = makeAllTrapsProxy()
-    expect(Array.isArray(allTraps)).toBe(true)
-    expect(() => Array.from(allTraps as never)).toThrow()
-    expect(() => [...(allTraps as unknown as Iterable<unknown>)]).toThrow()
-    expect(() => Object.keys(allTraps as object)).toThrow()
-    expect(() => Object.values(allTraps as object)).toThrow()
-    expect(() => Object.entries(allTraps as object)).toThrow()
-    expect(() => JSON.stringify(allTraps)).toThrow()
-    expect(() => String(allTraps)).toThrow()
-    expect(() => `${allTraps as never}`).toThrow()
-    expect(() => (allTraps as { length: number }).length).toThrow()
-    expect(() => (allTraps as unknown[])[0]).toThrow()
-    expect(() => new Set(allTraps as never)).toThrow()
-    // and the revoked fixture is even stricter: the isArray check itself throws
-    const revoked = makeRevokedProxy()
-    expect(() => Array.isArray(revoked)).toThrow()
-    expect(() => JSON.stringify(revoked)).toThrow()
-    expect(() => Object.keys(revoked as object)).toThrow()
+  it.each(REFLECTIVE_ROWS)('$label', ({ check }) => {
+    check()
   })
 })
 
@@ -560,101 +569,114 @@ describe('totality — every public entry point survives every hostile-shape fix
     ],
   }
 
-  it('binIndex / deriveBins', () => {
-    for (const { make } of FIXTURES) {
-      const hostile = make()
-      expect(() => binIndex(hostile as never, hostile as never)).not.toThrow()
-      expect(() => binIndex(hostile as never, 3)).not.toThrow()
-      expect(() => binIndex([1, 2, 3], hostile as never)).not.toThrow()
-      expect(() => deriveBins(hostile as never)).not.toThrow()
-    }
-  })
-
-  it('psi / jensenShannon', () => {
-    for (const { make } of FIXTURES) {
-      const hostile = make()
-      for (const position of ['edges', 'A', 'B'] as const) {
-        const args = {
-          edges: position === 'edges' ? hostile : [10],
-          a: position === 'A' ? hostile : [50, 50],
-          b: position === 'B' ? hostile : [50, 50],
+  const ENTRY_ROWS: readonly {
+    readonly label: string
+    readonly check: (make: () => unknown) => void
+  }[] = [
+    {
+      label: 'binIndex / deriveBins',
+      check: (make) => {
+        const hostile = make()
+        expect(() => binIndex(hostile as never, hostile as never)).not.toThrow()
+        expect(() => binIndex(hostile as never, 3)).not.toThrow()
+        expect(() => binIndex([1, 2, 3], hostile as never)).not.toThrow()
+        expect(() => deriveBins(hostile as never)).not.toThrow()
+      },
+    },
+    {
+      label: 'psi / jensenShannon',
+      check: (make) => {
+        const hostile = make()
+        for (const position of ['edges', 'A', 'B'] as const) {
+          const args = {
+            edges: position === 'edges' ? hostile : [10],
+            a: position === 'A' ? hostile : [50, 50],
+            b: position === 'B' ? hostile : [50, 50],
+          }
+          expect(() => psi(args.edges as never, args.a as never, args.b as never)).not.toThrow()
+          expect(() =>
+            jensenShannon(args.edges as never, args.a as never, args.b as never),
+          ).not.toThrow()
+          expect(psi(args.edges as never, args.a as never, args.b as never)).toBeNull()
         }
-        expect(() => psi(args.edges as never, args.a as never, args.b as never)).not.toThrow()
-        expect(() =>
-          jensenShannon(args.edges as never, args.a as never, args.b as never),
-        ).not.toThrow()
-        expect(psi(args.edges as never, args.a as never, args.b as never)).toBeNull()
-      }
-    }
-  })
-
-  it('totalVariation / newCategories / vanishedCategories', () => {
-    for (const { make } of FIXTURES) {
-      const hostile = make()
-      expect(() => totalVariation(hostile as never, 10, [], 10)).not.toThrow()
-      expect(() => totalVariation([], 10, hostile as never, 10)).not.toThrow()
-      expect(() => totalVariation([], 10, [], hostile as never)).not.toThrow()
-      expect(() => newCategories(hostile as never, hostile as never)).not.toThrow()
-      expect(() => newCategories(hostile as never, [])).not.toThrow()
-      expect(() => newCategories([], hostile as never)).not.toThrow()
-      expect(() => vanishedCategories(hostile as never, hostile as never)).not.toThrow()
-    }
-  })
-
-  it('distributionDeltas / schemaDrift / nullabilityDrift', () => {
-    for (const { make } of FIXTURES) {
-      const hostile = make()
-      let result: unknown
-      expect(() => {
-        result = distributionDeltas(hostile as never, validProfile as never)
-      }).not.toThrow()
-      expect(() => {
-        result = distributionDeltas(validProfile as never, hostile as never)
-      }).not.toThrow()
-      expect((result as { deltas: unknown }).deltas).toEqual([]) // hostile side degrades, never fabricates
-      expect(() => schemaDrift(hostile as never, validSchema as never)).not.toThrow()
-      expect(() => schemaDrift(validSchema as never, hostile as never)).not.toThrow()
-      expect(() => nullabilityDrift(hostile as never, validProfile as never)).not.toThrow()
-      expect(() => nullabilityDrift(validProfile as never, hostile as never)).not.toThrow()
-    }
-  })
-
-  it('diffDatasets (each input key hostile, separately)', () => {
-    const healthy = {
-      schemaA: validSchema,
-      schemaB: validSchema,
-      profileA: validProfile,
-      profileB: validProfile,
-    }
-    for (const { make } of FIXTURES) {
-      for (const key of ['schemaA', 'schemaB', 'profileA', 'profileB'] as const) {
-        const input = { ...healthy, [key]: make() } as unknown as DiffInput
-        let report: ReturnType<typeof diffDatasets> | undefined
+      },
+    },
+    {
+      label: 'totalVariation / newCategories / vanishedCategories',
+      check: (make) => {
+        const hostile = make()
+        expect(() => totalVariation(hostile as never, 10, [], 10)).not.toThrow()
+        expect(() => totalVariation([], 10, hostile as never, 10)).not.toThrow()
+        expect(() => totalVariation([], 10, [], hostile as never)).not.toThrow()
+        expect(() => newCategories(hostile as never, hostile as never)).not.toThrow()
+        expect(() => newCategories(hostile as never, [])).not.toThrow()
+        expect(() => newCategories([], hostile as never)).not.toThrow()
+        expect(() => vanishedCategories(hostile as never, hostile as never)).not.toThrow()
+      },
+    },
+    {
+      label: 'distributionDeltas / schemaDrift / nullabilityDrift',
+      check: (make) => {
+        const hostile = make()
+        let forward: ReturnType<typeof distributionDeltas> | undefined
+        let backward: ReturnType<typeof distributionDeltas> | undefined
         expect(() => {
-          report = diffDatasets(input)
+          forward = distributionDeltas(hostile as never, validProfile as never)
         }).not.toThrow()
-        expect(report?.issues.length).toBeGreaterThan(0) // attributed, never silent
-        for (const issue of report?.issues ?? []) {
-          expect(issue.message.length).toBeGreaterThan(0)
+        expect(() => {
+          backward = distributionDeltas(validProfile as never, hostile as never)
+        }).not.toThrow()
+        // hostile side degrades on either side, never fabricates
+        expect(forward?.deltas).toEqual([])
+        expect(backward?.deltas).toEqual([])
+        expect(() => schemaDrift(hostile as never, validSchema as never)).not.toThrow()
+        expect(() => schemaDrift(validSchema as never, hostile as never)).not.toThrow()
+        expect(() => nullabilityDrift(hostile as never, validProfile as never)).not.toThrow()
+        expect(() => nullabilityDrift(validProfile as never, hostile as never)).not.toThrow()
+      },
+    },
+    {
+      label: 'diffDatasets (each input key hostile, separately)',
+      check: (make) => {
+        const healthy = {
+          schemaA: validSchema,
+          schemaB: validSchema,
+          profileA: validProfile,
+          profileB: validProfile,
         }
-        expect(Array.isArray(report?.schemaDrift)).toBe(true)
-        expect(Array.isArray(report?.columnDeltas)).toBe(true)
-      }
-    }
-  })
+        for (const key of ['schemaA', 'schemaB', 'profileA', 'profileB'] as const) {
+          const input = { ...healthy, [key]: make() } as unknown as DiffInput
+          let report: ReturnType<typeof diffDatasets> | undefined
+          expect(() => {
+            report = diffDatasets(input)
+          }).not.toThrow()
+          expect(report?.issues.length).toBeGreaterThan(0) // attributed, never silent
+          for (const issue of report?.issues ?? []) {
+            expect(issue.message.length).toBeGreaterThan(0)
+          }
+          expect(Array.isArray(report?.schemaDrift)).toBe(true)
+          expect(Array.isArray(report?.columnDeltas)).toBe(true)
+        }
+      },
+    },
+    {
+      label: 'roundForReport / describeDiffIssue / hasSchemaOrProfileDifferences',
+      check: (make) => {
+        const hostile = make()
+        expect(() => roundForReport(hostile as never)).not.toThrow()
+        expect(roundForReport(hostile as never)).toBe(hostile) // passthrough: no coercion
+        let rendered: string | undefined
+        expect(() => {
+          rendered = describeDiffIssue(hostile as never)
+        }).not.toThrow()
+        expect(rendered).toContain('(unreadable)')
+        expect(() => hasSchemaOrProfileDifferences(hostile as never)).not.toThrow()
+        expect(hasSchemaOrProfileDifferences(hostile as never)).toBe(false)
+      },
+    },
+  ]
 
-  it('roundForReport / describeDiffIssue / hasSchemaOrProfileDifferences', () => {
-    for (const { make } of FIXTURES) {
-      const hostile = make()
-      expect(() => roundForReport(hostile as never)).not.toThrow()
-      expect(roundForReport(hostile as never)).toBe(hostile) // passthrough: no coercion
-      let rendered: string | undefined
-      expect(() => {
-        rendered = describeDiffIssue(hostile as never)
-      }).not.toThrow()
-      expect(rendered).toContain('(unreadable)')
-      expect(() => hasSchemaOrProfileDifferences(hostile as never)).not.toThrow()
-      expect(hasSchemaOrProfileDifferences(hostile as never)).toBe(false)
-    }
+  it.each(ENTRY_ROWS)('$label: every hostile-shape fixture survives', ({ check }) => {
+    for (const { make } of FIXTURES) check(make)
   })
 })

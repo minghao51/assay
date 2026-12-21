@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest'
-import { MISSING_STAT, formatStat, quantileStripLabel, topKChartLabel } from './format-stats'
+import { formatStat, quantileStripLabel, topKChartLabel } from './format-stats'
 
 /**
  * Pins for the profile panel's text layer (m2-6 + ux-3): null statistics
@@ -11,88 +11,87 @@ import { MISSING_STAT, formatStat, quantileStripLabel, topKChartLabel } from './
  * carry the complete data as a text alternative.
  */
 describe('formatStat', () => {
-  it('renders null and undefined as the missing-stat dash', () => {
-    expect(formatStat(null)).toBe(MISSING_STAT)
-    expect(formatStat(undefined)).toBe('—')
-  })
-
-  it('renders numbers display-rounded to six significant digits, locale-free', () => {
-    expect(formatStat(0)).toBe('0')
-    expect(formatStat(-0)).toBe('0')
-    expect(formatStat(48000)).toBe('48000')
-    expect(formatStat(4.6)).toBe('4.6')
+  it.each<[string, number | null | undefined, string]>([
+    ['null renders as the missing-stat dash', null, '—'],
+    ['undefined renders as the missing-stat dash', undefined, '—'],
+    ['0', 0, '0'],
+    ['-0 renders as 0 (never "-0")', -0, '0'],
+    ['48000', 48000, '48000'],
+    ['4.6', 4.6, '4.6'],
     // The audit's raw-float offenders (UX-5): rounded to six significant
     // digits, never the full double text.
-    expect(formatStat(1.5811388300841898)).toBe('1.58114')
-    expect(formatStat(1.6329931618554474)).toBe('1.63299')
-    expect(formatStat(955.0500000000002)).toBe('955.05')
-    expect(formatStat(11972.189997378648)).toBe('11972.2')
-    expect(formatStat(-12.5)).toBe('-12.5')
-  })
-
-  it('keeps the rounding rule total: non-finite values pass through', () => {
-    expect(formatStat(Number.POSITIVE_INFINITY)).toBe('Infinity')
-    expect(formatStat(Number.NaN)).toBe('NaN')
+    ['1.5811388300841898', 1.5811388300841898, '1.58114'],
+    ['1.6329931618554474', 1.6329931618554474, '1.63299'],
+    ['955.0500000000002', 955.0500000000002, '955.05'],
+    ['11972.189997378648', 11972.189997378648, '11972.2'],
+    ['-12.5', -12.5, '-12.5'],
+    // The rounding rule stays total: non-finite values pass through.
+    ['Infinity', Number.POSITIVE_INFINITY, 'Infinity'],
+    ['NaN', Number.NaN, 'NaN'],
+  ])('display-rounds %s', (_label, input, expected) => {
+    expect(formatStat(input)).toBe(expected)
   })
 })
 
 describe('topKChartLabel — accessible name / text alternative of the top-k bar chart', () => {
-  it('lists every bar as value+count with the distinct-value context', () => {
-    expect(
-      topKChartLabel(
-        'country',
-        [
-          { value: 'SG', count: 2 },
-          { value: 'US', count: 2 },
-          { value: 'DE', count: 1 },
-        ],
-        3,
-      ),
-    ).toBe(
+  it.each<[string, string, Array<{ value: string; count: number }>, number, string]>([
+    [
+      'lists every bar as value+count with the distinct-value context',
+      'country',
+      [
+        { value: 'SG', count: 2 },
+        { value: 'US', count: 2 },
+        { value: 'DE', count: 1 },
+      ],
+      3,
       'Bar chart of top values in column country: SG 2, US 2, DE 1 (3 of 3 distinct non-null values shown)',
-    )
-  })
-
-  it('states how much of the cardinality the top-k covers (k < distinct)', () => {
-    const label = topKChartLabel(
+    ],
+    [
+      'states how much of the cardinality the top-k covers (k < distinct)',
       'bucket',
       Array.from({ length: 10 }, (_, index) => ({ value: String(index), count: 10 })),
       100,
-    )
-    expect(label).toContain('(10 of 100 distinct non-null values shown)')
-  })
-
-  it('renders an empty top-k honestly (zero shown)', () => {
-    expect(topKChartLabel('ghost', [], 0)).toBe(
+      'Bar chart of top values in column bucket: 0 10, 1 10, 2 10, 3 10, 4 10, 5 10, 6 10, 7 10, 8 10, 9 10 (10 of 100 distinct non-null values shown)',
+    ],
+    [
+      'renders an empty top-k honestly (zero shown)',
+      'ghost',
+      [],
+      0,
       'Bar chart of top values in column ghost:  (0 of 0 distinct non-null values shown)',
-    )
+    ],
+  ])('%s', (_label, column, topK, distinct, expected) => {
+    expect(topKChartLabel(column, topK, distinct)).toBe(expected)
   })
 })
 
 describe('quantileStripLabel — accessible name / text alternative of the quantile strip', () => {
-  it('carries every boundary value in order', () => {
-    expect(
-      quantileStripLabel('income', {
+  it.each<[string, string, Parameters<typeof quantileStripLabel>[1], string]>([
+    [
+      'carries every boundary value in order',
+      'income',
+      {
         min: 48000,
         max: 75000,
         mean: 59000,
         stddev: 11972.189997378648,
         quantiles: { p50: 56500, p90: 70800, p95: 72900, p99: 74580 },
-      }),
-    ).toBe(
+      },
       'Quantile distribution of column income: min 48000, p50 56500, p90 70800, p95 72900, p99 74580, max 75000',
-    )
-  })
-
-  it('uses the missing-stat dash for null boundaries (all-null column)', () => {
-    expect(
-      quantileStripLabel('void', {
+    ],
+    [
+      'uses the missing-stat dash for null boundaries (all-null column)',
+      'void',
+      {
         min: null,
         max: null,
         mean: null,
         stddev: null,
         quantiles: { p50: null, p90: null, p95: null, p99: null },
-      }),
-    ).toBe('Quantile distribution of column void: min —, p50 —, p90 —, p95 —, p99 —, max —')
+      },
+      'Quantile distribution of column void: min —, p50 —, p90 —, p95 —, p99 —, max —',
+    ],
+  ])('%s', (_label, column, stats, expected) => {
+    expect(quantileStripLabel(column, stats)).toBe(expected)
   })
 })

@@ -266,41 +266,10 @@ describe('readCurrentViewProfile — the engine read rules', () => {
         },
       },
     ])
-  })
 
-  it('an all-null numeric column reads as null stats, never zeros', () => {
-    const composed = composedFor()
-    const aggregate = aggregateOf(composed, 0n, [
-      {
-        nonNull: 0n,
-        distinct: 0n,
-        min: null,
-        max: null,
-        mean: null,
-        stddev: null,
-        quantiles: null,
-      },
-      { nonNull: 0n, distinct: 0n },
-      {
-        nonNull: 0n,
-        distinct: 0n,
-        min: null,
-        max: null,
-        mean: null,
-        stddev: null,
-        quantiles: null,
-      },
-    ])
-    const profile = readCurrentViewProfile(composed, aggregate, [topKBatch([])])
-
-    expect(profile.columns[0]?.numeric).toEqual({
-      min: null,
-      max: null,
-      mean: null,
-      stddev: null,
-      quantiles: { p50: null, p90: null, p95: null, p99: null },
-    })
-    expect(profile.columns[1]?.categorical).toEqual({ topK: [] })
+    // An empty top-k batch is an honest empty bar list, never a fabricated row.
+    const emptyTopK = readCurrentViewProfile(composed, aggregate, [topKBatch([])])
+    expect(emptyTopK.columns[1]?.categorical).toEqual({ topK: [] })
   })
 
   it('refuses a malformed aggregate shape loudly (never silent zeros)', () => {

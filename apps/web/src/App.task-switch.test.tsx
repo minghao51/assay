@@ -15,6 +15,13 @@ import { engineClient } from './lib/engine'
  * not remount a panel, does not lose local draft text, and performs ZERO extra
  * engine work (no open/schema/rowCount/fetch). The panels are already mounted
  * behind `hidden` bodies; task visibility is CSS at ≥1024px and nothing else.
+ * The task-switch and repeated-active-task rows share one `it.each` body (same
+ * identity/draft/engine assertions; only the click sequence differs).
+ *
+ * The context-bar neutral-facts pin was deleted: `workbench/DatasetContextBar
+ * .test.tsx` owns the copy/role at the component level and
+ * `tests/e2e/workbench-tasks.spec.ts:80-101` owns every rendered fact on a
+ * real `customers.parquet` (5 rows × 4 columns, no filename, `role=status`).
  */
 
 const FAKE_HANDLE: EngineTableHandle = { kind: 'table', id: 't1' }
@@ -84,19 +91,31 @@ beforeEach(() => {
 })
 
 describe('rd-3 — task switching preserves the session', () => {
-  it('keeps the SQL draft and the mounted panels across eight task switches', async () => {
+  it.each([
+    {
+      label: 'eight task switches across all four tasks',
+      press: (): void => clickTasks(8),
+    },
+    {
+      label: 'four presses of the already-active task',
+      press: (): void => {
+        for (let index = 0; index < 4; index += 1) {
+          fireEvent.click(screen.getByTestId('task-explore'))
+        }
+      },
+    },
+  ])('keeps the SQL draft and the mounted panels across $label', async ({ press }) => {
     await open()
 
     fireEvent.click(screen.getByTestId('section-toggle-sql'))
     const input = screen.getByTestId('sql-input') as HTMLTextAreaElement
     fireEvent.change(input, { target: { value: 'select 1 as one' } })
-    expect(input.value).toBe('select 1 as one')
 
     const sqlPanel = screen.getByTestId('sql-panel')
     const diffPanel = screen.getByTestId('diff-panel')
     const callsBefore = engineCalls()
 
-    clickTasks(8)
+    press()
 
     // Same nodes: nothing remounted, so DiffPanel's B staging / key mode and
     // the SQL editor's local state cannot be dropped by a switch.
@@ -106,19 +125,6 @@ describe('rd-3 — task switching preserves the session', () => {
     expect((screen.getByTestId('sql-input') as HTMLTextAreaElement).value).toBe('select 1 as one')
 
     // Zero extra engine work: no reopen, no schema/rowCount/fetch.
-    expect(engineCalls()).toBe(callsBefore)
-  })
-
-  it('does not remount or re-run anything when the active task repeats', async () => {
-    await open()
-    const diffPanel = screen.getByTestId('diff-panel')
-    const callsBefore = engineCalls()
-
-    for (let index = 0; index < 4; index += 1) {
-      fireEvent.click(screen.getByTestId('task-check'))
-    }
-
-    expect(screen.getByTestId('diff-panel')).toBe(diffPanel)
     expect(engineCalls()).toBe(callsBefore)
   })
 
@@ -151,15 +157,5 @@ describe('rd-3 — task switching preserves the session', () => {
     await screen.findByTestId('schema-section')
 
     expect(screen.getByTestId('task-explore').getAttribute('aria-checked')).toBe('true')
-  })
-
-  it('renders the context bar with neutral facts and no filename', async () => {
-    await open()
-    const bar = screen.getByTestId('dataset-context')
-    expect(bar.textContent).toContain('Current dataset view')
-    expect(bar.textContent).toContain('1 row × 2 columns')
-    expect(bar.textContent).toContain('No staged operations')
-    expect(bar.textContent).not.toContain('evidence.jsonl')
-    expect(screen.getByTestId('context-state').getAttribute('role')).toBe('status')
   })
 })

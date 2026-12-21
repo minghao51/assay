@@ -3664,6 +3664,448 @@ async function runOne(
   return { passed: result.passed, detail: result.detail }
 }
 
+const EVIDENCE_CASES: ReadonlyArray<{
+  name: string
+  check: (subject: EngineConformanceSubject) => Promise<void>
+}> = [
+  {
+    name: 'exposes scenario-level evidence (clamped rows, registry counts, follow-up value)',
+    async check(subject) {
+      const clamping = await runEngineConformanceScenario(subject, 'window-clamping')
+      expect(clamping.facts['clampedRows']).toBe(MAX_WINDOW_ROWS)
+      expect(clamping.facts['tailRows']).toBe(3)
+      const rollback = await runEngineConformanceScenario(subject, 'corrupt-file-rollback')
+      expect(rollback.facts['registeredAfterFailedOpen']).toBe(0)
+      expect(rollback.facts['registeredAfterGoodOpen']).toBe(1)
+      const midStream = await runEngineConformanceScenario(subject, 'mid-stream-error-reuse')
+      expect(midStream.facts['followUpValue']).toBe(SMOKE_VALUE)
+    },
+  },
+  {
+    name: 'exposes nested-fidelity evidence (schema columns, window cells, clamp rows)',
+    async check(subject) {
+      const schema = await runEngineConformanceScenario(subject, 'nested-schema-fidelity')
+      expect(schema.facts['schemaColumns']).toBe(NESTED_DATASET.schema.length)
+      expect(schema.facts['rowCount']).toBe(NESTED_DATASET.rowCount)
+      const fidelity = await runEngineConformanceScenario(subject, 'nested-window-fidelity')
+      expect(fidelity.facts['columns']).toBe(NESTED_DATASET.columns.length)
+      expect(fidelity.facts['rows']).toBe(4)
+      expect(fidelity.facts['cells']).toBe(NESTED_DATASET.columns.length * 4)
+      const clamp = await runEngineConformanceScenario(subject, 'nested-window-clamp')
+      expect(clamp.facts['oversizedRows']).toBe(NESTED_DATASET.rowCount)
+      expect(clamp.facts['offsetRows']).toBe(2)
+      expect(clamp.facts['invalidRejected']).toBe(3)
+    },
+  },
+  {
+    name: 'exposes overlay-fidelity, export, and immutability evidence (m4-2)',
+    async check(subject) {
+      const overlay = await runEngineConformanceScenario(subject, 'overlay-window-fidelity')
+      expect(overlay.facts['schemaColumns']).toBe(FAKE_OVERLAY_DATASET.effectiveSchema.length)
+      expect(overlay.facts['liveRowCount']).toBe(FAKE_OVERLAY_DATASET.liveRowCount)
+      expect(overlay.facts['filteredCount']).toBe(FAKE_OVERLAY_DATASET.filtered.expectRowCount)
+      expect(overlay.facts['sliceRows']).toBe(2)
+      expect(overlay.facts['cells']).toBe(
+        FAKE_OVERLAY_DATASET.columns.length * FAKE_OVERLAY_DATASET.rowIds.length,
+      )
+      expect(overlay.facts['sortedRows']).toBe(FAKE_OVERLAY_DATASET.sorted.expectRowCount)
+      const roundTrip = await runEngineConformanceScenario(subject, 'export-round-trip')
+      expect(roundTrip.facts['formats']).toBe(FAKE_OVERLAY_DATASET.exports.length)
+      expect(roundTrip.facts['engineReopens']).toBe(3)
+      expect(roundTrip.facts['arrowVerified']).toBe(1)
+      expect(roundTrip.facts['csvSanitizationProbed']).toBe(true)
+      const immutable = await runEngineConformanceScenario(subject, 'source-immutability')
+      expect(immutable.facts['exports']).toBe(FAKE_OVERLAY_DATASET.exports.length)
+      expect(immutable.facts['distinctDestinations']).toBe(FAKE_OVERLAY_DATASET.exports.length)
+      expect(immutable.facts['digestUnchanged']).toBe(true)
+    },
+  },
+  {
+    name: 'exposes inserted-row-edit evidence (m4-2b)',
+    async check(subject) {
+      const result = await runEngineConformanceScenario(subject, 'overlay-insert-edits')
+      expect(result.passed, result.detail).toBe(true)
+      expect(result.facts['schemaColumns']).toBe(
+        FAKE_OVERLAY_INSERT_EDITS_DATASET.effectiveSchema.length,
+      )
+      expect(result.facts['liveRowCount']).toBe(FAKE_OVERLAY_INSERT_EDITS_DATASET.liveRowCount)
+      expect(result.facts['cells']).toBe(
+        FAKE_OVERLAY_INSERT_EDITS_DATASET.columns.length *
+          FAKE_OVERLAY_INSERT_EDITS_DATASET.rowIds.length,
+      )
+      expect(result.facts['formats']).toBe(FAKE_OVERLAY_INSERT_EDITS_DATASET.exports.length)
+      expect(result.facts['engineReopens']).toBe(FAKE_OVERLAY_INSERT_EDITS_DATASET.exports.length)
+      expect(result.facts['csvSanitizationProbed']).toBe(true)
+    },
+  },
+  {
+    name: 'exposes cast-check evidence (m4-4b)',
+    async check(subject) {
+      const result = await runEngineConformanceScenario(subject, 'overlay-cast-check')
+      expect(result.passed, result.detail).toBe(true)
+      expect(result.facts['cases']).toBe(FAKE_CAST_CHECK_DATASET.cases.length)
+      expect(result.facts['convertible']).toBe(4)
+      expect(result.facts['nonConvertible']).toBe(5)
+      expect(result.facts['agreements']).toBe(FAKE_CAST_CHECK_DATASET.agreements.length)
+      expect(result.facts['invalidRejected']).toBe(
+        FAKE_CAST_CHECK_DATASET.invalidTargetTypes.length,
+      )
+      expect(result.facts['unknownRejected']).toBe(FAKE_CAST_CHECK_DATASET.unknownColumns.length)
+      expect(result.facts['engineReusable']).toBe(true)
+    },
+  },
+  {
+    name: 'exposes validation evidence (rules, flips, clamp, hostile probes, vocabulary)',
+    async check(subject) {
+      const result = await runEngineConformanceScenario(subject, 'validation-plan-execution')
+      expect(result.passed, result.detail).toBe(true)
+      expect(result.facts['rules']).toBe(Object.keys(FAKE_VALIDATION_RULE_SEMANTICS).length)
+      expect(result.facts['failingRules']).toBe(6)
+      expect(result.facts['interactions']).toBe(FAKE_VALIDATION_DATASET.interactions.length)
+      expect(result.facts['fixFlips']).toBeGreaterThanOrEqual(1)
+      expect(result.facts['violateFlips']).toBeGreaterThanOrEqual(1)
+      expect(result.facts['hardMaxSamples']).toBe(FAKE_VALIDATION_SAMPLE_MAX)
+      expect(result.facts['hostileRejected']).toBe(FAKE_VALIDATION_DATASET.hostilePlans.length)
+      expect(result.facts['vocabularyAgreed']).toBe(CONTRACT_TYPE_VOCABULARY.length)
+      expect(result.facts['engineReusable']).toBe(true)
+    },
+  },
+  {
+    name: 'exposes row-diff evidence (counts, flips, clamp, hostile probes, staging)',
+    async check(subject) {
+      const result = await runEngineConformanceScenario(subject, 'row-diff-plan-execution')
+      expect(result.passed, result.detail).toBe(true)
+      expect(result.facts['keys']).toBe(FAKE_ROW_DIFF_DATASET.keys.length)
+      expect(result.facts['rowCountA']).toBe(FAKE_ROW_DIFF_BASE_EXPECTATIONS.rowCountA)
+      expect(result.facts['rowCountB']).toBe(FAKE_ROW_DIFF_BASE_EXPECTATIONS.rowCountB)
+      expect(result.facts['added']).toBe(130)
+      expect(result.facts['removed']).toBe(2)
+      expect(result.facts['changed']).toBe(130)
+      expect(result.facts['interactions']).toBe(FAKE_ROW_DIFF_DATASET.interactions.length)
+      expect(result.facts['countFlips']).toBeGreaterThanOrEqual(1)
+      expect(result.facts['clampedCount']).toBe(FAKE_ROW_DIFF_DATASET.truncation.expectCount)
+      expect(result.facts['clampedSamples']).toBe(FAKE_ROW_DIFF_DATASET.truncation.expectSamples)
+      expect(result.facts['hostileRejected']).toBe(FAKE_ROW_DIFF_DATASET.hostilePlans.length)
+      expect(result.facts['canariesAbsent']).toBe(true)
+      expect(result.facts['preExistingViewSurvived']).toBe(true)
+      expect(result.facts['stagingFailuresRejected']).toBe(true)
+      expect(result.facts['engineReusable']).toBe(true)
+    },
+  },
+  {
+    name: 'exposes cancel evidence (typed outcome, follow-up value, honest idle false)',
+    async check(subject) {
+      const result = await runEngineConformanceScenario(subject, 'query-cancel')
+      expect(result.passed, result.detail).toBe(true)
+      expect(result.facts['cancelSent']).toBe(true)
+      expect(result.facts['parkedSettledCancelled']).toBe(true)
+      expect(result.facts['cancelledRows']).toBe(0)
+      expect(result.facts['followUpValue']).toBe(SMOKE_VALUE)
+      expect(result.facts['idleCancelReportedFalse']).toBe(true)
+      expect(result.facts['engineReadyAfter']).toBe(true)
+    },
+  },
+]
+
+const MUTATION_CASES: ReadonlyArray<{
+  name: string
+  mutations: FakeMutations
+  scenario: ConformanceScenarioName
+  detail: string | RegExp
+}> = [
+  {
+    name: 'validation-plan-execution: detects inflated failCounts',
+    mutations: { liesAboutValidationCounts: true },
+    scenario: 'validation-plan-execution',
+    detail: 'failCount',
+  },
+  {
+    name: 'validation-plan-execution: detects dropped sample failures',
+    mutations: { dropsValidationSamples: true },
+    scenario: 'validation-plan-execution',
+    detail: 'sample',
+  },
+  {
+    name: 'validation-plan-execution: detects a skipped sample clamp',
+    mutations: { skipsValidationClamp: true },
+    scenario: 'validation-plan-execution',
+    detail: 'samples stop at the hard max',
+  },
+  {
+    // The skipped guard trips first at the over-max K probe (step 4) or at
+    // the hostile-plan battery (step 5) — either is the guard's absence.
+    name: 'validation-plan-execution: detects a missing hostile-plan guard',
+    mutations: { acceptsHostilePlans: true },
+    scenario: 'validation-plan-execution',
+    detail: /must be rejected/,
+  },
+  {
+    name: 'row-diff-plan-execution: detects inflated aspect counts',
+    mutations: { liesAboutRowDiffCounts: true },
+    scenario: 'row-diff-plan-execution',
+    detail: 'count',
+  },
+  {
+    name: 'row-diff-plan-execution: detects a missing hostile-plan guard',
+    mutations: { acceptsHostileRowDiffPlans: true },
+    scenario: 'row-diff-plan-execution',
+    detail: /must be rejected/,
+  },
+  {
+    name: 'query-cancel: detects a cancel that never actually cancels anything',
+    mutations: { ignoresCancel: true },
+    scenario: 'query-cancel',
+    detail: 'cancelSent',
+  },
+  {
+    name: 'lazy-boot: detects a client that boots on construction',
+    mutations: { startReady: true },
+    scenario: 'lazy-boot',
+    detail: 'idle',
+  },
+  {
+    name: 'file-lifecycle: detects a lying rowCount',
+    mutations: { rowCountDelta: 1 },
+    scenario: 'file-lifecycle',
+    detail: 'rowCount',
+  },
+  {
+    name: 'file-lifecycle: detects post-dispose rejections outside the disposed category',
+    mutations: { genericDisposeErrors: true },
+    scenario: 'file-lifecycle',
+    detail: 'disposed error category',
+  },
+  {
+    name: 'error-classes: detects swallowed query errors',
+    mutations: { resolveFailingSql: true },
+    scenario: 'error-classes',
+    detail: 'invalid SQL must reject',
+  },
+  {
+    name: 'window-clamping: detects a missing window cap',
+    mutations: { ignoreWindowCap: true },
+    scenario: 'window-clamping',
+    detail: 'clamped to the window cap',
+  },
+  {
+    name: 'window-clamping: detects invalid windows resolving instead of rejecting',
+    mutations: { acceptInvalidWindows: true },
+    scenario: 'window-clamping',
+    detail: 'invalid window',
+  },
+  {
+    name: 'corrupt-file-rollback: detects engines that keep corrupt registrations',
+    mutations: { acceptCorruptFiles: true },
+    scenario: 'corrupt-file-rollback',
+    detail: 'corrupt Parquet must reject',
+  },
+  {
+    name: 'mid-stream-error-reuse: detects a connection that stays wedged after cleanup',
+    mutations: { wedgeAfterMidStreamFailure: true },
+    scenario: 'mid-stream-error-reuse',
+    detail: 'follow-up query',
+  },
+  {
+    name: 'window-filter-sort: detects filtered windows that ignore the filters',
+    mutations: { ignoresFilters: true },
+    scenario: 'window-filter-sort',
+    detail: 'matching row count',
+  },
+  {
+    name: 'window-filter-sort: detects filtered rowCount that ignores the filters',
+    mutations: { liesAboutFilteredRowCount: true },
+    scenario: 'window-filter-sort',
+    detail: 'filtered rowCount',
+  },
+  {
+    // First natural-vs-sorted divergence.
+    name: 'window-filter-sort: detects sorted windows that ignore the sort',
+    mutations: { ignoresSort: true },
+    scenario: 'window-filter-sort',
+    detail: 'label[2]',
+  },
+  {
+    name: 'predicate-error-reuse: detects probes that resolve instead of rejecting',
+    mutations: { resolvesRejectingFilters: true },
+    scenario: 'predicate-error-reuse',
+    detail: 'must reject, not resolve',
+  },
+  {
+    // The final anchor window can no longer be served.
+    name: 'predicate-error-reuse: detects an engine that stops answering after a predicate error',
+    mutations: { wedgedAfterPredicateError: true },
+    scenario: 'predicate-error-reuse',
+    detail: 'wedged',
+  },
+  {
+    name: 'predicate-error-reuse: detects a count-preserving anchor value corruption',
+    mutations: { corruptsAnchorValue: true },
+    scenario: 'predicate-error-reuse',
+    detail: 'id[0]',
+  },
+  {
+    name: 'profile-semantics: detects inflated nullCounts',
+    mutations: { liesAboutProfileNullCounts: true },
+    scenario: 'profile-semantics',
+    detail: 'nullCount',
+  },
+  {
+    name: 'profile-semantics: detects inflated distinctCounts',
+    mutations: { liesAboutProfileDistinctCounts: true },
+    scenario: 'profile-semantics',
+    detail: 'distinctCount',
+  },
+  {
+    name: 'profile-semantics: detects a lying numeric mean',
+    mutations: { liesAboutProfileNumericStats: true },
+    scenario: 'profile-semantics',
+    detail: 'mean',
+  },
+  {
+    name: 'profile-semantics: detects a reversed top-k order',
+    mutations: { liesAboutProfileTopK: true },
+    scenario: 'profile-semantics',
+    detail: 'top-k',
+  },
+  {
+    name: 'profile-semantics: detects a misclassified column kind (payload contract broken)',
+    mutations: { misclassifiesProfileKind: true },
+    scenario: 'profile-semantics',
+    detail: 'kind',
+  },
+  {
+    name: 'profile-semantics: detects profile() of an unknown handle resolving',
+    mutations: { profileUnknownHandleResolves: true },
+    scenario: 'profile-semantics',
+    detail: 'must reject',
+  },
+  {
+    // The `deep` struct column.
+    name: 'nested-schema-fidelity: detects a degraded nested type string',
+    mutations: { liesAboutNestedSchemaType: true },
+    scenario: 'nested-schema-fidelity',
+    detail: 'column 1 type',
+  },
+  {
+    name: 'nested-window-fidelity: detects a corrupted nested struct leaf',
+    mutations: { corruptsNestedValues: true },
+    scenario: 'nested-window-fidelity',
+    detail: 'deep[0]',
+  },
+  {
+    name: 'nested-window-fidelity: detects a dishonest hasMore on a complete batch',
+    mutations: { liesAboutNestedHasMore: true },
+    scenario: 'nested-window-fidelity',
+    detail: 'hasMore',
+  },
+  {
+    name: 'nested-window-clamp: detects a dishonest hasMore on the clamped window',
+    mutations: { liesAboutNestedHasMore: true },
+    scenario: 'nested-window-clamp',
+    detail: 'hasMore on the clamped nested window',
+  },
+  {
+    name: 'nested-window-clamp: detects invalid windows resolving with nested columns present',
+    mutations: { acceptInvalidWindows: true },
+    scenario: 'nested-window-clamp',
+    detail: 'invalid window',
+  },
+  {
+    // First edited-cell divergence ('+CMD' at base#1, index 3).
+    name: 'overlay-window-fidelity: detects dropped cell edits',
+    mutations: { skipsOverlayEdits: true },
+    scenario: 'overlay-window-fidelity',
+    detail: 'label_v2[3]',
+  },
+  {
+    // The m4-2 defect, in miniature: `skipsOverlayEdits` clears the folded
+    // edits, so the inserted row falls back to its insert record value —
+    // exactly what the old composer did. The scenario must fail on the
+    // merged `label_v2` (insert's 'original' where the edit's bait belongs).
+    name: 'overlay-insert-edits: detects dropped edits on inserted rows (m4-2b)',
+    mutations: { skipsOverlayEdits: true },
+    scenario: 'overlay-insert-edits',
+    detail: 'label_v2[0]',
+  },
+  {
+    // The start insert must lead.
+    name: 'overlay-window-fidelity: detects collapsed insert positions',
+    mutations: { misordersOverlayInserts: true },
+    scenario: 'overlay-window-fidelity',
+    detail: 'assay_row_id[0]',
+  },
+  {
+    name: 'overlay-window-fidelity: detects tombstoned base rows served anyway',
+    mutations: { keepsDeletedRows: true },
+    scenario: 'overlay-window-fidelity',
+    detail: 'row count',
+  },
+  {
+    // The cast is the first divergence (column 0: VARCHAR effective vs BIGINT
+    // base); the rename shows at column 1 ('label' vs 'label_v2').
+    name: 'overlay-window-fidelity: detects an invisible rename/cast in the effective schema',
+    mutations: { liesAboutOverlaySchema: true },
+    scenario: 'overlay-window-fidelity',
+    detail: 'column 0 type',
+  },
+  {
+    name: 'overlay-window-fidelity: detects a row count that ignores tombstones',
+    mutations: { liesAboutOverlayRowCount: true },
+    scenario: 'overlay-window-fidelity',
+    detail: 'overlay live row count',
+  },
+  {
+    name: 'export-round-trip: detects CSV exports without formula-injection sanitization',
+    mutations: { skipsCsvSanitization: true },
+    scenario: 'export-round-trip',
+    detail: '[csv export] round-trip',
+  },
+  {
+    name: 'export-round-trip: detects CSV value sanitization with raw header NAMES (C1)',
+    mutations: { skipsCsvHeaderGuard: true },
+    scenario: 'export-round-trip',
+    detail: 'csv header formula-injection guard missing',
+  },
+  {
+    name: 'export-round-trip: detects a lying export row count',
+    mutations: { liesAboutExportRowCount: true },
+    scenario: 'export-round-trip',
+    detail: 'honest row count',
+  },
+  {
+    name: 'source-immutability: detects a source rewritten in place by the export',
+    mutations: { rewritesSourceFile: true },
+    scenario: 'source-immutability',
+    detail: 'byte-identical',
+  },
+  {
+    name: 'overlay-hostile-types-rejected: detects an engine that accepts a hostile type expression',
+    mutations: { acceptsHostileTypes: true },
+    scenario: 'overlay-hostile-types-rejected',
+    detail: 'must be rejected',
+  },
+  {
+    name: 'overlay-cast-check: detects a check that always answers false (bad values pass)',
+    mutations: { castCheckAlwaysFalse: true },
+    scenario: 'overlay-cast-check',
+    detail: 'hasNonConvertibleValues',
+  },
+  {
+    name: 'overlay-cast-check: detects a check that always answers true (false positives)',
+    mutations: { castCheckAlwaysTrue: true },
+    scenario: 'overlay-cast-check',
+    detail: 'hasNonConvertibleValues',
+  },
+  {
+    // The agreement pin is load-bearing on its own: a check that passes every
+    // declared `cases` but disagrees with the actually-committed cast fails.
+    name: 'overlay-cast-check: detects a committed-cast ground truth that disagrees with the check',
+    mutations: { committedCastAlwaysSucceeds: true },
+    scenario: 'overlay-cast-check',
+    detail: 'committed cast',
+  },
+]
+
 describe('engine conformance suite (compliant fake engine)', () => {
   it('runs every scenario green against a contract-compliant in-memory engine', async () => {
     const report = await runEngineConformanceScenarios(makeSubject())
@@ -3676,237 +4118,20 @@ describe('engine conformance suite (compliant fake engine)', () => {
     }
   })
 
-  it('exposes scenario-level evidence (clamped rows, registry counts, follow-up value)', async () => {
-    const subject = makeSubject()
-    const clamping = await runEngineConformanceScenario(subject, 'window-clamping')
-    expect(clamping.facts['clampedRows']).toBe(MAX_WINDOW_ROWS)
-    expect(clamping.facts['tailRows']).toBe(3)
-    const rollback = await runEngineConformanceScenario(subject, 'corrupt-file-rollback')
-    expect(rollback.facts['registeredAfterFailedOpen']).toBe(0)
-    expect(rollback.facts['registeredAfterGoodOpen']).toBe(1)
-    const midStream = await runEngineConformanceScenario(subject, 'mid-stream-error-reuse')
-    expect(midStream.facts['followUpValue']).toBe(SMOKE_VALUE)
-  })
-
-  it('exposes nested-fidelity evidence (schema columns, window cells, clamp rows)', async () => {
-    const subject = makeSubject()
-    const schema = await runEngineConformanceScenario(subject, 'nested-schema-fidelity')
-    expect(schema.facts['schemaColumns']).toBe(NESTED_DATASET.schema.length)
-    expect(schema.facts['rowCount']).toBe(NESTED_DATASET.rowCount)
-    const fidelity = await runEngineConformanceScenario(subject, 'nested-window-fidelity')
-    expect(fidelity.facts['columns']).toBe(NESTED_DATASET.columns.length)
-    expect(fidelity.facts['rows']).toBe(4)
-    expect(fidelity.facts['cells']).toBe(NESTED_DATASET.columns.length * 4)
-    const clamp = await runEngineConformanceScenario(subject, 'nested-window-clamp')
-    expect(clamp.facts['oversizedRows']).toBe(NESTED_DATASET.rowCount)
-    expect(clamp.facts['offsetRows']).toBe(2)
-    expect(clamp.facts['invalidRejected']).toBe(3)
-  })
-
-  it('exposes overlay-fidelity, export, and immutability evidence (m4-2)', async () => {
-    const subject = makeSubject()
-    const overlay = await runEngineConformanceScenario(subject, 'overlay-window-fidelity')
-    expect(overlay.facts['schemaColumns']).toBe(FAKE_OVERLAY_DATASET.effectiveSchema.length)
-    expect(overlay.facts['liveRowCount']).toBe(FAKE_OVERLAY_DATASET.liveRowCount)
-    expect(overlay.facts['filteredCount']).toBe(FAKE_OVERLAY_DATASET.filtered.expectRowCount)
-    expect(overlay.facts['sliceRows']).toBe(2)
-    expect(overlay.facts['cells']).toBe(
-      FAKE_OVERLAY_DATASET.columns.length * FAKE_OVERLAY_DATASET.rowIds.length,
-    )
-    expect(overlay.facts['sortedRows']).toBe(FAKE_OVERLAY_DATASET.sorted.expectRowCount)
-    const roundTrip = await runEngineConformanceScenario(subject, 'export-round-trip')
-    expect(roundTrip.facts['formats']).toBe(FAKE_OVERLAY_DATASET.exports.length)
-    expect(roundTrip.facts['engineReopens']).toBe(3)
-    expect(roundTrip.facts['arrowVerified']).toBe(1)
-    expect(roundTrip.facts['csvSanitizationProbed']).toBe(true)
-    const immutable = await runEngineConformanceScenario(subject, 'source-immutability')
-    expect(immutable.facts['exports']).toBe(FAKE_OVERLAY_DATASET.exports.length)
-    expect(immutable.facts['distinctDestinations']).toBe(FAKE_OVERLAY_DATASET.exports.length)
-    expect(immutable.facts['digestUnchanged']).toBe(true)
-  })
-
-  it('exposes inserted-row-edit evidence (m4-2b)', async () => {
-    const subject = makeSubject()
-    const result = await runEngineConformanceScenario(subject, 'overlay-insert-edits')
-    expect(result.passed, result.detail).toBe(true)
-    expect(result.facts['schemaColumns']).toBe(
-      FAKE_OVERLAY_INSERT_EDITS_DATASET.effectiveSchema.length,
-    )
-    expect(result.facts['liveRowCount']).toBe(FAKE_OVERLAY_INSERT_EDITS_DATASET.liveRowCount)
-    expect(result.facts['cells']).toBe(
-      FAKE_OVERLAY_INSERT_EDITS_DATASET.columns.length *
-        FAKE_OVERLAY_INSERT_EDITS_DATASET.rowIds.length,
-    )
-    expect(result.facts['formats']).toBe(FAKE_OVERLAY_INSERT_EDITS_DATASET.exports.length)
-    expect(result.facts['engineReopens']).toBe(FAKE_OVERLAY_INSERT_EDITS_DATASET.exports.length)
-    expect(result.facts['csvSanitizationProbed']).toBe(true)
-  })
-
-  it('exposes cast-check evidence (m4-4b)', async () => {
-    const subject = makeSubject()
-    const result = await runEngineConformanceScenario(subject, 'overlay-cast-check')
-    expect(result.passed, result.detail).toBe(true)
-    expect(result.facts['cases']).toBe(FAKE_CAST_CHECK_DATASET.cases.length)
-    expect(result.facts['convertible']).toBe(4)
-    expect(result.facts['nonConvertible']).toBe(5)
-    expect(result.facts['agreements']).toBe(FAKE_CAST_CHECK_DATASET.agreements.length)
-    expect(result.facts['invalidRejected']).toBe(FAKE_CAST_CHECK_DATASET.invalidTargetTypes.length)
-    expect(result.facts['unknownRejected']).toBe(FAKE_CAST_CHECK_DATASET.unknownColumns.length)
-    expect(result.facts['engineReusable']).toBe(true)
-  })
-})
-
-describe('engine conformance suite (m5-2 validation execution)', () => {
-  it('exposes validation evidence (rules, flips, clamp, hostile probes, vocabulary)', async () => {
-    const subject = makeSubject()
-    const result = await runEngineConformanceScenario(subject, 'validation-plan-execution')
-    expect(result.passed, result.detail).toBe(true)
-    expect(result.facts['rules']).toBe(Object.keys(FAKE_VALIDATION_RULE_SEMANTICS).length)
-    expect(result.facts['failingRules']).toBe(6)
-    expect(result.facts['interactions']).toBe(FAKE_VALIDATION_DATASET.interactions.length)
-    expect(result.facts['fixFlips']).toBeGreaterThanOrEqual(1)
-    expect(result.facts['violateFlips']).toBeGreaterThanOrEqual(1)
-    expect(result.facts['hardMaxSamples']).toBe(FAKE_VALIDATION_SAMPLE_MAX)
-    expect(result.facts['hostileRejected']).toBe(FAKE_VALIDATION_DATASET.hostilePlans.length)
-    expect(result.facts['vocabularyAgreed']).toBe(CONTRACT_TYPE_VOCABULARY.length)
-    expect(result.facts['engineReusable']).toBe(true)
-  })
-
-  it('validation-plan-execution: detects inflated failCounts', async () => {
-    const { passed, detail } = await runOne(
-      { liesAboutValidationCounts: true },
-      'validation-plan-execution',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('failCount')
-  })
-
-  it('validation-plan-execution: detects dropped sample failures', async () => {
-    const { passed, detail } = await runOne(
-      { dropsValidationSamples: true },
-      'validation-plan-execution',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('sample')
-  })
-
-  it('validation-plan-execution: detects a skipped sample clamp', async () => {
-    const { passed, detail } = await runOne(
-      { skipsValidationClamp: true },
-      'validation-plan-execution',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('samples stop at the hard max')
-  })
-
-  it('validation-plan-execution: detects a missing hostile-plan guard', async () => {
-    const { passed, detail } = await runOne(
-      { acceptsHostilePlans: true },
-      'validation-plan-execution',
-    )
-    expect(passed).toBe(false)
-    // The skipped guard trips first at the over-max K probe (step 4) or at
-    // the hostile-plan battery (step 5) — either is the guard's absence.
-    expect(detail).toMatch(/must be rejected/)
-  })
-})
-
-describe('engine conformance suite (m6-2 row-diff execution)', () => {
-  it('exposes row-diff evidence (counts, flips, clamp, hostile probes, staging)', async () => {
-    const subject = makeSubject()
-    const result = await runEngineConformanceScenario(subject, 'row-diff-plan-execution')
-    expect(result.passed, result.detail).toBe(true)
-    expect(result.facts['keys']).toBe(FAKE_ROW_DIFF_DATASET.keys.length)
-    expect(result.facts['rowCountA']).toBe(FAKE_ROW_DIFF_BASE_EXPECTATIONS.rowCountA)
-    expect(result.facts['rowCountB']).toBe(FAKE_ROW_DIFF_BASE_EXPECTATIONS.rowCountB)
-    expect(result.facts['added']).toBe(130)
-    expect(result.facts['removed']).toBe(2)
-    expect(result.facts['changed']).toBe(130)
-    expect(result.facts['interactions']).toBe(FAKE_ROW_DIFF_DATASET.interactions.length)
-    expect(result.facts['countFlips']).toBeGreaterThanOrEqual(1)
-    expect(result.facts['clampedCount']).toBe(FAKE_ROW_DIFF_DATASET.truncation.expectCount)
-    expect(result.facts['clampedSamples']).toBe(FAKE_ROW_DIFF_DATASET.truncation.expectSamples)
-    expect(result.facts['hostileRejected']).toBe(FAKE_ROW_DIFF_DATASET.hostilePlans.length)
-    expect(result.facts['canariesAbsent']).toBe(true)
-    expect(result.facts['preExistingViewSurvived']).toBe(true)
-    expect(result.facts['stagingFailuresRejected']).toBe(true)
-    expect(result.facts['engineReusable']).toBe(true)
-  })
-
-  it('row-diff-plan-execution: detects inflated aspect counts', async () => {
-    const { passed, detail } = await runOne(
-      { liesAboutRowDiffCounts: true },
-      'row-diff-plan-execution',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('count')
-  })
-
-  it('row-diff-plan-execution: detects a missing hostile-plan guard', async () => {
-    const { passed, detail } = await runOne(
-      { acceptsHostileRowDiffPlans: true },
-      'row-diff-plan-execution',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toMatch(/must be rejected/)
-  })
-})
-
-describe('engine conformance suite (R-9 query-cancel, ADR 0052)', () => {
-  it('exposes cancel evidence (typed outcome, follow-up value, honest idle false)', async () => {
-    const subject = makeSubject()
-    const result = await runEngineConformanceScenario(subject, 'query-cancel')
-    expect(result.passed, result.detail).toBe(true)
-    expect(result.facts['cancelSent']).toBe(true)
-    expect(result.facts['parkedSettledCancelled']).toBe(true)
-    expect(result.facts['cancelledRows']).toBe(0)
-    expect(result.facts['followUpValue']).toBe(SMOKE_VALUE)
-    expect(result.facts['idleCancelReportedFalse']).toBe(true)
-    expect(result.facts['engineReadyAfter']).toBe(true)
-  })
-
-  it('query-cancel: detects a cancel that never actually cancels anything', async () => {
-    const { passed, detail } = await runOne({ ignoresCancel: true }, 'query-cancel')
-    expect(passed).toBe(false)
-    expect(detail).toContain('cancelSent')
+  it.each(EVIDENCE_CASES)('$name', async ({ check }) => {
+    await check(makeSubject())
   })
 })
 
 describe('engine conformance suite (detects non-compliant engines)', () => {
-  it('lazy-boot: detects a client that boots on construction', async () => {
-    const { passed, detail } = await runOne({ startReady: true }, 'lazy-boot')
-    expect(passed).toBe(false)
-    expect(detail).toContain('idle')
-  })
-
-  it('file-lifecycle: detects a lying rowCount', async () => {
-    const { passed, detail } = await runOne({ rowCountDelta: 1 }, 'file-lifecycle')
-    expect(passed).toBe(false)
-    expect(detail).toContain('rowCount')
-  })
-
-  it('file-lifecycle: detects post-dispose rejections outside the disposed category', async () => {
-    const { passed, detail } = await runOne({ genericDisposeErrors: true }, 'file-lifecycle')
-    expect(passed).toBe(false)
-    expect(detail).toContain('disposed error category')
-  })
-
-  it('error-classes: detects swallowed query errors', async () => {
-    const { passed, detail } = await runOne({ resolveFailingSql: true }, 'error-classes')
-    expect(passed).toBe(false)
-    expect(detail).toContain('invalid SQL must reject')
-  })
-
-  it('window-clamping: detects a missing window cap', async () => {
-    const { passed, detail } = await runOne({ ignoreWindowCap: true }, 'window-clamping')
-    expect(passed).toBe(false)
-    expect(detail).toContain('clamped to the window cap')
-  })
-
-  it('window-clamping: detects invalid windows resolving instead of rejecting', async () => {
-    const { passed, detail } = await runOne({ acceptInvalidWindows: true }, 'window-clamping')
-    expect(passed).toBe(false)
-    expect(detail).toContain('invalid window')
+  it.each(MUTATION_CASES)('$name', async ({ mutations, scenario, detail }) => {
+    const result = await runOne(mutations, scenario)
+    expect(result.passed).toBe(false)
+    if (typeof detail === 'string') {
+      expect(result.detail).toContain(detail)
+    } else {
+      expect(result.detail).toMatch(detail)
+    }
   })
 
   it('arrow-shape: detects a batch whose columns are shuffled', async () => {
@@ -3923,260 +4148,6 @@ describe('engine conformance suite (detects non-compliant engines)', () => {
     const result = await runEngineConformanceScenario(mismatched, 'arrow-shape')
     expect(result.passed).toBe(false)
     expect(result.detail).toContain('Arrow field 0 name')
-  })
-
-  it('corrupt-file-rollback: detects engines that keep corrupt registrations', async () => {
-    const { passed, detail } = await runOne({ acceptCorruptFiles: true }, 'corrupt-file-rollback')
-    expect(passed).toBe(false)
-    expect(detail).toContain('corrupt Parquet must reject')
-  })
-
-  it('mid-stream-error-reuse: detects a connection that stays wedged after cleanup', async () => {
-    const { passed, detail } = await runOne(
-      { wedgeAfterMidStreamFailure: true },
-      'mid-stream-error-reuse',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('follow-up query')
-  })
-
-  it('window-filter-sort: detects filtered windows that ignore the filters', async () => {
-    const { passed, detail } = await runOne({ ignoresFilters: true }, 'window-filter-sort')
-    expect(passed).toBe(false)
-    expect(detail).toContain('matching row count')
-  })
-
-  it('window-filter-sort: detects filtered rowCount that ignores the filters', async () => {
-    const { passed, detail } = await runOne(
-      { liesAboutFilteredRowCount: true },
-      'window-filter-sort',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('filtered rowCount')
-  })
-
-  it('window-filter-sort: detects sorted windows that ignore the sort', async () => {
-    const { passed, detail } = await runOne({ ignoresSort: true }, 'window-filter-sort')
-    expect(passed).toBe(false)
-    expect(detail).toContain('label[2]') // first natural-vs-sorted divergence
-  })
-
-  it('predicate-error-reuse: detects probes that resolve instead of rejecting', async () => {
-    const { passed, detail } = await runOne(
-      { resolvesRejectingFilters: true },
-      'predicate-error-reuse',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('must reject, not resolve')
-  })
-
-  it('predicate-error-reuse: detects an engine that stops answering after a predicate error', async () => {
-    const { passed, detail } = await runOne(
-      { wedgedAfterPredicateError: true },
-      'predicate-error-reuse',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('wedged') // the final anchor window can no longer be served
-  })
-
-  it('predicate-error-reuse: detects a count-preserving anchor value corruption', async () => {
-    const { passed, detail } = await runOne({ corruptsAnchorValue: true }, 'predicate-error-reuse')
-    expect(passed).toBe(false)
-    expect(detail).toContain('id[0]')
-  })
-
-  it('profile-semantics: detects inflated nullCounts', async () => {
-    const { passed, detail } = await runOne(
-      { liesAboutProfileNullCounts: true },
-      'profile-semantics',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('nullCount')
-  })
-
-  it('profile-semantics: detects inflated distinctCounts', async () => {
-    const { passed, detail } = await runOne(
-      { liesAboutProfileDistinctCounts: true },
-      'profile-semantics',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('distinctCount')
-  })
-
-  it('profile-semantics: detects a lying numeric mean', async () => {
-    const { passed, detail } = await runOne(
-      { liesAboutProfileNumericStats: true },
-      'profile-semantics',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('mean')
-  })
-
-  it('profile-semantics: detects a reversed top-k order', async () => {
-    const { passed, detail } = await runOne({ liesAboutProfileTopK: true }, 'profile-semantics')
-    expect(passed).toBe(false)
-    expect(detail).toContain('top-k')
-  })
-
-  it('profile-semantics: detects a misclassified column kind (payload contract broken)', async () => {
-    const { passed, detail } = await runOne({ misclassifiesProfileKind: true }, 'profile-semantics')
-    expect(passed).toBe(false)
-    expect(detail).toContain('kind')
-  })
-
-  it('profile-semantics: detects profile() of an unknown handle resolving', async () => {
-    const { passed, detail } = await runOne(
-      { profileUnknownHandleResolves: true },
-      'profile-semantics',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('must reject')
-  })
-
-  it('nested-schema-fidelity: detects a degraded nested type string', async () => {
-    const { passed, detail } = await runOne(
-      { liesAboutNestedSchemaType: true },
-      'nested-schema-fidelity',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('column 1 type') // the `deep` struct column
-  })
-
-  it('nested-window-fidelity: detects a corrupted nested struct leaf', async () => {
-    const { passed, detail } = await runOne(
-      { corruptsNestedValues: true },
-      'nested-window-fidelity',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('deep[0]')
-  })
-
-  it('nested-window-fidelity: detects a dishonest hasMore on a complete batch', async () => {
-    const { passed, detail } = await runOne(
-      { liesAboutNestedHasMore: true },
-      'nested-window-fidelity',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('hasMore')
-  })
-
-  it('nested-window-clamp: detects a dishonest hasMore on the clamped window', async () => {
-    const { passed, detail } = await runOne({ liesAboutNestedHasMore: true }, 'nested-window-clamp')
-    expect(passed).toBe(false)
-    expect(detail).toContain('hasMore on the clamped nested window')
-  })
-
-  it('nested-window-clamp: detects invalid windows resolving with nested columns present', async () => {
-    const { passed, detail } = await runOne({ acceptInvalidWindows: true }, 'nested-window-clamp')
-    expect(passed).toBe(false)
-    expect(detail).toContain('invalid window')
-  })
-
-  it('overlay-window-fidelity: detects dropped cell edits', async () => {
-    const { passed, detail } = await runOne({ skipsOverlayEdits: true }, 'overlay-window-fidelity')
-    expect(passed).toBe(false)
-    expect(detail).toContain('label_v2[3]') // first edited-cell divergence ('+CMD' at base#1, index 3)
-  })
-
-  it('overlay-insert-edits: detects dropped edits on inserted rows (m4-2b)', async () => {
-    // The m4-2 defect, in miniature: `skipsOverlayEdits` clears the folded
-    // edits, so the inserted row falls back to its insert record value —
-    // exactly what the old composer did. The scenario must fail on the
-    // merged `label_v2` (insert's 'original' where the edit's bait belongs).
-    const { passed, detail } = await runOne({ skipsOverlayEdits: true }, 'overlay-insert-edits')
-    expect(passed).toBe(false)
-    expect(detail).toContain('label_v2[0]')
-  })
-
-  it('overlay-window-fidelity: detects collapsed insert positions', async () => {
-    const { passed, detail } = await runOne(
-      { misordersOverlayInserts: true },
-      'overlay-window-fidelity',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('assay_row_id[0]') // the start insert must lead
-  })
-
-  it('overlay-window-fidelity: detects tombstoned base rows served anyway', async () => {
-    const { passed, detail } = await runOne({ keepsDeletedRows: true }, 'overlay-window-fidelity')
-    expect(passed).toBe(false)
-    expect(detail).toContain('row count')
-  })
-
-  it('overlay-window-fidelity: detects an invisible rename/cast in the effective schema', async () => {
-    const { passed, detail } = await runOne(
-      { liesAboutOverlaySchema: true },
-      'overlay-window-fidelity',
-    )
-    expect(passed).toBe(false)
-    // The cast is the first divergence (column 0: VARCHAR effective vs BIGINT
-    // base); the rename shows at column 1 ('label' vs 'label_v2').
-    expect(detail).toContain('column 0 type')
-  })
-
-  it('overlay-window-fidelity: detects a row count that ignores tombstones', async () => {
-    const { passed, detail } = await runOne(
-      { liesAboutOverlayRowCount: true },
-      'overlay-window-fidelity',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('overlay live row count')
-  })
-
-  it('export-round-trip: detects CSV exports without formula-injection sanitization', async () => {
-    const { passed, detail } = await runOne({ skipsCsvSanitization: true }, 'export-round-trip')
-    expect(passed).toBe(false)
-    expect(detail).toContain('[csv export] round-trip')
-  })
-
-  it('export-round-trip: detects CSV value sanitization with raw header NAMES (C1)', async () => {
-    const { passed, detail } = await runOne({ skipsCsvHeaderGuard: true }, 'export-round-trip')
-    expect(passed).toBe(false)
-    expect(detail).toContain('csv header formula-injection guard missing')
-  })
-
-  it('export-round-trip: detects a lying export row count', async () => {
-    const { passed, detail } = await runOne({ liesAboutExportRowCount: true }, 'export-round-trip')
-    expect(passed).toBe(false)
-    expect(detail).toContain('honest row count')
-  })
-
-  it('source-immutability: detects a source rewritten in place by the export', async () => {
-    const { passed, detail } = await runOne({ rewritesSourceFile: true }, 'source-immutability')
-    expect(passed).toBe(false)
-    expect(detail).toContain('byte-identical')
-  })
-
-  it('overlay-hostile-types-rejected: detects an engine that accepts a hostile type expression', async () => {
-    const { passed, detail } = await runOne(
-      { acceptsHostileTypes: true },
-      'overlay-hostile-types-rejected',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('must be rejected')
-  })
-
-  it('overlay-cast-check: detects a check that always answers false (bad values pass)', async () => {
-    const { passed, detail } = await runOne({ castCheckAlwaysFalse: true }, 'overlay-cast-check')
-    expect(passed).toBe(false)
-    expect(detail).toContain('hasNonConvertibleValues')
-  })
-
-  it('overlay-cast-check: detects a check that always answers true (false positives)', async () => {
-    const { passed, detail } = await runOne({ castCheckAlwaysTrue: true }, 'overlay-cast-check')
-    expect(passed).toBe(false)
-    expect(detail).toContain('hasNonConvertibleValues')
-  })
-
-  it('overlay-cast-check: detects a committed-cast ground truth that disagrees with the check', async () => {
-    // The agreement pin is load-bearing on its own: a check that passes every
-    // declared `cases` but disagrees with the actually-committed cast fails.
-    const { passed, detail } = await runOne(
-      { committedCastAlwaysSucceeds: true },
-      'overlay-cast-check',
-    )
-    expect(passed).toBe(false)
-    expect(detail).toContain('committed cast')
   })
 })
 

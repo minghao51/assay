@@ -6,9 +6,9 @@
  *
  * Regression-first: the first case is the EXACT shape that broke run 45992312947 on
  * 2026-11-27 — `npx` warnings on stderr, then pretty-printed multi-line JSON, with no
- * trailing newline — because that run's real log produced a green deploy reported as
- * a failure and skipped the live probe. The old `grep -a '^{' | tail -n 1` extraction
- * is asserted to fail on the same text, so the specific bug cannot come back silently.
+ * trailing newline — because the old `grep -a '^{' | tail -n 1` extraction read only
+ * the lone opening brace from that shape, so a green deploy was reported as a failure
+ * and the live probe was skipped.
  *
  * What is NOT asserted here: that the extracted URL serves the collector (that is the
  * workflow's `--probe` step), nor the deploy's exit status (a separate shell check).
@@ -20,7 +20,7 @@ import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { deployResultFromLog, lastJsonObject } from './netlify-deploy-url.mjs'
+import { deployResultFromLog } from './netlify-deploy-url.mjs'
 
 const scriptPath = resolve(dirname(fileURLToPath(import.meta.url)), 'netlify-deploy-url.mjs')
 
@@ -64,19 +64,6 @@ describe('deployResultFromLog', () => {
       siteName: 'assay-dataworkbench',
       deployId: '6b096c5af962b72365863a5a',
     })
-  })
-
-  it('documents why the previous extraction failed on that same log', () => {
-    // The old heuristic: the last line starting with `{`. Prettier-printed JSON puts
-    // the opening brace alone on its own line, so this yielded a bare "{" — valid
-    // input for nothing, and the reason the probe never ran.
-    const captured = REAL_RUN_LOG.split('\n')
-      .filter((line) => line.startsWith('{'))
-      .at(-1)
-    expect(captured).toBe('{')
-    expect(() => JSON.parse(captured)).toThrow()
-    // The new reader gets the same text right.
-    expect(deployResultFromLog(REAL_RUN_LOG).ok).toBe(true)
   })
 
   it('reads compact single-line JSON', () => {
@@ -129,17 +116,18 @@ describe('deployResultFromLog', () => {
     expect(result.detail).toContain('error, site_name')
   })
 
-  it('rejects a url that is not an absolute http(s) URL', () => {
+  it.each([
+    { name: 'relative string', url: 'not-a-url', reason: 'invalid-url' },
+    { name: 'root-relative path', url: '/.netlify/functions/collect', reason: 'invalid-url' },
+    { name: 'file URL', url: 'file:///etc/passwd', reason: 'invalid-url' },
+    { name: 'non-string value 42', url: 42, reason: 'missing-url' },
+  ])('rejects $name: $reason', ({ url, reason }) => {
     // The value becomes a probe target and a step summary, so a degenerate shape is
     // refused rather than interpolated.
-    for (const url of ['not-a-url', '/.netlify/functions/collect', 'file:///etc/passwd']) {
-      const result = deployResultFromLog(`{"url":${JSON.stringify(url)}}`)
-      expect(result).toMatchObject({ ok: false, reason: 'invalid-url' })
-    }
-  })
-
-  it('rejects a non-string url', () => {
-    expect(deployResultFromLog('{"url":42}')).toMatchObject({ ok: false, reason: 'missing-url' })
+    expect(deployResultFromLog(`{"url":${JSON.stringify(url)}}`)).toMatchObject({
+      ok: false,
+      reason,
+    })
   })
 
   it('tolerates a missing site_name / deploy_id (only url is required)', () => {
@@ -149,16 +137,6 @@ describe('deployResultFromLog', () => {
       siteName: '',
       deployId: '',
     })
-  })
-})
-
-describe('lastJsonObject', () => {
-  it('returns null for text with no JSON object', () => {
-    expect(lastJsonObject('nothing here')).toBeNull()
-  })
-
-  it('returns the object itself, not a wrapper', () => {
-    expect(lastJsonObject('{"a":1}')).toEqual({ a: 1 })
   })
 })
 
@@ -172,25 +150,30 @@ describe('CLI', () => {
     )
   })
 
-  it('exits 1 with the reason on stderr when there is no URL', () => {
-    const log = writeLog('Error: Could not find the site\n')
-    const run = spawnSync(process.execPath, [scriptPath, log], { encoding: 'utf8' })
-    expect(run.status).toBe(1)
+  it.each([
+    {
+      name: 'exits 1 with the reason on stderr when there is no URL',
+      makeArgs: () => [writeLog('Error: Could not find the site\n')],
+      status: 1,
+      stderrKey: 'no-object',
+    },
+    {
+      name: 'exits 2 on a missing argument',
+      makeArgs: () => [],
+      status: 2,
+      stderrKey: 'usage',
+    },
+    {
+      name: 'exits 2 on an unreadable path',
+      makeArgs: () => [join(tmpdir(), 'nope-does-not-exist.log')],
+      status: 2,
+      stderrKey: 'cannot read',
+    },
+  ])('$name', ({ makeArgs, status, stderrKey }) => {
+    const run = spawnSync(process.execPath, [scriptPath, ...makeArgs()], { encoding: 'utf8' })
+    expect(run.status).toBe(status)
     expect(run.stdout).toBe('')
-    expect(run.stderr).toContain('no-object')
-  })
-
-  it('exits 2 on a missing argument and on an unreadable path', () => {
-    expect(spawnSync(process.execPath, [scriptPath], { encoding: 'utf8' }).status).toBe(2)
-    const missing = spawnSync(
-      process.execPath,
-      [scriptPath, join(tmpdir(), 'nope-does-not-exist.log')],
-      {
-        encoding: 'utf8',
-      },
-    )
-    expect(missing.status).toBe(2)
-    expect(missing.stderr).toContain('cannot read')
+    expect(run.stderr).toContain(stderrKey)
   })
 
   it('reads several paths in order, so stdout and stderr can both be passed', () => {

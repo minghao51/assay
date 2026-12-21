@@ -17,151 +17,234 @@ import { nullabilityDrift, schemaDrift } from './schema-drift'
 const findingKey = (f: SchemaDriftFinding) => `${f.kind}:${f.column}`
 
 describe('schemaDrift — classification (reusing the m5-1 classifier)', () => {
-  it('pins added/removed/type-changed findings in the documented order', () => {
-    const result = schemaDrift(
-      [
-        { name: 'id', type: 'BIGINT' },
-        { name: 'name', type: 'VARCHAR' },
-        { name: 'score', type: 'INTEGER' },
-        { name: 'tags', type: 'INTEGER[]' },
+  type Schema = readonly { readonly name: string; readonly type: string }[]
+  const CLASSIFICATION_ROWS: readonly {
+    readonly label: string
+    readonly pairs: readonly {
+      readonly schemaA: Schema
+      readonly schemaB: Schema
+      readonly expected: readonly SchemaDriftFinding[]
+    }[]
+  }[] = [
+    {
+      label: 'pins added/removed/type-changed findings in the documented order',
+      pairs: [
+        {
+          schemaA: [
+            { name: 'id', type: 'BIGINT' },
+            { name: 'name', type: 'VARCHAR' },
+            { name: 'score', type: 'INTEGER' },
+            { name: 'tags', type: 'INTEGER[]' },
+          ],
+          schemaB: [
+            { name: 'email', type: 'VARCHAR' },
+            { name: 'id', type: 'BIGINT' },
+            { name: 'score', type: 'BIGINT' },
+            { name: 'tags', type: 'VARCHAR[]' },
+          ],
+          expected: [
+            { kind: 'column-added', column: 'email', typeB: 'VARCHAR', familyB: 'textual' },
+            { kind: 'column-removed', column: 'name', typeA: 'VARCHAR', familyA: 'textual' },
+            // same family (numeric): the textual change is the finding
+            {
+              kind: 'type-changed-same-family',
+              column: 'score',
+              typeA: 'INTEGER',
+              typeB: 'BIGINT',
+              familyA: 'numeric',
+              familyB: 'numeric',
+            },
+            // nested-shape drift: the textual difference is the finding; families 'other'
+            {
+              kind: 'type-changed-unclassifiable',
+              column: 'tags',
+              typeA: 'INTEGER[]',
+              typeB: 'VARCHAR[]',
+              familyA: 'other',
+              familyB: 'other',
+            },
+          ],
+        },
       ],
-      [
-        { name: 'email', type: 'VARCHAR' },
-        { name: 'id', type: 'BIGINT' },
-        { name: 'score', type: 'BIGINT' },
-        { name: 'tags', type: 'VARCHAR[]' },
+    },
+    {
+      label: 'classifies cross-family changes',
+      pairs: [
+        {
+          schemaA: [{ name: 'x', type: 'INTEGER' }],
+          schemaB: [{ name: 'x', type: 'VARCHAR' }],
+          expected: [
+            {
+              kind: 'type-changed-cross-family',
+              column: 'x',
+              typeA: 'INTEGER',
+              typeB: 'VARCHAR',
+              familyA: 'numeric',
+              familyB: 'textual',
+            },
+          ],
+        },
       ],
-    )
-    expect(result.issues).toEqual([])
-    expect(result.findings.map(findingKey)).toEqual([
-      'column-added:email',
-      'column-removed:name',
-      'type-changed-same-family:score',
-      'type-changed-unclassifiable:tags',
-    ])
-    const score = result.findings[2]
-    expect(score).toMatchObject({
-      kind: 'type-changed-same-family',
-      column: 'score',
-      typeA: 'INTEGER',
-      typeB: 'BIGINT',
-      familyA: 'numeric',
-      familyB: 'numeric',
-    })
-    const tags = result.findings[3]
-    // nested-shape drift: the textual difference is the finding; families 'other'
-    expect(tags).toMatchObject({
-      kind: 'type-changed-unclassifiable',
-      typeA: 'INTEGER[]',
-      typeB: 'VARCHAR[]',
-      familyA: 'other',
-      familyB: 'other',
-    })
-  })
+    },
+    {
+      label: 'classifies nested-into-scalar and alias-free spellings as unclassifiable',
+      pairs: [
+        {
+          schemaA: [{ name: 'x', type: 'INTEGER' }],
+          schemaB: [{ name: 'x', type: 'STRUCT(a INTEGER)' }],
+          expected: [
+            {
+              kind: 'type-changed-unclassifiable',
+              column: 'x',
+              typeA: 'INTEGER',
+              typeB: 'STRUCT(a INTEGER)',
+              familyA: 'numeric',
+              familyB: 'other',
+            },
+          ],
+        },
+        {
+          schemaA: [{ name: 'x', type: 'WEIRD_TYPE' }],
+          schemaB: [{ name: 'x', type: 'VARCHAR' }],
+          expected: [
+            {
+              kind: 'type-changed-unclassifiable',
+              column: 'x',
+              typeA: 'WEIRD_TYPE',
+              typeB: 'VARCHAR',
+              familyA: 'other',
+              familyB: 'textual',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      label: 'reports no findings for identical schemas (identity pin)',
+      pairs: [
+        {
+          schemaA: [
+            { name: 'id', type: 'BIGINT' },
+            { name: 'VECTOR(a DOUBLE)[]', type: 'VARCHAR' },
+          ],
+          schemaB: [
+            { name: 'id', type: 'BIGINT' },
+            { name: 'VECTOR(a DOUBLE)[]', type: 'VARCHAR' },
+          ],
+          expected: [],
+        },
+      ],
+    },
+    {
+      label: 'parameterized spellings stay same-family via the reused classifier',
+      pairs: [
+        {
+          schemaA: [{ name: 'x', type: 'DECIMAL(10,2)' }],
+          schemaB: [{ name: 'x', type: 'DOUBLE' }],
+          expected: [
+            {
+              kind: 'type-changed-same-family',
+              column: 'x',
+              typeA: 'DECIMAL(10,2)',
+              typeB: 'DOUBLE',
+              familyA: 'numeric',
+              familyB: 'numeric',
+            },
+          ],
+        },
+        {
+          schemaA: [{ name: 'x', type: 'VARCHAR(3)' }],
+          schemaB: [{ name: 'x', type: 'VARCHAR' }],
+          expected: [
+            {
+              kind: 'type-changed-same-family',
+              column: 'x',
+              typeA: 'VARCHAR(3)',
+              typeB: 'VARCHAR',
+              familyA: 'textual',
+              familyB: 'textual',
+            },
+          ],
+        },
+      ],
+    },
+  ]
 
-  it('classifies cross-family changes', () => {
-    const result = schemaDrift([{ name: 'x', type: 'INTEGER' }], [{ name: 'x', type: 'VARCHAR' }])
-    expect(result.findings).toEqual([
-      {
-        kind: 'type-changed-cross-family',
-        column: 'x',
-        typeA: 'INTEGER',
-        typeB: 'VARCHAR',
-        familyA: 'numeric',
-        familyB: 'textual',
-      },
-    ])
-  })
-
-  it('classifies nested-into-scalar and alias-free spellings as unclassifiable', () => {
-    const struct = schemaDrift(
-      [{ name: 'x', type: 'INTEGER' }],
-      [{ name: 'x', type: 'STRUCT(a INTEGER)' }],
-    )
-    expect(struct.findings[0]?.kind).toBe('type-changed-unclassifiable')
-    const unknown = schemaDrift(
-      [{ name: 'x', type: 'WEIRD_TYPE' }],
-      [{ name: 'x', type: 'VARCHAR' }],
-    )
-    expect(unknown.findings[0]?.kind).toBe('type-changed-unclassifiable')
-  })
-
-  it('reports no findings for identical schemas (identity pin)', () => {
-    const schema = [
-      { name: 'id', type: 'BIGINT' },
-      { name: 'VECTOR(a DOUBLE)[]', type: 'VARCHAR' },
-    ]
-    expect(schemaDrift(schema, schema).findings).toEqual([])
+  it.each(CLASSIFICATION_ROWS)('$label', ({ pairs }) => {
+    for (const pair of pairs) {
+      const result = schemaDrift(pair.schemaA as never, pair.schemaB as never)
+      expect(result.issues).toEqual([])
+      expect(result.findings).toEqual(pair.expected)
+    }
   })
 
   it('matches names exactly and case-sensitively (documented)', () => {
     const result = schemaDrift([{ name: 'ID', type: 'BIGINT' }], [{ name: 'id', type: 'BIGINT' }])
     expect(result.findings.map(findingKey)).toEqual(['column-removed:ID', 'column-added:id'])
   })
-
-  it('parameterized spellings stay same-family via the reused classifier', () => {
-    const result = schemaDrift(
-      [{ name: 'x', type: 'DECIMAL(10,2)' }],
-      [{ name: 'x', type: 'DOUBLE' }],
-    )
-    expect(result.findings[0]?.kind).toBe('type-changed-same-family')
-    const widened = schemaDrift(
-      [{ name: 'x', type: 'VARCHAR(3)' }],
-      [{ name: 'x', type: 'VARCHAR' }],
-    )
-    expect(widened.findings[0]?.kind).toBe('type-changed-same-family')
-  })
 })
 
 describe('schemaDrift — hostile input discipline', () => {
-  it('an unusable side skips the aspect with its issue — never fabricated findings', () => {
-    const result = schemaDrift(null as never, [{ name: 'x', type: 'BIGINT' }])
-    expect(result.findings).toEqual([])
-    expect(result.issues).toHaveLength(1)
-    expect(result.issues[0]?.code).toBe('invalid-schema-input')
-    expect(result.issues[0]?.side).toBe('A')
-  })
-
-  it('collects all independent entry problems (never first-error abort)', () => {
-    const result = schemaDrift(
-      [null, { name: 'x', type: '' }, { name: 'ok', type: 'BIGINT' }] as never,
-      [{ name: 'ok', type: 'BIGINT' }],
-    )
-    expect(result.findings).toEqual([])
-    expect(result.issues).toHaveLength(2)
-    expect(result.issues.every((issue) => issue.code === 'invalid-schema-input')).toBe(true)
-    expect(describeDiffIssue(result.issues[0])).toContain('entry 0')
-  })
-
-  it('duplicates are typed issues with first-occurrence-wins (never a silent merge)', () => {
-    const result = schemaDrift(
-      [
+  const HOSTILE_ROWS: readonly {
+    readonly label: string
+    readonly schemaA: unknown
+    readonly schemaB: unknown
+    readonly expectedIssues: readonly {
+      readonly code: string
+      readonly side?: string
+      readonly column?: string
+      readonly message?: unknown
+    }[]
+    readonly renderedFirst?: string
+  }[] = [
+    {
+      label: 'an unusable side skips the aspect with its issue — never fabricated findings',
+      schemaA: null,
+      schemaB: [{ name: 'x', type: 'BIGINT' }],
+      expectedIssues: [{ code: 'invalid-schema-input', side: 'A' }],
+    },
+    {
+      label: 'collects all independent entry problems (never first-error abort)',
+      schemaA: [null, { name: 'x', type: '' }, { name: 'ok', type: 'BIGINT' }],
+      schemaB: [{ name: 'ok', type: 'BIGINT' }],
+      expectedIssues: [{ code: 'invalid-schema-input' }, { code: 'invalid-schema-input' }],
+      renderedFirst: 'entry 0',
+    },
+    {
+      label: 'duplicates are typed issues with first-occurrence-wins (never a silent merge)',
+      schemaA: [
         { name: 'x', type: 'INTEGER' },
         { name: 'x', type: 'DOUBLE' },
       ],
-      [{ name: 'x', type: 'INTEGER' }],
-    )
-    expect(result.findings).toEqual([]) // the first occurrence (INTEGER) matched
-    expect(result.issues).toEqual([
-      {
-        code: 'duplicate-column-name',
-        message: expect.stringContaining('first occurrence is kept'),
-        side: 'A',
-        column: 'x',
-      },
-    ])
-  })
+      schemaB: [{ name: 'x', type: 'INTEGER' }],
+      expectedIssues: [
+        {
+          code: 'duplicate-column-name',
+          side: 'A',
+          column: 'x',
+          message: expect.stringContaining('first occurrence is kept'),
+        },
+      ],
+    },
+    {
+      label: 'NUL-bearing names are rejected as input hygiene (parity with m5-1)',
+      schemaA: [{ name: 'a\u0000b', type: 'BIGINT' }],
+      schemaB: [{ name: 'a\u0000b', type: 'BIGINT' }],
+      expectedIssues: [
+        { code: 'invalid-schema-input', side: 'A' },
+        { code: 'invalid-schema-input', side: 'B' },
+      ],
+    },
+  ]
 
-  it('NUL-bearing names are rejected as input hygiene (parity with m5-1)', () => {
-    const result = schemaDrift(
-      [{ name: 'a\u0000b', type: 'BIGINT' }],
-      [{ name: 'a\u0000b', type: 'BIGINT' }],
-    )
-    expect(result.findings).toEqual([]) // both entries rejected → nothing to compare
-    expect(result.issues).toHaveLength(2)
-    expect(result.issues[0]?.code).toBe('invalid-schema-input')
-    expect(result.issues[0]?.side).toBe('A')
-    expect(result.issues[1]?.side).toBe('B')
+  it.each(HOSTILE_ROWS)('$label', (row) => {
+    const result = schemaDrift(row.schemaA as never, row.schemaB as never)
+    expect(result.findings).toEqual([])
+    expect(result.issues).toHaveLength(row.expectedIssues.length)
+    row.expectedIssues.forEach((expected, i) => expect(result.issues[i]).toMatchObject(expected))
+    if (row.renderedFirst !== undefined) {
+      expect(describeDiffIssue(result.issues[0])).toContain(row.renderedFirst)
+    }
   })
 })
 
@@ -177,40 +260,52 @@ describe('nullabilityDrift — profile-derived, documented', () => {
     })),
   })
 
-  it('fires when exactly one side observed a NULL; both shares travel', () => {
-    const result = nullabilityDrift(
-      profile(100, [{ name: 'x', nullCount: 0 }]),
-      profile(100, [{ name: 'x', nullCount: 25 }]),
-    )
+  const identity = profile(100, [
+    { name: 'x', nullCount: 0 },
+    { name: 'y', nullCount: 40 },
+  ])
+
+  const NULLABILITY_ROWS: readonly {
+    readonly label: string
+    readonly a: ReturnType<typeof profile>
+    readonly b: ReturnType<typeof profile>
+    readonly expected: readonly SchemaDriftFinding[]
+  }[] = [
+    {
+      label: 'fires when exactly one side observed a NULL; both shares travel',
+      a: profile(100, [{ name: 'x', nullCount: 0 }]),
+      b: profile(100, [{ name: 'x', nullCount: 25 }]),
+      expected: [{ kind: 'nullability-changed', column: 'x', nullShareA: 0, nullShareB: 0.25 }],
+    },
+    {
+      label: 'does not fire when both sides observed nulls',
+      a: profile(100, [{ name: 'x', nullCount: 5 }]),
+      b: profile(100, [{ name: 'x', nullCount: 9 }]),
+      expected: [],
+    },
+    {
+      label: 'does not fire when neither side observed a null',
+      a: profile(100, [{ name: 'x', nullCount: 0 }]),
+      b: profile(100, [{ name: 'x', nullCount: 0 }]),
+      expected: [],
+    },
+    {
+      label: 'suppresses the finding when a side has zero rows (no observation)',
+      a: profile(0, []),
+      b: profile(100, [{ name: 'x', nullCount: 25 }]),
+      expected: [],
+    },
+    {
+      label: 'identity: comparing a profile to itself yields no findings',
+      a: identity,
+      b: identity,
+      expected: [],
+    },
+  ]
+
+  it.each(NULLABILITY_ROWS)('$label', ({ a, b, expected }) => {
+    const result = nullabilityDrift(a, b)
     expect(result.issues).toEqual([])
-    expect(result.findings).toEqual([
-      { kind: 'nullability-changed', column: 'x', nullShareA: 0, nullShareB: 0.25 },
-    ])
-  })
-
-  it('does not fire when both sides observed nulls, or neither did', () => {
-    const both = nullabilityDrift(
-      profile(100, [{ name: 'x', nullCount: 5 }]),
-      profile(100, [{ name: 'x', nullCount: 9 }]),
-    )
-    expect(both.findings).toEqual([])
-    const neither = nullabilityDrift(
-      profile(100, [{ name: 'x', nullCount: 0 }]),
-      profile(100, [{ name: 'x', nullCount: 0 }]),
-    )
-    expect(neither.findings).toEqual([])
-  })
-
-  it('suppresses the finding when a side has zero rows (no observation)', () => {
-    const result = nullabilityDrift(profile(0, []), profile(100, [{ name: 'x', nullCount: 25 }]))
-    expect(result.findings).toEqual([])
-  })
-
-  it('identity: comparing a profile to itself yields no findings', () => {
-    const p = profile(100, [
-      { name: 'x', nullCount: 0 },
-      { name: 'y', nullCount: 40 },
-    ])
-    expect(nullabilityDrift(p, p).findings).toEqual([])
+    expect(result.findings).toEqual(expected)
   })
 })

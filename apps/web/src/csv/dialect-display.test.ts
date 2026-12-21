@@ -5,28 +5,32 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
+import type { EngineCsvEffectiveOptions } from '@assay/engine-duckdb'
 import {
   displayEffectiveDialectOption,
   displaySniffDialect,
   displaySniffText,
 } from './dialect-display'
+import type { CsvDialectDisplay, CsvDialectField } from './dialect-display'
 
 /**
  * B02 — the CSV dialect **display adapter** (ENG-3).
  *
  * Two classes of pin:
  *
- * 1. **The three display states.** `None` is reserved for a genuinely disabled
- *    setting (comments with no prefix, or an explicit empty-string option);
- *    a field the reader simply did not infer says `Not inferred`; a real value
- *    renders escaped. The old helper rendered the sniffer's literal sentinel
- *    `(empty)` on screen and said `None` for an unset field — both wrong.
- * 2. **The real payload.** A DuckDB CLI control (skipped when the pinned binary
- *    is absent, the `csv-options.test.ts` D15 pattern) proves what `sniff_csv`
- *    actually reports for quoting disabled, comments disabled, LF/CRLF and
- *    quoted newlines — `(empty)` is literal TEXT (`hex` = `28656D70747929`),
- *    `NewLineDelimiter` is ESCAPE TEXT — and that the adapter renders exactly
- *    those payloads as intended. The browser build is exercised by the e2e leg.
+ * 1. **The three display states**, in table form. `None` is reserved for a
+ *    genuinely disabled setting (comments with no prefix, or an explicit
+ *    empty-string option); a field the reader simply did not infer says
+ *    `Not inferred`; a real value renders escaped. The old helper rendered the
+ *    sniffer's literal sentinel `(empty)` on screen and said `None` for an
+ *    unset field — both wrong.
+ * 2. **The real payload.** One DuckDB CLI premise table (skipped when the
+ *    pinned binary is absent, the `csv-options.test.ts` D15 pattern) proves
+ *    what `sniff_csv` actually reports for quoting disabled, comments
+ *    disabled, LF/CRLF and quoted newlines — `(empty)` is literal TEXT (`hex`
+ *    = `28656D70747929`), `NewLineDelimiter` is ESCAPE TEXT — with the adapter
+ *    rendering those payloads pinned by the display-state tables above. The
+ *    browser build is exercised by the e2e leg.
  *
  * The last block is a module-boundary pin: this adapter is display only and
  * must never become the parser's input.
@@ -53,107 +57,131 @@ interface SniffRow {
 
 const SENTINEL_HEX = '28656D70747929' // the seven characters `(empty)`
 
+const VALUE_CASES: readonly (readonly [string, CsvDialectField, string, string])[] = [
+  ['renders a real delimiter unchanged', 'delimiter', ';', ';'],
+  ['renders a real quote unchanged', 'quote', '"', '"'],
+  ['renders a real comment prefix unchanged', 'comment', '#', '#'],
+  // The payload, not the bytes: two characters `\` `n` for an LF file.
+  ['renders the escape text \\n legibly, unchanged', 'newLineDelimiter', '\\n', '\\n'],
+  ['renders the escape text \\r\\n legibly, unchanged', 'newLineDelimiter', '\\r\\n', '\\r\\n'],
+  // Control characters are escaped so a value cannot reflow the disclosure.
+  ['escapes a tab delimiter as \\t', 'delimiter', '\t', '\\t'],
+  ['escapes a newline terminator as \\n', 'newLineDelimiter', '\n', '\\n'],
+  ['escapes a CRLF delimiter as \\r\\n', 'delimiter', '\r\n', '\\r\\n'],
+  ['escapes a NUL quote as \\0', 'quote', '\u0000', '\\0'],
+  ['escapes a real newline inside a multi-character comment prefix', 'comment', '//\n', '//\\n'],
+]
+
 describe('displaySniffDialect — a value renders as the value, escaped for display', () => {
-  it('renders a real character unchanged', () => {
-    expect(displaySniffDialect('delimiter', ';')).toEqual({ state: 'value', text: ';' })
-    expect(displaySniffDialect('quote', '"')).toEqual({ state: 'value', text: '"' })
-    expect(displaySniffDialect('comment', '#')).toEqual({ state: 'value', text: '#' })
-  })
-
-  it('renders the sniffer escape TEXT of a record terminator legibly, unchanged', () => {
-    // The payload, not the bytes: two characters `\` `n` for an LF file.
-    expect(displaySniffDialect('newLineDelimiter', '\\n')).toEqual({
-      state: 'value',
-      text: '\\n',
-    })
-    expect(displaySniffDialect('newLineDelimiter', '\\r\\n')).toEqual({
-      state: 'value',
-      text: '\\r\\n',
-    })
-  })
-
-  it('escapes control characters so a value cannot reflow the disclosure', () => {
-    expect(displaySniffDialect('delimiter', '\t')).toEqual({ state: 'value', text: '\\t' })
-    expect(displaySniffDialect('newLineDelimiter', '\n')).toEqual({ state: 'value', text: '\\n' })
-    expect(displaySniffDialect('delimiter', '\r\n')).toEqual({ state: 'value', text: '\\r\\n' })
-    expect(displaySniffDialect('quote', '\u0000')).toEqual({ state: 'value', text: '\\0' })
-  })
-
-  it('escapes a real newline inside a multi-character value (e.g. a comment prefix)', () => {
-    expect(displaySniffDialect('comment', '//\n')).toEqual({ state: 'value', text: '//\\n' })
+  it.each(VALUE_CASES)('%s', (_label, field, raw, expectedText) => {
+    expect(displaySniffDialect(field, raw)).toEqual({ state: 'value', text: expectedText })
   })
 })
+
+const STATE_CASES: readonly (readonly [
+  string,
+  CsvDialectField,
+  string,
+  EngineCsvEffectiveOptions,
+  CsvDialectDisplay,
+])[] = [
+  // `sniff_csv` reports no quote character for an unquoted file; the reader's
+  // default quote still applies, so "None" would be a false claim.
+  [
+    'says Not inferred for an unset quote, never None',
+    'quote',
+    '(empty)',
+    {},
+    { state: 'not-inferred', text: 'Not inferred' },
+  ],
+  [
+    'says Not inferred for an unset escape, never None',
+    'escape',
+    '(empty)',
+    {},
+    { state: 'not-inferred', text: 'Not inferred' },
+  ],
+  // The sentinel is never rendered literally for any field, and each exact
+  // state is pinned rather than only "not the sentinel text".
+  [
+    'does not render the sentinel literally: delimiter is Not inferred',
+    'delimiter',
+    '(empty)',
+    {},
+    { state: 'not-inferred', text: 'Not inferred' },
+  ],
+  [
+    'does not render the sentinel literally: newline is Not inferred',
+    'newLineDelimiter',
+    '(empty)',
+    {},
+    { state: 'not-inferred', text: 'Not inferred' },
+  ],
+  // The sniffer never infers a comment prefix; the default read has none.
+  [
+    'says None for a comment with no prefix: comments are genuinely off',
+    'comment',
+    '(empty)',
+    {},
+    { state: 'disabled', text: 'None' },
+  ],
+  // An explicit empty-string option means the setting was turned off.
+  [
+    'says None for an explicit empty quote option',
+    'quote',
+    '(empty)',
+    { quote: '' },
+    { state: 'disabled', text: 'None' },
+  ],
+  [
+    'says None for an explicit empty escape option',
+    'escape',
+    '(empty)',
+    { escape: '' },
+    { state: 'disabled', text: 'None' },
+  ],
+  [
+    'says None for an explicit empty comment option',
+    'comment',
+    '(empty)',
+    { comment: '' },
+    { state: 'disabled', text: 'None' },
+  ],
+  // A user may literally configure the comment prefix `(empty)`; the option
+  // set disambiguates the wire text, so it is not decoded as "unset".
+  [
+    'treats an explicit literal (empty) option as a VALUE, not the sentinel',
+    'comment',
+    '(empty)',
+    { comment: '(empty)' },
+    { state: 'value', text: '(empty)' },
+  ],
+  // The engine never sends `''`; an older/faked payload must not claim a
+  // disabled setting either.
+  [
+    'treats an empty raw string as no evidence at all, not as None',
+    'quote',
+    '',
+    {},
+    { state: 'not-inferred', text: 'Not inferred' },
+  ],
+]
 
 describe('displaySniffDialect — the sentinel is never rendered literally', () => {
-  it('says Not inferred for an unset quote/escape, never None (nothing was disabled)', () => {
-    // `sniff_csv` reports no quote character for an unquoted file; the reader's
-    // default quote still applies, so "None" would be a false claim.
-    expect(displaySniffDialect('quote', '(empty)')).toEqual({
-      state: 'not-inferred',
-      text: 'Not inferred',
-    })
-    expect(displaySniffDialect('escape', '(empty)')).toEqual({
-      state: 'not-inferred',
-      text: 'Not inferred',
-    })
-  })
-
-  it('never shows the literal sentinel text for any field', () => {
-    const fields = ['delimiter', 'quote', 'escape', 'newLineDelimiter', 'comment'] as const
-    for (const field of fields) {
-      expect(displaySniffDialect(field, '(empty)').text).not.toBe('(empty)')
-    }
-  })
-
-  it('says None for a comment with no prefix: comments are genuinely off', () => {
-    // The sniffer never infers a comment prefix; the default read has none.
-    expect(displaySniffDialect('comment', '(empty)')).toEqual({ state: 'disabled', text: 'None' })
-  })
-
-  it('says None only for an explicit empty-string option (quoting/escaping/comments off)', () => {
-    expect(displaySniffDialect('quote', '(empty)', { quote: '' })).toEqual({
-      state: 'disabled',
-      text: 'None',
-    })
-    expect(displaySniffDialect('escape', '(empty)', { escape: '' })).toEqual({
-      state: 'disabled',
-      text: 'None',
-    })
-    expect(displaySniffDialect('comment', '(empty)', { comment: '' })).toEqual({
-      state: 'disabled',
-      text: 'None',
-    })
-    // The same raw payload with no option is an absent inference, not "off".
-    expect(displaySniffDialect('quote', '(empty)', {}).state).toBe('not-inferred')
-  })
-
-  it('treats an explicit literal `(empty)` option as a VALUE, not the sentinel', () => {
-    // A user may literally configure the comment prefix `(empty)`; the option
-    // set disambiguates the wire text, so it is not decoded as "unset".
-    expect(displaySniffDialect('comment', '(empty)', { comment: '(empty)' })).toEqual({
-      state: 'value',
-      text: '(empty)',
-    })
-  })
-
-  it('treats an empty raw string as no evidence at all, not as None', () => {
-    // The engine never sends `''`; an older/faked payload must not claim a
-    // disabled setting either.
-    expect(displaySniffDialect('quote', '')).toEqual({
-      state: 'not-inferred',
-      text: 'Not inferred',
-    })
+  it.each(STATE_CASES)('%s', (_label, field, raw, options, expected) => {
+    expect(displaySniffDialect(field, raw, options)).toEqual(expected)
   })
 })
 
-describe('displaySniffText — an inferred format is not a disabled setting', () => {
-  it('says Not inferred for a null or blank format', () => {
-    expect(displaySniffText(null)).toEqual({ state: 'not-inferred', text: 'Not inferred' })
-    expect(displaySniffText('')).toEqual({ state: 'not-inferred', text: 'Not inferred' })
-  })
+const SNIFF_TEXT_CASES: readonly (readonly [string, string | null, CsvDialectDisplay])[] = [
+  ['says Not inferred for a null format', null, { state: 'not-inferred', text: 'Not inferred' }],
+  ['says Not inferred for a blank format', '', { state: 'not-inferred', text: 'Not inferred' }],
+  ['renders a real format unchanged', '%Y-%m-%d', { state: 'value', text: '%Y-%m-%d' }],
+]
 
-  it('renders a real format unchanged', () => {
-    expect(displaySniffText('%Y-%m-%d')).toEqual({ state: 'value', text: '%Y-%m-%d' })
+describe('displaySniffText — an inferred format is not a disabled setting', () => {
+  it.each(SNIFF_TEXT_CASES)('%s', (_label, value, expected) => {
+    expect(displaySniffText(value)).toEqual(expected)
   })
 })
 
@@ -165,7 +193,92 @@ describe('displayEffectiveDialectOption — an empty effective value is a disabl
   })
 })
 
-describe('the real sniffer payload (DuckDB CLI control; D15 comparison only)', () => {
+type SniffPremise = Readonly<Partial<Record<keyof SniffRow, string>>>
+
+interface CliPremiseCase {
+  /** The row's own name: the premise it pins. */
+  readonly name: string
+  readonly fixture: string
+  readonly bytes: string
+  readonly optionsSql: string
+  readonly expect: SniffPremise
+}
+
+const CLI_PREMISE_CASES: readonly CliPremiseCase[] = [
+  {
+    name: 'reports (empty) as literal text and the terminator as escape text (unquoted LF)',
+    fixture: 'plain.csv',
+    bytes: 'a,b\n1,2\n',
+    optionsSql: '',
+    expect: {
+      Delimiter: ',',
+      Quote: '(empty)',
+      Escape: '(empty)',
+      Comment: '(empty)',
+      NewLineDelimiter: '\\n',
+      // Not a NULL and not an empty string: the seven ASCII characters.
+      QuoteHex: SENTINEL_HEX,
+      EscapeHex: SENTINEL_HEX,
+      CommentHex: SENTINEL_HEX,
+      NewLineDelimiterHex: '5C6E',
+    },
+  },
+  {
+    name: 'reports a CRLF terminator as the escape text \\r\\n',
+    fixture: 'plain-crlf.csv',
+    bytes: 'a,b\r\n1,2\r\n',
+    optionsSql: '',
+    expect: {
+      NewLineDelimiter: '\\r\\n',
+      NewLineDelimiterHex: '5C725C6E',
+    },
+  },
+  {
+    name: 'reports the quote/escape characters for a quoted file',
+    fixture: 'quoted.csv',
+    bytes: 'a,b\n"x""y",2\n',
+    optionsSql: '',
+    expect: {
+      Quote: '"',
+      QuoteHex: '22',
+      Escape: '"',
+    },
+  },
+  {
+    name: 'reports a quoted newline without changing the terminator',
+    fixture: 'quoted-newline.csv',
+    bytes: 'a,b\n"line1\nline2",2\n',
+    optionsSql: '',
+    // The record terminator is the file's own, not the quoted newline's.
+    expect: {
+      NewLineDelimiter: '\\n',
+      Quote: '"',
+    },
+  },
+  {
+    name: 'reports the SAME (empty) quote whether quoting was disabled or merely not inferred',
+    fixture: 'plain-quote.csv',
+    bytes: 'a,b\n1,2\n',
+    optionsSql: "quote = ''",
+    // The payload cannot distinguish the two; only the effective option set
+    // can, which is exactly why the adapter takes it.
+    expect: {
+      Quote: '(empty)',
+      QuoteHex: SENTINEL_HEX,
+    },
+  },
+  {
+    name: 'reports a configured comment prefix as a real value',
+    fixture: 'hash.csv',
+    bytes: 'a,b\n1,2\n',
+    optionsSql: "comment = '#'",
+    expect: {
+      Comment: '#',
+    },
+  },
+]
+
+describe('the real sniffer payload (DuckDB CLI premise table; D15 comparison only)', () => {
   let root = ''
   function fixture(name: string, bytes: string): string {
     if (root === '') root = mkdtempSync(join(tmpdir(), 'assay-b02-'))
@@ -192,87 +305,12 @@ describe('the real sniffer payload (DuckDB CLI control; D15 comparison only)', (
     return row
   }
 
-  it.skipIf(!hasDuckDbCli)(
-    'reports (empty) as literal text and the terminator as escape text (unquoted LF)',
-    () => {
-      const path = fixture('plain.csv', 'a,b\n1,2\n')
-      const row = sniff(path)
-      expect(row.Delimiter).toBe(',')
-      expect(row.Quote).toBe('(empty)')
-      expect(row.Escape).toBe('(empty)')
-      expect(row.Comment).toBe('(empty)')
-      expect(row.NewLineDelimiter).toBe('\\n')
-      // Not a NULL and not an empty string: the seven ASCII characters.
-      expect(row.QuoteHex).toBe(SENTINEL_HEX)
-      expect(row.EscapeHex).toBe(SENTINEL_HEX)
-      expect(row.CommentHex).toBe(SENTINEL_HEX)
-      expect(row.NewLineDelimiterHex).toBe('5C6E')
-      // The two inferred-and-unset fields must NOT read as disabled…
-      expect(displaySniffDialect('quote', row.Quote).state).toBe('not-inferred')
-      expect(displaySniffDialect('escape', row.Escape).state).toBe('not-inferred')
-      // …while comments with no prefix genuinely are off.
-      expect(displaySniffDialect('comment', row.Comment)).toEqual({
-        state: 'disabled',
-        text: 'None',
-      })
-      expect(displaySniffDialect('newLineDelimiter', row.NewLineDelimiter).text).toBe('\\n')
-      expect(displaySniffText(row.DateFormat).state).toBe('not-inferred')
-    },
-  )
-
-  it.skipIf(!hasDuckDbCli)('reports a CRLF terminator as the escape text \\r\\n', () => {
-    const path = fixture('plain-crlf.csv', 'a,b\r\n1,2\r\n')
-    const row = sniff(path)
-    expect(row.NewLineDelimiter).toBe('\\r\\n')
-    expect(row.NewLineDelimiterHex).toBe('5C725C6E')
-    expect(displaySniffDialect('newLineDelimiter', row.NewLineDelimiter).text).toBe('\\r\\n')
-  })
-
-  it.skipIf(!hasDuckDbCli)('reports the quote/escape characters for a quoted file', () => {
-    const path = fixture('quoted.csv', 'a,b\n"x""y",2\n')
-    const row = sniff(path)
-    expect(row.Quote).toBe('"')
-    expect(row.QuoteHex).toBe('22')
-    expect(row.Escape).toBe('"')
-    expect(displaySniffDialect('quote', row.Quote)).toEqual({ state: 'value', text: '"' })
-    expect(displaySniffDialect('escape', row.Escape)).toEqual({ state: 'value', text: '"' })
-  })
-
-  it.skipIf(!hasDuckDbCli)('reports a quoted newline without changing the terminator', () => {
-    const path = fixture('quoted-newline.csv', 'a,b\n"line1\nline2",2\n')
-    const row = sniff(path)
-    expect(row.NewLineDelimiter).toBe('\\n')
-    expect(row.Quote).toBe('"')
-    // The record terminator is the file's own, not the quoted newline's.
-    expect(displaySniffDialect('newLineDelimiter', row.NewLineDelimiter).text).toBe('\\n')
-  })
-
-  it.skipIf(!hasDuckDbCli)(
-    'reports the SAME (empty) quote whether quoting was disabled or merely not inferred',
-    () => {
-      // The payload cannot distinguish the two; only the effective option set
-      // can, which is exactly why the adapter takes it.
-      const path = fixture('plain-quote.csv', 'a,b\n1,2\n')
-      const implicit = sniff(path)
-      const disabled = sniff(path, "quote = ''")
-      expect(disabled.Quote).toBe('(empty)')
-      expect(disabled.QuoteHex).toBe(implicit.QuoteHex)
-      expect(displaySniffDialect('quote', implicit.Quote, {}).state).toBe('not-inferred')
-      expect(displaySniffDialect('quote', disabled.Quote, { quote: '' })).toEqual({
-        state: 'disabled',
-        text: 'None',
-      })
-    },
-  )
-
-  it.skipIf(!hasDuckDbCli)('reports a configured comment prefix as a real value', () => {
-    const path = fixture('hash.csv', 'a,b\n1,2\n')
-    const row = sniff(path, "comment = '#'")
-    expect(row.Comment).toBe('#')
-    expect(displaySniffDialect('comment', row.Comment, { comment: '#' })).toEqual({
-      state: 'value',
-      text: '#',
-    })
+  it.skipIf(!hasDuckDbCli).each(CLI_PREMISE_CASES)('%s', (row) => {
+    const path = fixture(row.fixture, row.bytes)
+    const sniffed = sniff(path, row.optionsSql)
+    for (const [field, expected] of Object.entries(row.expect)) {
+      expect(sniffed[field as keyof SniffRow]).toBe(expected)
+    }
   })
 })
 
@@ -285,21 +323,23 @@ describe('module boundary — the display adapter is not parser input', () => {
     return [...source.matchAll(/^import[^\n]*from\s+'([^']+)'/gm)].map((match) => match[1] ?? '')
   }
 
-  it('the display adapter never imports the header scan or a decoder', () => {
-    const imports = importsOf(displaySource)
-    expect(imports).not.toContain('./header-renames')
-    expect(imports).toEqual(
-      expect.arrayContaining(['@assay/engine-duckdb', './copy', './sniff-wire']),
-    )
-    expect(imports).toHaveLength(3)
-  })
+  it('keeps the display adapter and the header scan out of each other, sharing only the wire sentinel', () => {
+    const displayImports = importsOf(displaySource)
+    const scanImports = importsOf(scanSource)
 
-  it('the header scan never imports the display adapter', () => {
-    expect(importsOf(scanSource)).not.toContain('./dialect-display')
-  })
+    // Neither module imports the other: the adapter is never parser input and
+    // the scan never depends on display copy.
+    expect(displayImports).not.toContain('./header-renames')
+    expect(scanImports).not.toContain('./dialect-display')
 
-  it('the wire sentinel has one source shared by both consumers', () => {
-    expect(importsOf(displaySource)).toContain('./sniff-wire')
-    expect(importsOf(scanSource)).toContain('./sniff-wire')
+    // The wire sentinel has one source shared by both consumers.
+    expect(displayImports).toContain('./sniff-wire')
+    expect(scanImports).toContain('./sniff-wire')
+
+    // Neither imports a CSV decoder/parser: the scan's own decoder is the only
+    // one, and the adapter never brings a second parser into the display path.
+    const decoder = /(?:papaparse|csv[-_]?parse|csv[-_]?parser|d3-dsv|neat-csv|fast-csv|decoder)/i
+    expect(displayImports.filter((specifier) => decoder.test(specifier))).toEqual([])
+    expect(scanImports.filter((specifier) => decoder.test(specifier))).toEqual([])
   })
 })

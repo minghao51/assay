@@ -98,6 +98,8 @@ describe('diffDatasets — identity pins across shapes', () => {
         expect(delta.numeric.varianceShiftStandardized).toBe(0)
         expect(delta.numeric.p50Shift).toBe(0)
         expect(delta.numeric.p90Shift).toBe(0)
+        // the rounded identity metric is +0, never -0 (it survives report rounding)
+        expect(Object.is(delta.numeric.meanShiftStandardized, -0)).toBe(false)
       }
       if (delta.categorical) {
         expect(delta.categorical.totalVariation).toBe(0)
@@ -106,14 +108,6 @@ describe('diffDatasets — identity pins across shapes', () => {
       }
     }
     expect(hasSchemaOrProfileDifferences(report)).toBe(false)
-  })
-
-  it('identity survives the report rounding: roundForReport(0) is 0', () => {
-    const report = diffDatasets(input())
-    const amounts = report.columnDeltas.find((d) => d.column === 'amount')?.numeric
-    expect(amounts?.meanShiftStandardized).toBe(0)
-    // and the rounded twin of the identity metric is the identity metric
-    expect(Object.is(amounts?.meanShiftStandardized, -0)).toBe(false)
   })
 
   it('pure-categorical and empty-profile shapes also identify to zero', () => {
@@ -180,22 +174,64 @@ describe('diffDatasets — a drifted pair produces the expected findings', () =>
 })
 
 describe('diffDatasets — hostile-input probes (m5-0 discipline)', () => {
-  it('never throws over the hostile matrix; problems arrive as typed issues', () => {
-    const inputs: unknown[] = [
-      null,
-      42,
-      'report',
-      [],
-      {},
-      { schemaA: null, schemaB: null, profileA: null, profileB: null },
-      {
-        schemaA: [{ name: 'x', type: 'BIGINT' }],
-        schemaB: [{ name: 'x', type: NaN }, { name: 'y' }, 'junk', 42],
-        profileA: { rowCount: -5, columns: 'nope' },
-        profileB: { rowCount: NaN, columns: [null, 42, { name: 'z', kind: 'weird' }] },
-      },
-    ]
-    for (const hostile of inputs) {
+  const HOSTILE_ROWS: readonly {
+    readonly label: string
+    readonly inputs: readonly unknown[]
+    readonly expectedIssueCode?: string
+    readonly forbiddenIssueCode?: string
+  }[] = [
+    {
+      label: 'never throws over the hostile matrix; problems arrive as typed issues',
+      inputs: [
+        null,
+        42,
+        'report',
+        [],
+        {},
+        { schemaA: null, schemaB: null, profileA: null, profileB: null },
+        {
+          schemaA: [{ name: 'x', type: 'BIGINT' }],
+          schemaB: [{ name: 'x', type: NaN }, { name: 'y' }, 'junk', 42],
+          profileA: { rowCount: -5, columns: 'nope' },
+          profileB: { rowCount: NaN, columns: [null, 42, { name: 'z', kind: 'weird' }] },
+        },
+      ],
+    },
+    {
+      label: 'a throwing getter degrades to an issue, never a throw',
+      inputs: [
+        input({
+          profileA: {
+            get rowCount(): number {
+              throw new Error('boom')
+            },
+            columns: [],
+          } as unknown as DiffInput['profileA'],
+        }),
+      ],
+      expectedIssueCode: 'invalid-profile-input',
+      forbiddenIssueCode: 'invalid-input',
+    },
+    {
+      label: 'an unreadable Proxy degrades to an issue, never a throw',
+      inputs: [
+        input({
+          profileA: new Proxy(
+            {},
+            {
+              get() {
+                throw new Error('proxy says no')
+              },
+            },
+          ) as DiffInput['profileA'],
+        }),
+      ],
+      expectedIssueCode: 'invalid-profile-input',
+    },
+  ]
+
+  it.each(HOSTILE_ROWS)('$label', (row) => {
+    for (const hostile of row.inputs) {
       let report: DiffReport | undefined
       expect(() => {
         report = diffDatasets(hostile as DiffInput)
@@ -208,36 +244,13 @@ describe('diffDatasets — hostile-input probes (m5-0 discipline)', () => {
         expect(typeof issue.message).toBe('string')
         expect(issue.message.length).toBeGreaterThan(0)
       }
+      if (row.expectedIssueCode !== undefined) {
+        expect(report?.issues.some((issue) => issue.code === row.expectedIssueCode)).toBe(true)
+      }
+      if (row.forbiddenIssueCode !== undefined) {
+        expect(report?.issues.some((issue) => issue.code === row.forbiddenIssueCode)).toBe(false)
+      }
     }
-  })
-
-  it('a throwing getter degrades to an issue, never a throw', () => {
-    const evilProfile = {
-      get rowCount(): number {
-        throw new Error('boom')
-      },
-      columns: [],
-    }
-    const report = diffDatasets(
-      input({
-        profileA: evilProfile as unknown as DiffInput['profileA'],
-      }),
-    )
-    expect(report.issues.some((issue) => issue.code === 'invalid-profile-input')).toBe(true)
-    expect(report.issues.some((issue) => issue.code === 'invalid-input')).toBe(false)
-  })
-
-  it('an unreadable Proxy degrades to an issue, never a throw', () => {
-    const evil = new Proxy(
-      {},
-      {
-        get() {
-          throw new Error('proxy says no')
-        },
-      },
-    )
-    const report = diffDatasets(input({ profileA: evil as DiffInput['profileA'] }))
-    expect(report.issues.some((issue) => issue.code === 'invalid-profile-input')).toBe(true)
   })
 
   it('missing input keys skip their aspects WITH an issue — no fabricated findings', () => {

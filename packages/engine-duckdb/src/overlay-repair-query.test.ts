@@ -13,11 +13,12 @@
  *   (D16a), and the split-form cast check scoped to repair-composed columns
  *   (D16b) with repair-free columns byte-identical (their pins live unchanged
  *   in `overlay-query.test.ts`).
- * - **D17 conformance** — the TypeScript compose-time literal rewrite
- *   (`trimWithCodePoints` + exact map, `string`/`text`/null kinds only) vs the
- *   SQL `CASE` over the same literal, compared by md5 against the pinned CLI:
- *   NULL, empty, quotes, astral, binary equality, the anti-`String.prototype.
- *   trim()` set (NBSP/VT/FF/NEL/EM SPACE/BOM), and exactly-once application.
+ * - **D17 conformance** — the production composer's two literal paths (the
+ *   base-row SQL wrap and the insert-row compose-time rewrite) executed
+ *   against the pinned CLI and compared by md5 with the TS model across the
+ *   hostile literal table: NULL, empty, quotes, astral, binary equality, the
+ *   anti-`String.prototype.trim()` set (NBSP/VT/FF/NEL/EM SPACE/BOM). The
+ *   exactly-once application is pinned by the insert-rewrite unit tests.
  * - **U5 differential** — the load-bearing deliverable: seeded,
  *   domain-faithful histories replayed over the **real** domain fold and the
  *   **real** composer, executed against the pinned DuckDB CLI, compared
@@ -177,17 +178,10 @@ describe('repair wrap — emitted-SQL shape (EW-04D §4.2/§1)', () => {
   })
 
   it('carries per-row exception arms for masked rows and not-live-at-p rows, never tombstoned ones', () => {
-    const ops: EditOp[] = [
-      // deleted before the repair, restored after → exception (not live at p)
-      { kind: 'row-delete', rowId: rid('base:b1#1') },
-      REPAIR(new Map([['old', 'new']])),
-      { kind: 'row-restore', rowId: rid('base:b1#1') },
-      // applied suffix value-op on the repair column → exception (masker)
-      SET(2, 'old'),
-      // applied value-op BEFORE the repair → no exception (the wrap applies
-      // to the edited value); its arm stays inside the wrap input
-      SET(0, 'old'),
-    ]
+    // deleted before the repair, restored after → exception (not live at p);
+    // applied suffix value-op on the repair column → exception (masker);
+    // applied value-op BEFORE the repair → no exception (the wrap applies to
+    // the edited value); its arm stays inside the wrap input.
     // Order matters: place the pre-repair set before the repair op.
     const ordered: EditOp[] = [
       { kind: 'row-delete', rowId: rid('base:b1#1') },
@@ -211,7 +205,6 @@ describe('repair wrap — emitted-SQL shape (EW-04D §4.2/§1)', () => {
         `ELSE CASE ${wrapOperand('"label"')} WHEN 'old' THEN CAST('new' AS VARCHAR) ` +
         `ELSE ${wrapOperand('"label"')} END END`,
     )
-    void ops
   })
 
   it('composes multi-repair prefixes as stacked projection layers, earliest innermost', () => {
@@ -487,10 +480,13 @@ describe('repair literal rewrite (D17) — insert branches get 0 added arms', ()
 // ---------------------------------------------------------------------------
 
 describe('repair caps and refusals — typed, value-free, before any engine call', () => {
-  it('publishes the repair error surface on the package barrel (the web row consumes it)', () => {
-    // W8 pin: settle the public error surface before any host consumes it.
-    // The barrel must re-export exactly these classes/caps so a host can
-    // catch them by identity rather than message matching.
+  /**
+   * W8 pin: settle the public error surface before any host consumes it — the
+   * barrel must re-export exactly these classes/caps (constructor identity
+   * too, review round 2 suggestion a) so a host can catch them by identity
+   * rather than message matching. Shared tail of the cap and budget tests.
+   */
+  function expectRepairErrorSurfaceOnBarrel(): void {
     for (const name of [
       'OverlayRepairExceptionLimitError',
       'OverlayRepairExportBudgetError',
@@ -511,13 +507,14 @@ describe('repair caps and refusals — typed, value-free, before any engine call
     expect(new engineBarrel.OverlayRepairInsertValueError().name).toBe(
       'OverlayRepairInsertValueError',
     )
-    // Constructor identity (review round 2, suggestion a): the barrel must
-    // re-export the SAME classes, not look-alikes — a host catching by
-    // imported identity must match what the composer throws.
+    // Constructor identity: the barrel re-exports the SAME classes, not
+    // impostors — a host catching by imported identity must match what the
+    // composer throws.
     expect(engineBarrel.OverlayRepairExceptionLimitError).toBe(OverlayRepairExceptionLimitError)
     expect(engineBarrel.OverlayRepairExportBudgetError).toBe(OverlayRepairExportBudgetError)
     expect(engineBarrel.OverlayRepairInsertValueError).toBe(OverlayRepairInsertValueError)
-  })
+  }
+
   it('refuses more than MAX_REPAIR_EXCEPTION_ARMS exception arms per repair (D15)', () => {
     expect(MAX_REPAIR_EXCEPTION_ARMS).toBe(500)
     const big: OverlayBase = {
@@ -547,7 +544,7 @@ describe('repair caps and refusals — typed, value-free, before any engine call
         offset: 0,
       }),
     ).not.toThrow()
-    void state
+    expectRepairErrorSurfaceOnBarrel()
   })
 
   it('refuses exports whose projected rows × pairs exceed the published envelope — pre-apply', () => {
@@ -581,6 +578,7 @@ describe('repair caps and refusals — typed, value-free, before any engine call
     expect(() =>
       composeOverlayExportSql({ ...compositionFor([]), base: huge }, 'csv', 'e3'),
     ).not.toThrow()
+    expectRepairErrorSurfaceOnBarrel()
   })
 
   it('counts projected rows, never tombstoned ones: the tombstone boundary sits on the envelope', () => {
@@ -741,16 +739,6 @@ describe('repair cast check (D16b) — split form, scoped to repair columns', ()
     expect(sql.match(/TRY_CAST\(/g) ?? []).toHaveLength(0)
   })
 
-  it('leaves repair-free columns on the raw-arm shape (the only shape that sees the collapsed chain)', () => {
-    const sql = composeOverlayCastCheckSql(compositionFor([]), 'label', 'BIGINT')
-    expect(sql).toBe(
-      'SELECT 1 FROM (SELECT "label", assay_overlay_ord FROM ' +
-        '(SELECT "id", "label", (row_number() OVER () - 1) AS assay_overlay_ord FROM "assay_t1")) ' +
-        'WHERE ("label" IS NOT NULL AND TRY_CAST("label" AS BIGINT) IS NULL) LIMIT 1',
-    )
-    expect(sql).not.toContain('trim(')
-  })
-
   it('collapses a non-commuting multi-repair chain into one finite map (probe §3.5/probe18)', () => {
     const sql = composeOverlayCastCheckSql(
       compositionFor([
@@ -797,15 +785,6 @@ describe('repair cast check (D16b) — split form, scoped to repair columns', ()
       `IN (SELECT k FROM (VALUES ('absent', 'not-a-number')) AS p(k, t) WHERE TRY_CAST(t AS BIGINT) IS NULL)`,
     )
     expect(sql).not.toContain('UNION ALL SELECT 1 WHERE TRY_CAST(')
-    if (!hasDuckDbCli) return
-    // Real-engine agreement: the window materializes '5'; the check is empty.
-    const setup = [
-      'CREATE TABLE assay_t1 (id BIGINT, label VARCHAR);',
-      "INSERT INTO assay_t1 VALUES (0, '5');",
-    ]
-    expect(runCli(setup, sql + ';')).toEqual([])
-    const windowSql = composeOverlayWindowSql({ ...compositionFor(ops), limit: 5, offset: 0 })
-    expect(runCli(setup, `SELECT label FROM (${windowSql});`)).toEqual(['5'])
   })
 
   it('keeps per-layer masking in the check: masked at one layer, repaired by the next (reviewer C2 repro)', () => {
@@ -826,28 +805,6 @@ describe('repair cast check (D16b) — split form, scoped to repair columns', ()
       `(assay_overlay_ord = 0 AND (${wrapOperand("'bad'")} IS NOT NULL AND TRY_CAST(${wrapOperand("'bad'")} AS BIGINT) IS NULL AND ${wrapOperand("'bad'")} NOT IN ('bad') ` +
         `OR ${wrapOperand("'bad'")} IN (SELECT k FROM (VALUES ('bad', '5')) AS p(k, t) WHERE TRY_CAST(t AS BIGINT) IS NULL)))`,
     )
-    if (!hasDuckDbCli) return
-    const setup = [
-      'CREATE TABLE assay_t1 (id BIGINT, label VARCHAR);',
-      "INSERT INTO assay_t1 VALUES (0, 'x'), (1, '2');",
-    ]
-    // Convertible chain output ('5'): check agrees with the committed window.
-    expect(runCli(setup, sql + ';')).toEqual([])
-    const windowSql = composeOverlayWindowSql({ ...compositionFor(ops), limit: 5, offset: 0 })
-    expect(runCli(setup, `SELECT label FROM (${windowSql});`)).toEqual(['5', '2'])
-    // A failing mapped target through the SAME surviving sub-chain fires —
-    // the check still catches genuine committed-cast failures.
-    const firing = composeOverlayCastCheckSql(
-      compositionFor([
-        SET(0, 'x'),
-        REPAIR(new Map([['x', '2']])),
-        SET(0, 'bad'),
-        REPAIR(new Map([['bad', 'oops']])),
-      ]),
-      'label',
-      'BIGINT',
-    )
-    expect(runCli(setup, firing + ';')).toEqual(['1'])
   })
 
   it('applies the wrap-input cast to the check operand (review round-2 critical)', () => {
@@ -876,29 +833,6 @@ describe('repair cast check (D16b) — split form, scoped to repair columns', ()
     // pre-repair cast, inside the trim — the identical expression the wrap
     // layer reads.
     expect(sql).toContain(`trim(CAST("label" AS VARCHAR), '${TRIM}')`)
-    if (!hasDuckDbCli) return
-    const setup = [
-      'CREATE TABLE assay_t1 (label DECIMAL(3,1));',
-      'INSERT INTO assay_t1 VALUES (1.0);',
-    ]
-    // No failure and no Binder Error: '1.0' converts and the key never matches.
-    expect(runCli(setup, sql + ';')).toEqual([])
-    // Agreement with the committed window.
-    const windowSql = composeOverlayWindowSql({ ...composition, limit: 5, offset: 0 })
-    expect(runCli(setup, `SELECT label FROM (${windowSql});`)).toEqual(['1.0'])
-    // The firing direction: a key that DOES match maps to a failing target.
-    const firing = composeOverlayCastCheckSql(
-      {
-        ...composition,
-        state: foldOverlay(numericBase, [
-          { kind: 'column-cast', column: 'label', targetType: 'VARCHAR' },
-          REPAIR(new Map([['1.0', 'not-a-number']])),
-        ]).state,
-      },
-      'label',
-      'DOUBLE',
-    )
-    expect(runCli(setup, firing + ';')).toEqual(['1'])
   })
 
   it('tests a pending cast over the repair output even when a post-repair cast changed the declared type', () => {
@@ -918,6 +852,133 @@ describe('repair cast check (D16b) — split form, scoped to repair columns', ()
     expect(sql).toBe('SELECT 1 WHERE FALSE LIMIT 1')
   })
 })
+
+describe.skipIf(!hasDuckDbCli)(
+  'repair cast check (D16b) — real-engine agreement against the pinned CLI',
+  () => {
+    const numericBase: OverlayBase = {
+      baseAnchor: 'b1',
+      overlayAnchor: 'o1',
+      columns: [{ name: 'label', type: 'DECIMAL(3,1)' }],
+      baseRowCount: 1,
+    }
+    const CLI_CASES: readonly {
+      readonly name: string
+      readonly setup: readonly string[]
+      readonly base: OverlayBase
+      readonly ops: EditOp[]
+      readonly column: string
+      readonly target: string
+      readonly expectedCheck: readonly string[]
+      readonly expectedWindow: readonly string[]
+      readonly firingOps?: EditOp[]
+      readonly expectedFiring?: readonly string[]
+    }[] = [
+      {
+        // Real-engine agreement: the window materializes '5'; the check is empty.
+        name: 'never fails a mapped target whose key no projected row holds (reviewer C1 repro)',
+        setup: [
+          'CREATE TABLE assay_t1 (id BIGINT, label VARCHAR);',
+          "INSERT INTO assay_t1 VALUES (0, '5');",
+        ],
+        base: BASE,
+        ops: [REPAIR(new Map([['absent', 'not-a-number']]))],
+        column: 'label',
+        target: 'BIGINT',
+        expectedCheck: [],
+        expectedWindow: ['5'],
+      },
+      {
+        // Convertible chain output ('5'): check agrees with the committed window.
+        // A failing mapped target through the SAME surviving sub-chain fires —
+        // the check still catches genuine committed-cast failures.
+        name: 'keeps per-layer masking in the check: masked at one layer, repaired by the next (reviewer C2 repro)',
+        setup: [
+          'CREATE TABLE assay_t1 (id BIGINT, label VARCHAR);',
+          "INSERT INTO assay_t1 VALUES (0, 'x'), (1, '2');",
+        ],
+        base: BASE,
+        ops: [
+          SET(0, 'x'),
+          REPAIR(new Map([['x', '2']])),
+          SET(0, 'bad'),
+          REPAIR(new Map([['bad', '5']])),
+        ],
+        column: 'label',
+        target: 'BIGINT',
+        expectedCheck: [],
+        expectedWindow: ['5', '2'],
+        firingOps: [
+          SET(0, 'x'),
+          REPAIR(new Map([['x', '2']])),
+          SET(0, 'bad'),
+          REPAIR(new Map([['bad', 'oops']])),
+        ],
+        expectedFiring: ['1'],
+      },
+      {
+        // No failure and no Binder Error: '1.0' converts and the key never matches.
+        // The firing direction: a key that DOES match maps to a failing target.
+        name: 'applies the wrap-input cast to the check operand (review round-2 critical)',
+        setup: [
+          'CREATE TABLE assay_t1 (label DECIMAL(3,1));',
+          'INSERT INTO assay_t1 VALUES (1.0);',
+        ],
+        base: numericBase,
+        ops: [
+          { kind: 'column-cast', column: 'label', targetType: 'VARCHAR' },
+          REPAIR(new Map([['01.0', 'not-a-number']])),
+        ],
+        column: 'label',
+        target: 'DOUBLE',
+        expectedCheck: [],
+        expectedWindow: ['1.0'],
+        firingOps: [
+          { kind: 'column-cast', column: 'label', targetType: 'VARCHAR' },
+          REPAIR(new Map([['1.0', 'not-a-number']])),
+        ],
+        expectedFiring: ['1'],
+      },
+    ]
+
+    it.each(CLI_CASES)(
+      '$name',
+      ({
+        setup,
+        base,
+        ops,
+        column,
+        target,
+        expectedCheck,
+        expectedWindow,
+        firingOps,
+        expectedFiring,
+      }) => {
+        const composition = {
+          viewName: 'assay_t1',
+          base,
+          state: foldOverlay(base, ops).state,
+        }
+        const sql = composeOverlayCastCheckSql(composition, column, target)
+        expect(runCli(setup, sql + ';')).toEqual(expectedCheck)
+        const windowSql = composeOverlayWindowSql({ ...composition, limit: 5, offset: 0 })
+        expect(runCli(setup, `SELECT label FROM (${windowSql});`)).toEqual(expectedWindow)
+        if (firingOps !== undefined) {
+          const firing = composeOverlayCastCheckSql(
+            {
+              viewName: 'assay_t1',
+              base,
+              state: foldOverlay(base, firingOps).state,
+            },
+            column,
+            target,
+          )
+          expect(runCli(setup, firing + ';')).toEqual(expectedFiring)
+        }
+      },
+    )
+  },
+)
 
 // ---------------------------------------------------------------------------
 // CLI-executed conformance — D17 table, U5 differential, D16 schema types
@@ -1011,90 +1072,103 @@ function runCliBatched(setup: readonly string[], queries: readonly string[]): st
 
 const md5 = (value: string): string => createHash('md5').update(value, 'utf8').digest('hex')
 
-describe.skipIf(!hasDuckDbCli)('D17 conformance — TS rewrite ≡ SQL CASE (probe §2.3)', () => {
-  // The mapping used by every case below (binary equality is pinned by 'OLD').
-  const MAPPING = new Map<string, string>([
-    ['alpha', 'ALPHA'],
-    ['bs', 'back\\slash'],
-  ])
-  /** The D17 rewrite under test: the exact TypeScript half of the conformance claim. */
-  const tsRewrite = (input: string | null): string | null => {
-    if (input === null) return null
-    const trimmed = trimWithCodePoints(input, TRIM)
-    return MAPPING.get(trimmed) ?? trimmed
-  }
-  const sqlMappingCase = (literalSql: string): string =>
-    `CASE trim(${literalSql}, '${TRIM}') WHEN 'alpha' THEN 'ALPHA' ` +
-    `WHEN 'bs' THEN 'back\\slash' ELSE trim(${literalSql}, '${TRIM}') END`
-
-  /** Each case: [name, the SQL literal spelling, the TS input (null = NULL cell)]. */
-  const CASES: readonly (readonly [string, string, string | null])[] = [
-    ['plain hit', `'alpha'`, 'alpha'],
-    ['edge-trimmed hit', `' alpha '`, ' alpha '],
-    ['miss unchanged', `'beta'`, 'beta'],
-    ['passthrough is the trimmed value', `'  alpha  x '`, '  alpha  x '],
-    ['CRLF edge pair', `'x\r\n'`, 'x\r\n'],
-    ['all four set chars', `' \t\n\r'`, ' \t\n\r'],
-    ['all-set → empty, never NULL', `'   '`, '   '],
-    ['empty is data', `''`, ''],
-    ['NBSP not trimmed', `'\u00A0x\u00A0'`, '\u00A0x\u00A0'],
-    ['VT not trimmed', `'\u000Bx\u000C'`, '\u000Bx\u000C'],
-    ['NEL + EM SPACE not trimmed', `'\u0085x\u2003'`, '\u0085x\u2003'],
-    ['BOM not trimmed', `'\uFEFFx'`, '\uFEFFx'],
-    ['binary equality: uppercase source misses', `'OLD'`, 'OLD'],
-    ['quotes survive', `'quote''d'`, `quote'd`],
-    ['astral passthrough', `'😀 alpha'`, '😀 alpha'],
-    ['astral edge trimmed, interior kept', `' alpha 😀 '`, ' alpha 😀 '],
-    ['non-ASCII BMP', `'héllo'`, 'héllo'],
-    ['NULL never matches, never produced', `CAST(NULL AS VARCHAR)`, null],
-    ['backslash key hit', `'bs'`, 'bs'],
-  ]
-
-  it('agrees with the SQL CASE on every hostile literal, compared by md5', () => {
-    const rows: string[] = []
-    for (const [name, literalSql] of CASES) {
-      rows.push(
-        `SELECT '${name.replaceAll("'", "''")}' AS case_name, ` +
-          `${sqlMappingCase(literalSql)} IS NULL AS is_null, md5(${sqlMappingCase(literalSql)}) AS value_md5;`,
-      )
+describe.skipIf(!hasDuckDbCli)(
+  'D17 conformance — the composed rewrite agrees with the wrap (probe §2.3)',
+  () => {
+    // The mapping used by every case below (binary equality is pinned by 'OLD').
+    const MAPPING = new Map<string, string>([
+      ['alpha', 'ALPHA'],
+      ['bs', 'back\\slash'],
+    ])
+    /** The expected rewrite under test: the exact TypeScript half of the conformance claim. */
+    const tsRewrite = (input: string | null): string | null => {
+      if (input === null) return null
+      const trimmed = trimWithCodePoints(input, TRIM)
+      return MAPPING.get(trimmed) ?? trimmed
     }
-    const out = runCli([], rows.join('\n'))
-    expect(out).toHaveLength(CASES.length)
-    for (let i = 0; i < CASES.length; i++) {
-      const tsInput = (CASES[i] as readonly [string, string, string | null])[2]
-      const tsValue = tsRewrite(tsInput)
-      const [caseName, cliIsNull, cliMd5] = (out[i] as string).split('|')
-      const tsIsNull = tsValue === null
-      expect([caseName, cliIsNull], `case ${String(i)}`).toEqual([
-        (CASES[i] as readonly [string, string, string | null])[0],
-        tsIsNull ? 'true' : 'false',
-      ])
-      if (!tsIsNull) {
-        expect(cliMd5, `case ${caseName as string}`).toBe(md5(tsValue as string))
+
+    /** Each case: [name, the SQL literal spelling, the TS input (null = NULL cell)]. */
+    const CASES: readonly (readonly [string, string, string | null])[] = [
+      ['plain hit', `'alpha'`, 'alpha'],
+      ['edge-trimmed hit', `' alpha '`, ' alpha '],
+      ['miss unchanged', `'beta'`, 'beta'],
+      ['passthrough is the trimmed value', `'  alpha  x '`, '  alpha  x '],
+      ['CRLF edge pair', `'x\r\n'`, 'x\r\n'],
+      ['all four set chars', `' \t\n\r'`, ' \t\n\r'],
+      ['all-set → empty, never NULL', `'   '`, '   '],
+      ['empty is data', `''`, ''],
+      ['NBSP not trimmed', `'\u00A0x\u00A0'`, '\u00A0x\u00A0'],
+      ['VT not trimmed', `'\u000Bx\u000C'`, '\u000Bx\u000C'],
+      ['NEL + EM SPACE not trimmed', `'\u0085x\u2003'`, '\u0085x\u2003'],
+      ['BOM not trimmed', `'\uFEFFx'`, '\uFEFFx'],
+      ['binary equality: uppercase source misses', `'OLD'`, 'OLD'],
+      ['quotes survive', `'quote''d'`, `quote'd`],
+      ['astral passthrough', `'😀 alpha'`, '😀 alpha'],
+      ['astral edge trimmed, interior kept', `' alpha 😀 '`, ' alpha 😀 '],
+      ['non-ASCII BMP', `'héllo'`, 'héllo'],
+      ['NULL never matches, never produced', `CAST(NULL AS VARCHAR)`, null],
+      ['backslash key hit', `'bs'`, 'bs'],
+    ]
+
+    it('agrees with the composed wrap on every hostile literal, compared by md5', () => {
+      // The production composer's two D17 paths: the base row runs through the
+      // wrap's SQL `CASE trim(…)` and the live insert's literal is rewritten at
+      // compose time. Both execute against the pinned CLI and must equal the
+      // once-applied TS chain for every CASE, including NULL.
+      const base: OverlayBase = {
+        baseAnchor: 'b1',
+        overlayAnchor: 'o1',
+        columns: [
+          { name: 'id', type: 'BIGINT' },
+          { name: 'label', type: 'VARCHAR' },
+        ],
+        baseRowCount: 1,
       }
-    }
-  })
-
-  it('never applies the rewrite twice: the stacked SQL equals the once-applied TS chain', () => {
-    // a→b→c reachable only across two stacked repairs: build the layered SQL
-    // exactly as the composer stacks it and compare md5 with the once-applied
-    // TS chain (probe7: applying ONE {a→b,b→c} wrap twice cascades to 'c').
-    const trimLit = `'${TRIM}'`
-    const inner = `CASE trim('a', ${trimLit}) WHEN 'a' THEN 'b' ELSE trim('a', ${trimLit}) END`
-    const stacked = `CASE trim(${inner}, ${trimLit}) WHEN 'b' THEN 'c' ELSE trim(${inner}, ${trimLit}) END`
-    const out = runCli([], `SELECT md5(${stacked});`)
-    expect(out[0]).toBe(md5('c'))
-    // The TS composed chain over 'a' through both repairs:
-    let value = 'a'
-    for (const mapping of [new Map([['a', 'b']]), new Map([['b', 'c']])]) {
-      const trimmed = trimWithCodePoints(value, TRIM)
-      value = mapping.get(trimmed) ?? trimmed
-    }
-    expect(value).toBe('c')
-    // And one {a→b, b→c} wrap applied ONCE gives 'b' — the composer replaces
-    // the wrap, never accompanies it (pinned above via the insert rewrite).
-  })
-})
+      const statements: string[] = ['CREATE TABLE assay_t1 (id BIGINT, label VARCHAR);']
+      for (const [name, literalSql, tsInput] of CASES) {
+        const ops: EditOp[] = [
+          {
+            kind: 'row-insert',
+            rowId: rid('ins:o1#0'),
+            position: { kind: 'end' },
+            values: new Map<string, CellValue>([
+              ['id', { kind: 'number', value: 1 }],
+              ['label', tsInput === null ? { kind: 'null' } : { kind: 'string', value: tsInput }],
+            ]),
+          },
+          REPAIR(MAPPING),
+        ]
+        const windowSql = composeOverlayWindowSql({
+          viewName: 'assay_t1',
+          base,
+          state: foldOverlay(base, ops).state,
+          limit: 5,
+          offset: 0,
+        })
+        statements.push(
+          'DELETE FROM assay_t1;',
+          `INSERT INTO assay_t1 VALUES (0, ${literalSql});`,
+          `SELECT '${name.replaceAll("'", "''")}', id, md5(label) IS NULL AS is_null, ` +
+            `COALESCE(md5(label), '-') AS value_md5 FROM (${windowSql}) ORDER BY id;`,
+        )
+      }
+      const out = runCli([], statements.join('\n'))
+      const expected: string[] = []
+      for (const [name, , tsInput] of CASES) {
+        const tsValue = tsRewrite(tsInput)
+        const tsIsNull = tsValue === null
+        for (const id of [0, 1]) {
+          expected.push(
+            [name, String(id), tsIsNull ? 'true' : 'false', tsIsNull ? '-' : md5(tsValue)].join(
+              '|',
+            ),
+          )
+        }
+      }
+      expect(out).toEqual(expected)
+    })
+  },
+)
 
 // ---------------------------------------------------------------------------
 // U5 — the differential: real fold + real composer vs the §6.2 model (P8)
@@ -1442,59 +1516,48 @@ describe.skipIf(!hasDuckDbCli)('U5 differential — real fold + composer vs the 
     }
   }
 
-  it('the round-3 counterexample: forward composition of non-commuting repairs', () => {
-    expectDifferential(
+  const DIFFERENTIAL_CASES: readonly (readonly [label: string, ops: EditOp[]])[] = [
+    [
+      'the round-3 counterexample: forward composition of non-commuting repairs',
       [SET(0, 'old'), REPAIR(new Map([['old', 'middle']])), REPAIR(new Map([['middle', 'final']]))],
-      'counterexample',
-    )
-  })
-
-  it('an applied set between repairs masks the earlier repair only', () => {
-    expectDifferential(
+    ],
+    [
+      'an applied set between repairs masks the earlier repair only',
       [
         SET(0, 'old'),
         REPAIR(new Map([['old', 'middle']])),
         SET(0, 'old'), // applied AFTER r1 → masks r1; r2 still applies
         REPAIR(new Map([['old', 'final']])),
       ],
-      'intervening-applied-set',
-    )
-  })
-
-  it('a logged NO-OP set between repairs never masks (round-4 correction)', () => {
-    expectDifferential(
+    ],
+    [
+      'a logged NO-OP set between repairs never masks (round-4 correction)',
       [
         SET(0, 'old'),
         REPAIR(new Map([['old', 'middle']])),
         SET(0, 'old'), // identical to the edit already present → no-op
         REPAIR(new Map([['middle', 'final']])),
       ],
-      'noop-set-between-repairs',
-    )
-  })
-
-  it('a logged NO-OP revert between repairs never masks; an APPLIED revert does', () => {
-    expectDifferential(
+    ],
+    [
+      'a logged NO-OP revert between repairs never masks',
       [
         REPAIR(new Map([['old', 'middle']])),
         { kind: 'cell-revert', rowId: rid('base:b1#0'), column: 'label' }, // no edit → no-op
         REPAIR(new Map([['middle', 'final']])),
       ],
-      'noop-revert-between-repairs',
-    )
-    expectDifferential(
+    ],
+    [
+      'an APPLIED revert between repairs masks the earlier repair',
       [
         SET(0, 'x'),
         REPAIR(new Map([['x', 'middle']])),
         { kind: 'cell-revert', rowId: rid('base:b1#0'), column: 'label' }, // applied → masks r1
         REPAIR(new Map([['row0', 'from-base']])),
       ],
-      'applied-revert-masks',
-    )
-  })
-
-  it('delete/restore: a restored row shows its pre-repair effective value (P3)', () => {
-    expectDifferential(
+    ],
+    [
+      'delete/restore: a restored row shows its pre-repair effective value (P3)',
       [
         SET(1, 'edited'), // edit before deletion, survives under the tombstone
         { kind: 'row-delete', rowId: rid('base:b1#1') },
@@ -1506,22 +1569,16 @@ describe.skipIf(!hasDuckDbCli)('U5 differential — real fold + composer vs the 
         ),
         { kind: 'row-restore', rowId: rid('base:b1#1') },
       ],
-      'delete-restore',
-    )
-  })
-
-  it('a later absolute write wins even when it writes a mapping-source value (P2)', () => {
-    expectDifferential(
+    ],
+    [
+      'a later absolute write wins even when it writes a mapping-source value (P2)',
       [
         REPAIR(new Map([['old', 'new']])),
         SET(0, 'old'), // writes the SOURCE value after the repair
       ],
-      'later-write-wins',
-    )
-  })
-
-  it('inserts between and after repairs: the D17 rewrite meets the layered wrap', () => {
-    expectDifferential(
+    ],
+    [
+      'inserts between and after repairs: the D17 rewrite meets the layered wrap',
       [
         {
           kind: 'row-insert',
@@ -1538,8 +1595,11 @@ describe.skipIf(!hasDuckDbCli)('U5 differential — real fold + composer vs the 
         },
         REPAIR(new Map([['middle', 'final']])),
       ],
-      'inserts-between-repairs',
-    )
+    ],
+  ]
+
+  it.each(DIFFERENTIAL_CASES)('%s', (label, ops) => {
+    expectDifferential(ops, label)
   })
 
   /**
@@ -1856,44 +1916,55 @@ describe.skipIf(!hasDuckDbCli)('D16 conformance — schema types against the pin
     return types
   }
 
-  it('preserves DECIMAL/ENUM/BLOB/array/struct types on repair-free columns; the repaired column reports its wrap type', () => {
-    const types = describedTypes([
-      REPAIR(new Map([['x', 'y']])),
-      {
-        kind: 'row-insert',
-        rowId: rid('ins:o1#0'),
-        position: { kind: 'end' },
-        values: new Map([['label', { kind: 'string', value: 'ins' }]]),
-      },
-      {
-        kind: 'cell-set',
-        rowId: rid('base:b1#0'),
-        column: 'amount',
-        value: { kind: 'text', text: '9.99' },
-      },
-    ])
-    expect(types.get('id')).toBe('BIGINT')
-    expect(types.get('label')).toBe('VARCHAR')
-    expect(types.get('amount')).toBe('DECIMAL(10,2)')
-    expect(types.get('ratio')).toBe('DOUBLE')
-    expect(types.get('tags')).toBe('INTEGER[]')
-    expect(types.get('rec')).toBe('STRUCT(a INTEGER)')
-    expect(types.get('blob')).toBe('BLOB')
-    expect(types.get('day')).toBe('DATE')
-    expect(types.get('flag')).toBe('BOOLEAN')
-    expect(types.get('status')).toBe("ENUM('a', 'b')")
-  })
+  const ALL_TYPES: Readonly<Record<string, string>> = {
+    id: 'BIGINT',
+    label: 'VARCHAR',
+    amount: 'DECIMAL(10,2)',
+    ratio: 'DOUBLE',
+    tags: 'INTEGER[]',
+    rec: 'STRUCT(a INTEGER)',
+    blob: 'BLOB',
+    day: 'DATE',
+    flag: 'BOOLEAN',
+    status: "ENUM('a', 'b')",
+  }
 
-  it('reports the post-repair cast outside the wrap as the declared type', () => {
-    const ops: EditOp[] = [
-      REPAIR(new Map([['x', 'y']])),
-      { kind: 'column-cast', column: 'label', targetType: 'BIGINT' },
-    ]
+  it.each([
+    {
+      name: 'preserves DECIMAL/ENUM/BLOB/array/struct types on repair-free columns; the repaired column reports its wrap type',
+      ops: [
+        REPAIR(new Map([['x', 'y']])),
+        {
+          kind: 'row-insert',
+          rowId: rid('ins:o1#0'),
+          position: { kind: 'end' },
+          values: new Map([['label', { kind: 'string', value: 'ins' }]]),
+        },
+        {
+          kind: 'cell-set',
+          rowId: rid('base:b1#0'),
+          column: 'amount',
+          value: { kind: 'text', text: '9.99' },
+        },
+      ] as EditOp[],
+      expected: ALL_TYPES,
+    },
+    {
+      name: 'reports the post-repair cast outside the wrap as the declared type',
+      ops: [
+        REPAIR(new Map([['x', 'y']])),
+        { kind: 'column-cast', column: 'label', targetType: 'BIGINT' },
+      ] as EditOp[],
+      expected: { ...ALL_TYPES, label: 'BIGINT' },
+    },
+  ])('$name', ({ ops, expected }) => {
     const types = describedTypes(ops)
-    expect(types.get('label')).toBe('BIGINT')
+    for (const [column, type] of Object.entries(expected)) {
+      expect(types.get(column), column).toBe(type)
+    }
   })
 
-  it('keeps the composed schema runnable end-to-end through window and cast check', () => {
+  it('keeps the composed cast check runnable end-to-end: convertible values pass and a passthrough fires', () => {
     // The composed cast check for a repair column answers the same question
     // the committed window would: a mapping target hoisted as a constant
     // ('1' converts), '5.5' converts by rounding (probe17 T2 — pin whatever

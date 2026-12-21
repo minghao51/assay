@@ -5,7 +5,7 @@ import { openCustomersFixture, openFilterBar } from './support/fixtures'
 
 // Task m2-3 proof (handoff §6): the web filter/sort UI over the full stack —
 // header sort toggle → GridViewportModel.setSort → DuckDbGridProvider → the
-// engine's filtered/sorted windows (m2-2), and the per-column predicate
+// engine's filtered/sorted windows (m2-2), and the compose-row predicate
 // editor → setFilters → filtered windows + filtered rowCount. The app under
 // test is the real composition root served at '/' by the first webServer in
 // playwright.config.ts, opened on the COMMITTED golden fixture
@@ -19,15 +19,9 @@ import { openCustomersFixture, openFilterBar } from './support/fixtures'
 //   4           DE      48000      2025-02-19
 //   5           US      75000      2025-03-01
 //
-// Deterministic assertions: exact first-column (customer_id) cell order,
-// filtered totals (model rowCount re-read), active-filter chips, sort state
-// attributes, and per-epoch windowed fetch stats (the grid re-renders from
-// fresh windowed fetches — never a materialized scan).
-//
-// Picker path (m1-5/m1-6 pattern): an init script removes the FSA global so
-// the app takes the hidden-<input type="file"> fallback, which Playwright's
-// filechooser event carries. Privacy (ADR 0025): the picked file name is
-// never rendered.
+// The component-level state tables (sort cycling, chips, draft markers, the
+// reload-failure copy) are owned by `apps/web/src/grid/FilterBar.test.tsx`
+// and the model tests; this file keeps the real-DuckDB sort+filter journey.
 
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -54,8 +48,6 @@ async function expectSortState(page: Page, column: string, state: string): Promi
 /**
  * The customer_id cells of every READY grid row, in row order (the fixture's
  * 5 rows all fit one viewport window, so the virtualizer renders them all).
- * Only ready rows are matched: transient loading placeholders (whose cells
- * render '…') are excluded, and toHaveText retries until the fetch lands.
  *
  * ug-11: the row's first child is its 1-based row-number gutter, so schema
  * column 0 is `:nth-child(2)` (income, column 2, is `:nth-child(4)`).
@@ -77,26 +69,29 @@ async function openSqlPredicates(page: Page): Promise<void> {
   await expect(disclosure).toHaveAttribute('open', '')
 }
 
-/**
- * Type a predicate into one column's SQL-fragment input and press Apply
- * (the ug-18 `SQL predicates` escape hatch — the non-SQL compose row is
- * covered by filter-builder.spec.ts).
- */
-async function applyFilter(page: Page, column: string, predicate: string): Promise<void> {
-  await openFilterBar(page)
-  await openSqlPredicates(page)
-  await page.locator(`[data-testid="filter-input"][data-col-name="${column}"]`).fill(predicate)
-  await page.locator(`[data-testid="filter-apply"][data-col-name="${column}"]`).click()
+/** Drive the one compose row (ug-18). */
+async function composeFilter(
+  page: Page,
+  column: string,
+  operator: string,
+  value?: string,
+): Promise<void> {
+  await page.getByTestId('filter-compose-column').selectOption(column)
+  await page.getByTestId('filter-compose-operator').selectOption(operator)
+  if (value !== undefined) await page.getByTestId('filter-compose-value').fill(value)
+  await page.getByTestId('filter-compose-apply').click()
 }
 
-test('column-header sort cycles asc → desc → cleared, reordering the visible rows', async ({
-  page,
-}) => {
+function activeRow(page: Page, column: string) {
+  return page.locator(`[data-testid="filter-active-row"][data-col-name="${column}"]`)
+}
+
+test('column-header sort honours the compiled ORDER BY and DuckDB NULLs-last', async ({ page }) => {
   await openCustomersFixture(page)
   await expectCustomerOrder(page, ['1', '2', '3', '4', '5']) // natural order
 
-  // asc by income: 48000, 52000, 61000, 75000, NULL — first rows change, and
-  // the NULL row moves last (DuckDB's default null order).
+  // asc by income: 48000, 52000, 61000, 75000, NULL — the NULL row moves last
+  // (DuckDB's default null order in both directions).
   await clickSort(page, 'income')
   await expectSortState(page, 'income', 'asc')
   await expect(
@@ -115,135 +110,85 @@ test('column-header sort cycles asc → desc → cleared, reordering the visible
     ),
   ).toHaveText(['75000', '61000', '52000', '48000', 'NULL'])
   await expectCustomerOrder(page, ['5', '2', '1', '4', '3'])
-
-  // Third click clears the sort (null-clear protocol) — natural order again.
-  await clickSort(page, 'income')
-  await expectSortState(page, 'income', 'none')
-  await expectCustomerOrder(page, ['1', '2', '3', '4', '5'])
-
-  // Sorting another column replaces the dataset-wide sort (single sort key).
-  await clickSort(page, 'income')
-  await clickSort(page, 'customer_id')
-  await expectSortState(page, 'customer_id', 'asc')
-  await expectSortState(page, 'income', 'none')
-  await expectCustomerOrder(page, ['1', '2', '3', '4', '5'])
-
-  // The header keeps showing the column names (the toggle sits beside them).
-  await expect(
-    page.locator('[data-testid="grid-header-cell"] [data-testid="grid-header-name"]'),
-  ).toHaveText(['customer_id', 'country', 'income', 'signup_date'])
 })
 
-test('numeric filter narrows the visible rows and the total row count, refetched windowed', async ({
+test('filter + sort journey: compose row, sort composition, windowed refetch, escape hatch', async ({
   page,
 }) => {
   await openCustomersFixture(page)
-
-  // The convention hint is part of the UI (v1 grammar documented in place).
   await openFilterBar(page)
-  await expect(page.getByTestId('filter-hint')).toContainText('("column" <predicate>)')
 
-  await applyFilter(page, 'income', '> 50000')
+  // Client-side rejection: a value-requiring operator with no value shows
+  // readable copy inline and never changes the view.
+  await composeFilter(page, 'income', 'gt')
+  await expect(page.getByTestId('filter-builder-error')).toHaveText(
+    'Enter a value for this operator.',
+  )
+  await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
+
+  // Numeric compose: income > 50000 narrows to 3 rows, refetched windowed.
+  await composeFilter(page, 'income', 'gt', '50000')
   await expect(page.getByTestId('grid-total-rows')).toHaveText('3') // model re-read the filtered total
   await expect(page.getByRole('grid')).toHaveAttribute('aria-rowcount', '4') // + header row
   await expectCustomerOrder(page, ['1', '2', '5'])
   await expect(page.locator('[data-testid="filter-chip"] code')).toHaveText(['income > 50000'])
-  // ug-18 round 2: the expanded body's chip is display-only; the removal
-  // control in this state is the active row's Remove button.
   await expect(
     page.locator('[data-testid="filter-active-remove"][data-col-name="income"]'),
   ).toBeVisible()
-
-  // Fresh epoch: the grid re-rendered from new windowed fetches under the
-  // filter — exactly the 3 matching rows requested (never a rescan), each
-  // span within the engine's window cap.
+  await expect(activeRow(page, 'income')).toHaveCount(1)
+  await expect(
+    page.locator('[data-testid="filter-active-predicate"][data-col-name="income"]'),
+  ).toHaveValue('> 50000')
   const stats = await readGridStats(page)
   expect(stats.fetches).toBeGreaterThanOrEqual(1)
   expect(stats.requested).toBe(3)
   expect(stats.maxSpan).toBeLessThanOrEqual(1000)
 
-  // Removing the filter clears it via the model: count restored, all rows
-  // back in natural order, empty-state hint shown again.
-  await page.locator('[data-testid="filter-active-remove"][data-col-name="income"]').click()
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
-  await expectCustomerOrder(page, ['1', '2', '3', '4', '5'])
-  await expect(page.getByTestId('filter-empty')).toBeVisible()
-  const cleared = await readGridStats(page)
-  expect(cleared.requested).toBe(5)
-})
-
-test('apply then clear a filter restores the unfiltered count and rows', async ({ page }) => {
-  await openCustomersFixture(page)
-
-  await applyFilter(page, 'country', "= 'SG'")
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('2')
-  await expectCustomerOrder(page, ['1', '3'])
-  await expect(page.locator('[data-testid="filter-chip"]')).toHaveCount(1)
-
-  // Clear by emptying the column's input (the documented "empty = no filter").
-  await applyFilter(page, 'country', '')
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
-  await expectCustomerOrder(page, ['1', '2', '3', '4', '5'])
-  await expect(page.getByTestId('filter-empty')).toBeVisible()
-})
-
-test('filter + sort compose: country = US with income desc orders the matches', async ({
-  page,
-}) => {
-  await openCustomersFixture(page)
-
-  // Two desc clicks: asc then desc. Then the filter narrows to US rows.
+  // Sort the filtered view: income desc orders the matches 75000 → 61000 →
+  // 52000 (the real DuckDB ORDER BY composed with the predicate).
   await clickSort(page, 'income')
   await clickSort(page, 'income')
   await expectSortState(page, 'income', 'desc')
-  await applyFilter(page, 'country', "= 'US'")
+  await expectCustomerOrder(page, ['5', '2', '1'])
 
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('2')
-  await expectCustomerOrder(page, ['5', '2']) // 75000 before 61000
+  // The active row edits the predicate in place (SQL-fragment semantics).
+  await page
+    .locator('[data-testid="filter-active-predicate"][data-col-name="income"]')
+    .fill('> 70000')
+  await page.locator('[data-testid="filter-active-apply"][data-col-name="income"]').click()
+  await expect(page.getByTestId('grid-total-rows')).toHaveText('1')
+  await expectCustomerOrder(page, ['5'])
+
+  // Categorical compose: country contains "U" (compiled to an escaped LIKE),
+  // composing with the numeric filter.
+  await composeFilter(page, 'country', 'contains', 'U')
+  await expect(page.getByTestId('grid-total-rows')).toHaveText('1')
+  await expectCustomerOrder(page, ['5'])
+  await expect(page.getByTestId('filter-toggle')).toHaveText('Filters · 2 active: income, country')
   await expect(
-    page.locator(
-      '[data-testid="grid-row"][data-status="ready"] [data-testid="grid-cell"]:nth-child(4)',
-    ),
-  ).toHaveText(['75000', '61000'])
-  await expect(page.locator('[data-testid="filter-chip"] code')).toHaveText(["country = 'US'"])
-})
+    page.locator('[data-testid="filter-chip"][data-col-name="country"] code'),
+  ).toHaveText("country LIKE '%U%' ESCAPE '\\'")
 
-test('an invalid predicate is accepted, fails to reload, and keeps the accepted filters (case b)', async ({
-  page,
-}) => {
-  await openCustomersFixture(page)
+  // Removing one active row keeps the other filter (country = US → ids 5, 2,
+  // sorted income desc).
+  await page.locator('[data-testid="filter-active-remove"][data-col-name="income"]').click()
+  await expect(page.getByTestId('grid-total-rows')).toHaveText('2')
+  await expectCustomerOrder(page, ['5', '2'])
+  await expect(page.getByTestId('filter-toggle')).toHaveText('Filters · 1 active: country')
 
-  // C02b (C01 §2 case (b)): `> oops` is a well-formed fragment, so the web
-  // provider's atomic replaceFilters ACCEPTS it — the rejection happens one
-  // layer down, when the model's refresh re-reads the filtered total. That is
-  // NOT a rollback: the accepted list stays published (chips included), the
-  // view could not be reloaded, and the copy says exactly that — it may never
-  // claim the previous filters are still in effect, and it renders no engine
-  // text (the reload diagnostic stays diagnostics-only).
-  await applyFilter(page, 'income', '> oops')
-  const error = page.getByTestId('filter-error')
-  await expect(error).toBeVisible()
-  await expect(error).toHaveText(
-    'The filters were applied, but the grid could not be reloaded. Retry to reload the view.',
-  )
-  await expect(error).not.toContainText('previous filters')
-  await expect(error).not.toContainText('still in effect')
-  await expect(error).not.toContainText('Binder Error')
-  // The accepted chips remain (the list was applied) …
-  await expect(page.getByTestId('filter-chip')).toHaveText(['income > oops'])
-  await expect(page.getByTestId('filter-empty')).toHaveCount(0)
-  // … while the epoch could not be rebuilt: the total is the stale,
-  // pre-filter one and no row can be presented as ready under it.
+  // The SQL escape hatch is collapsed by default and still compiles fragments
+  // (the preserved m2-3 path); it replaces the same column's filter.
+  await expect(page.getByTestId('filter-sql-disclosure')).not.toHaveAttribute('open', '')
+  await openSqlPredicates(page)
+  await page.locator('[data-testid="filter-input"][data-col-name="country"]').fill("= 'SG'")
+  await page.locator('[data-testid="filter-apply"][data-col-name="country"]').click()
+  await expect(page.getByTestId('grid-total-rows')).toHaveText('2')
+  await expectCustomerOrder(page, ['1', '3'])
+  await expect(page.getByTestId('filter-toggle')).toHaveText('Filters · 1 active: country')
+
+  // Clearing the last filter returns all rows and the bare summary.
+  await page.locator('[data-testid="filter-active-remove"][data-col-name="country"]').click()
   await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
-  await expect(page.locator('[data-testid="grid-row"][data-status="ready"]')).toHaveCount(0)
-  // The recovery control is the model's own reload (no filter write).
-  await expect(page.getByTestId('filter-error-retry')).toBeVisible()
-
-  // The engine stays reusable: fixing the predicate recovers immediately and
-  // the accepted list is replaced by the new one.
-  await applyFilter(page, 'income', '> 50000')
-  await expect(page.getByTestId('filter-error')).toHaveCount(0)
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('3')
-  await expectCustomerOrder(page, ['1', '2', '5'])
-  await expect(page.getByTestId('filter-chip')).toHaveText(['income > 50000'])
+  await expect(page.getByTestId('filter-toggle')).toHaveText('Filters')
+  await expect(page.getByTestId('filter-empty')).toBeVisible()
 })

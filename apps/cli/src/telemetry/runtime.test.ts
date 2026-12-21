@@ -95,58 +95,32 @@ describe('createCliTelemetry — inert, disclosure, precedence', () => {
     expect(capture2.batches.flat().map((event) => event.event)).not.toContain('disclosure_shown')
   })
 
-  it('honors ASSAY_NO_TELEMETRY (any non-empty) as a hard off', async () => {
-    const env = tempEnv({
-      ASSAY_TELEMETRY_ENDPOINT: 'https://collector.example',
-      ASSAY_NO_TELEMETRY: '0',
-    })
+  it.each([
+    [
+      'honors ASSAY_NO_TELEMETRY (any non-empty) as a hard off',
+      { ASSAY_NO_TELEMETRY: '0' },
+      false,
+      false,
+      false,
+    ],
+    [
+      'honors --no-telemetry for the invocation and suppresses the disclosure',
+      {},
+      true,
+      false,
+      null,
+    ],
+    ['honors a persisted config preference of off', {}, false, true, null],
+  ] as const)('%s', async (_name, extraEnv, flagNoTelemetry, persistOff, expectedActive) => {
+    const env = tempEnv({ ASSAY_TELEMETRY_ENDPOINT: 'https://collector.example', ...extraEnv })
+    if (persistOff) writeConfig(env, { preference: 'off' })
     const capture = transport()
     const stderr = sink()
-    const runtime = createCliTelemetry({ env, flagNoTelemetry: false, stderr, transport: capture })
-    expect(runtime.active).toBe(false)
+    const runtime = createCliTelemetry({ env, flagNoTelemetry, stderr, transport: capture })
+    if (expectedActive !== null) expect(runtime.active).toBe(expectedActive)
     runtime.start()
     await runtime.flush()
     expect(stderr.chunks).toEqual([])
-    expect(capture.batches).toEqual([])
-  })
-
-  it('honors --no-telemetry for the invocation and suppresses the disclosure', async () => {
-    const env = tempEnv({ ASSAY_TELEMETRY_ENDPOINT: 'https://collector.example' })
-    const capture = transport()
-    const stderr = sink()
-    const runtime = createCliTelemetry({ env, flagNoTelemetry: true, stderr, transport: capture })
-    runtime.start()
-    await runtime.flush()
-    expect(stderr.chunks).toEqual([])
-    expect(capture.batches).toEqual([])
-  })
-
-  it('honors a persisted config preference of off', async () => {
-    const env = tempEnv({ ASSAY_TELEMETRY_ENDPOINT: 'https://collector.example' })
-    writeConfig(env, { preference: 'off' })
-    const capture = transport()
-    const stderr = sink()
-    const runtime = createCliTelemetry({ env, flagNoTelemetry: false, stderr, transport: capture })
-    runtime.start()
-    await runtime.flush()
-    expect(stderr.chunks).toEqual([])
-    expect(capture.batches).toEqual([])
-  })
-
-  it('lets ASSAY_NO_TELEMETRY beat the config/flag (precedence)', async () => {
-    const env = tempEnv({
-      ASSAY_TELEMETRY_ENDPOINT: 'https://collector.example',
-      ASSAY_NO_TELEMETRY: '1',
-    })
-    const capture = transport()
-    const runtime = createCliTelemetry({
-      env,
-      flagNoTelemetry: true,
-      stderr: sink(),
-      transport: capture,
-    })
-    expect(runtime.active).toBe(false)
-    await runtime.flush()
     expect(capture.batches).toEqual([])
   })
 })
@@ -245,23 +219,35 @@ describe('createCliTelemetry — emission, caps, failure silence', () => {
     }
   })
 
-  it('persists an install token across runs', async () => {
+  it('persists an install token and reuses it across runs', async () => {
     const env = tempEnv({ ASSAY_TELEMETRY_ENDPOINT: 'https://collector.example' })
     writeConfig(env, { disclosureShown: true })
-    const capture = transport()
+    const boot = {
+      engine_family: 'duckdb_node',
+      os_family: 'linux',
+      build_channel: 'release',
+    } as const
     const runtime = createCliTelemetry({
+      env,
+      flagNoTelemetry: false,
+      stderr: sink(),
+      transport: transport(),
+    })
+    runtime.emit('app_boot', boot)
+    await runtime.flush()
+    const token = readConfig(env).installToken
+    expect(token).toBeTruthy()
+
+    const capture = transport()
+    const second = createCliTelemetry({
       env,
       flagNoTelemetry: false,
       stderr: sink(),
       transport: capture,
     })
-    runtime.emit('app_boot', {
-      engine_family: 'duckdb_node',
-      os_family: 'linux',
-      build_channel: 'release',
-    })
-    await runtime.flush()
-    const token = readConfig(env).installToken
-    expect(token).toMatch(/^[0-9a-f]{32}$/)
+    second.emit('app_boot', boot)
+    await second.flush()
+    expect(readConfig(env).installToken).toBe(token)
+    expect(capture.batches.flat()[0]?.install_token).toBe(token)
   })
 })

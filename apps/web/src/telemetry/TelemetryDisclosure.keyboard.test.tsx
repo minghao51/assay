@@ -116,45 +116,67 @@ describe('TelemetryDisclosure — native modal surface (ux-a3)', () => {
 })
 
 describe('TelemetryDisclosure — Tab containment (ux-a3)', () => {
-  it('wraps Tab from the last choice to the first and Shift+Tab back', () => {
+  // Boundary cases for the local Tab handler: start element × shiftKey →
+  // whether the event is consumed (false) and where focus lands. Each row
+  // names itself so a failure identifies the exact boundary.
+  const TAB_ROWS: readonly {
+    readonly name: string
+    readonly start: 'title' | 'keep-on' | 'turn-off'
+    readonly shiftKey: boolean
+    readonly consumed: boolean
+    readonly expectedFocus: 'title' | 'keep-on' | 'turn-off'
+  }[] = [
+    {
+      name: 'wraps Tab from the last choice to the first',
+      start: 'turn-off',
+      shiftKey: false,
+      consumed: true,
+      expectedFocus: 'keep-on',
+    },
+    {
+      name: 'wraps Shift+Tab from the first choice back to the last',
+      start: 'keep-on',
+      shiftKey: true,
+      consumed: true,
+      expectedFocus: 'turn-off',
+    },
+    {
+      name: 'sends Tab from the initial title into the first action',
+      start: 'title',
+      shiftKey: false,
+      consumed: true,
+      expectedFocus: 'keep-on',
+    },
+    {
+      name: 'sends Shift+Tab from the initial title into the last action',
+      start: 'title',
+      shiftKey: true,
+      consumed: true,
+      expectedFocus: 'turn-off',
+    },
+    {
+      name: 'leaves an ordinary forward Tab inside the actions to the browser',
+      start: 'keep-on',
+      shiftKey: false,
+      consumed: false,
+      expectedFocus: 'keep-on',
+    },
+  ]
+
+  const focusTarget = (target: 'title' | 'keep-on' | 'turn-off'): HTMLElement =>
+    target === 'title' ? title() : screen.getByTestId(`telemetry-${target}`)
+
+  it.each(TAB_ROWS)('$name', (row) => {
     renderDisclosure(fakeRuntime())
-    const keepOn = screen.getByTestId('telemetry-keep-on')
-    const turnOff = screen.getByTestId('telemetry-turn-off')
-
-    // Tab on the last action wraps to the first (the event is consumed).
-    turnOff.focus()
-    expect(fireEvent.keyDown(turnOff, { key: 'Tab' })).toBe(false)
-    expect(document.activeElement).toBe(keepOn)
-
-    // Shift+Tab on the first action wraps to the last.
-    keepOn.focus()
-    expect(fireEvent.keyDown(keepOn, { key: 'Tab', shiftKey: true })).toBe(false)
-    expect(document.activeElement).toBe(turnOff)
-  })
-
-  it('sends Tab and Shift+Tab from the initial title into the actions', () => {
-    renderDisclosure(fakeRuntime())
-    const keepOn = screen.getByTestId('telemetry-keep-on')
-    const turnOff = screen.getByTestId('telemetry-turn-off')
-
-    title().focus()
-    expect(fireEvent.keyDown(title(), { key: 'Tab' })).toBe(false)
-    expect(document.activeElement).toBe(keepOn)
-
-    title().focus()
-    expect(fireEvent.keyDown(title(), { key: 'Tab', shiftKey: true })).toBe(false)
-    expect(document.activeElement).toBe(turnOff)
-  })
-
-  it('leaves an ordinary forward Tab inside the actions to the browser', () => {
-    renderDisclosure(fakeRuntime())
-    const keepOn = screen.getByTestId('telemetry-keep-on')
-    keepOn.focus()
+    const start = focusTarget(row.start)
+    start.focus()
+    // `fireEvent.keyDown` returns false when preventDefault was called
+    // (consumed by the handler) and true when the browser keeps the key.
     // Between the two actions the native sequential navigation must run: the
     // handler only owns the boundary, never a general "trap" that could fight
     // the browser's own focus order.
-    expect(fireEvent.keyDown(keepOn, { key: 'Tab' })).toBe(true)
-    expect(document.activeElement).toBe(keepOn)
+    expect(fireEvent.keyDown(start, { key: 'Tab', shiftKey: row.shiftKey })).toBe(!row.consumed)
+    expect(document.activeElement).toBe(focusTarget(row.expectedFocus))
   })
 })
 
@@ -194,24 +216,6 @@ describe('TelemetryDisclosure — Escape is not consent (ux-a3)', () => {
     expect(onDismiss).not.toHaveBeenCalled()
     expect(runtime.setPreference).not.toHaveBeenCalled()
     expect(disclosure().open).toBe(true)
-  })
-
-  it('the explicit choices keep their exact consent semantics', () => {
-    // "Turn it off" writes 'off' and dismisses; "Keep on" dismisses only.
-    const offRuntime = fakeRuntime()
-    const offDismiss = vi.fn()
-    renderDisclosure(offRuntime, offDismiss)
-    fireEvent.click(screen.getByTestId('telemetry-turn-off'))
-    expect(offRuntime.setPreference).toHaveBeenCalledWith('off')
-    expect(offDismiss).toHaveBeenCalledTimes(1)
-    cleanup()
-
-    const keepRuntime = fakeRuntime()
-    const keepDismiss = vi.fn()
-    renderDisclosure(keepRuntime, keepDismiss)
-    fireEvent.click(screen.getByTestId('telemetry-keep-on'))
-    expect(keepRuntime.setPreference).not.toHaveBeenCalled()
-    expect(keepDismiss).toHaveBeenCalledTimes(1)
   })
 })
 

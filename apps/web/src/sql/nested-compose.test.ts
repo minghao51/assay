@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest'
-import { quotedIdentifier } from '@assay/engine-duckdb'
-import type { DuckDbType } from '../schema/parseType'
 import { parseDuckDbType } from '../schema/parseType'
 import { explodeColumnSql, flattenColumnSql, pathExtractSql } from './nested-compose'
 import type { NestedColumnSpec } from './nested-compose'
@@ -39,19 +37,8 @@ const NESTED_JSONL_COLUMNS: readonly NestedColumnSpec[] = [
   { name: 'weird "quoted" key', type: parseDuckDbType('BIGINT') },
 ]
 
-describe('quotedIdentifier — the engine export the composer quotes through', () => {
-  it('is the engine implementation, pinned against the fixture hostile key', () => {
-    // Consumption pin (m2-7/m3-0 style): nested-compose imports this symbol
-    // from `@assay/engine-duckdb`, so the quoting the composer emits IS the
-    // engine's quoting — there is no local mirror to drift. The engine-side
-    // pins live in engine-duckdb format-view.test.ts.
-    expect(quotedIdentifier('weird "quoted" key')).toBe('"weird ""quoted"" key"')
-    expect(quotedIdentifier('has "quote"')).toBe('"has ""quote"""')
-  })
-})
-
 describe('flattenColumnSql — STRUCT column replaced by quoted dotted child columns', () => {
-  it('composes other columns plus one aliased field per struct field (fixture meta)', () => {
+  it('composes other columns plus one aliased field per struct field (fixture meta, then depth-3 deep)', () => {
     // CLI (1.5.5), fixtures/jsonl/nested.jsonl — same shape, aliased dotted
     // aliases survive as single columns:
     //   SELECT v.id, v."meta"."src" AS "meta.src", v."meta"."ver" AS "meta.ver"
@@ -70,9 +57,11 @@ describe('flattenColumnSql — STRUCT column replaced by quoted dotted child col
         '"weird ""quoted"" key", ' +
         '"meta"."src" AS "meta.src", "meta"."ver" AS "meta.ver" FROM "assay_t1"',
     })
-  })
 
-  it('flattens the depth-3 struct column in field order', () => {
+    // The same path on the depth-3 column (`deep`): the struct is flattened
+    // exactly ONE level, in declared field order — `"deep"."a" AS "deep.a"`.
+    // Recursing into `"deep.a.b"` would be a real bug, so this pin keeps the
+    // single-level flatten explicit.
     expect(flattenColumnSql('assay_t1', NESTED_JSONL_COLUMNS, 'deep')).toEqual({
       ok: true,
       sql:
@@ -127,7 +116,11 @@ describe('flattenColumnSql — STRUCT column replaced by quoted dotted child col
       { name: 'meta.src', type: parseDuckDbType('VARCHAR') },
       { name: 'meta', type: parseDuckDbType('STRUCT(src VARCHAR)') },
     ]
-    expect(flattenColumnSql('assay_t1', colliding, 'meta').ok).toBe(false)
+    expect(flattenColumnSql('assay_t1', colliding, 'meta')).toEqual({
+      ok: false,
+      reason:
+        'flattening "meta" would produce an alias colliding with the existing column "meta.src"',
+    })
   })
 })
 
@@ -161,24 +154,12 @@ describe('explodeColumnSql — LIST column to rows WITH ORDINALITY', () => {
         'FROM "assay_t1", UNNEST(CASE WHEN "assay_t1"."tags" IS NULL THEN [NULL] ' +
         'ELSE "assay_t1"."tags" END) WITH ORDINALITY AS "_assay_explode"("tags", "tags.pos")',
     })
-  })
 
-  it('omits the position column and WITH ORDINALITY when withPosition is false', () => {
-    const composed = explodeColumnSql('assay_t1', NESTED_JSONL_COLUMNS, 'tags', {
-      withPosition: false,
-    })
-    expect(composed).toEqual({
-      ok: true,
-      sql:
-        'SELECT "assay_t1"."id", "assay_t1"."kind", "assay_t1"."label", "assay_t1"."score", ' +
-        '"assay_t1"."deep", "assay_t1"."meta", "assay_t1"."events", "assay_t1"."hole", ' +
-        '"assay_t1"."weird ""quoted"" key", "_assay_explode"."tags" AS "tags" ' +
-        'FROM "assay_t1", UNNEST(CASE WHEN "assay_t1"."tags" IS NULL THEN [NULL] ' +
-        'ELSE "assay_t1"."tags" END) AS "_assay_explode"("tags")',
-    })
-  })
-
-  it('explodes list-of-structs with fields reachable through the element alias', () => {
+    // The same composer path on the list-of-structs column (`events`) — this
+    // is the case that proves nothing about the construct is hard-coded to
+    // the column name `tags`: element, position and the CASE guard all carry
+    // the exploded column's own name, and element fields stay reachable
+    // through the row-source alias.
     // CLI (1.5.5), fixture events column (STRUCT("at" TIMESTAMP, ok BOOLEAN)[]):
     //   SELECT v.id, u.ev.at, u.ev.ok FROM v,
     //     UNNEST(CASE WHEN v.events IS NULL THEN [NULL] ELSE v.events END)
@@ -201,6 +182,21 @@ describe('explodeColumnSql — LIST column to rows WITH ORDINALITY', () => {
         '"_assay_explode"."events" AS "events", "_assay_explode"."events.pos" AS "events.pos" ' +
         'FROM "assay_t1", UNNEST(CASE WHEN "assay_t1"."events" IS NULL THEN [NULL] ' +
         'ELSE "assay_t1"."events" END) WITH ORDINALITY AS "_assay_explode"("events", "events.pos")',
+    })
+  })
+
+  it('omits the position column and WITH ORDINALITY when withPosition is false', () => {
+    const composed = explodeColumnSql('assay_t1', NESTED_JSONL_COLUMNS, 'tags', {
+      withPosition: false,
+    })
+    expect(composed).toEqual({
+      ok: true,
+      sql:
+        'SELECT "assay_t1"."id", "assay_t1"."kind", "assay_t1"."label", "assay_t1"."score", ' +
+        '"assay_t1"."deep", "assay_t1"."meta", "assay_t1"."events", "assay_t1"."hole", ' +
+        '"assay_t1"."weird ""quoted"" key", "_assay_explode"."tags" AS "tags" ' +
+        'FROM "assay_t1", UNNEST(CASE WHEN "assay_t1"."tags" IS NULL THEN [NULL] ' +
+        'ELSE "assay_t1"."tags" END) AS "_assay_explode"("tags")',
     })
   })
 
@@ -231,7 +227,10 @@ describe('explodeColumnSql — LIST column to rows WITH ORDINALITY', () => {
       { name: 'tags.pos', type: parseDuckDbType('VARCHAR') },
       { name: 'tags', type: parseDuckDbType('VARCHAR[]') },
     ]
-    expect(explodeColumnSql('assay_t1', colliding, 'tags').ok).toBe(false)
+    expect(explodeColumnSql('assay_t1', colliding, 'tags')).toEqual({
+      ok: false,
+      reason: 'exploding "tags" would produce the position column "tags.pos", which already exists',
+    })
   })
 })
 
@@ -352,31 +351,5 @@ describe('pathExtractSql — bracket paths with escaped literals and 1-based emi
       ok: false,
       reason: 'list index must be a non-negative integer (got 1.5)',
     })
-  })
-})
-
-describe('type model — the composer inputs come from the parsed DESCRIBE strings', () => {
-  it('parses the fixture types into the shapes the composer branches on', () => {
-    // Guards against parseType drift silently changing composer decisions:
-    // list-vs-struct detection, fixed-size-array detection, field names.
-    expect(NESTED_JSONL_COLUMNS[6]?.type).toEqual({
-      kind: 'list',
-      element: { kind: 'primitive', label: 'VARCHAR' },
-      dimensions: '[]',
-    })
-    expect(NESTED_JSONL_COLUMNS[7]?.type).toEqual({
-      kind: 'list',
-      element: {
-        kind: 'struct',
-        fields: [
-          { name: 'at', type: { kind: 'primitive', label: 'TIMESTAMP' } },
-          { name: 'ok', type: { kind: 'primitive', label: 'BOOLEAN' } },
-        ],
-      },
-      dimensions: '[]',
-    })
-    const deep = NESTED_JSONL_COLUMNS[4]?.type
-    expect(deep?.kind).toBe('struct')
-    expect((deep as Extract<DuckDbType, { kind: 'struct' }>).fields[0]?.name).toBe('a')
   })
 })

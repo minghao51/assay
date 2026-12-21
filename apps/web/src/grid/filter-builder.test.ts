@@ -10,99 +10,88 @@ import {
   findOperator,
   sqlStringLiteral,
 } from './filter-builder'
-import type { FilterColumnKind } from './filter-builder'
+import type { FilterColumnKind, FilterInputResult, FilterOperatorId } from './filter-builder'
 
 /**
  * ux-4 — pure filter-builder pins. The component (FilterBar.test.tsx) drives
  * these functions through the real UI; these tests pin the classification,
  * operator catalogs, and the operator+value → `FilterSpec` predicate
  * compilation (quoting/escaping, numeric/date validation, the `other`-kind
- * fallback).
+ * fallback). They are the load-bearing owners for those rules after the
+ * component-level dedupe.
  */
 
-function kind(rawType: string): FilterColumnKind {
-  return classifyColumnType(rawType).kind
-}
-
 describe('classifyColumnType (parseType adapter)', () => {
-  it('classifies the common numeric primitives (including parameterized/wide)', () => {
-    for (const type of ['BIGINT', 'INTEGER', 'DOUBLE', 'DECIMAL(21,1)', 'HUGEINT', 'FLOAT']) {
-      expect(kind(type), type).toBe('numeric')
-    }
-  })
-
-  it('classifies textual primitives', () => {
-    for (const type of ['VARCHAR', 'TEXT', 'STRING', 'CHAR', 'UUID']) {
-      expect(kind(type), type).toBe('string')
-    }
-  })
-
-  it('classifies temporal primitives and keeps the literal keyword', () => {
-    expect(classifyColumnType('DATE')).toEqual({ kind: 'temporal', temporalKeyword: 'DATE' })
-    expect(classifyColumnType('TIME')).toEqual({ kind: 'temporal', temporalKeyword: 'TIME' })
-    expect(classifyColumnType('TIMESTAMP WITH TIME ZONE')).toEqual({
+  it.each<{
+    name: string
+    type: string
+    kind: FilterColumnKind
+    temporalKeyword?: 'DATE' | 'TIME' | 'TIMESTAMP'
+  }>([
+    { name: 'numeric BIGINT', type: 'BIGINT', kind: 'numeric' },
+    { name: 'numeric INTEGER', type: 'INTEGER', kind: 'numeric' },
+    { name: 'numeric DOUBLE', type: 'DOUBLE', kind: 'numeric' },
+    { name: 'parameterized numeric DECIMAL(21,1)', type: 'DECIMAL(21,1)', kind: 'numeric' },
+    { name: 'wide numeric HUGEINT', type: 'HUGEINT', kind: 'numeric' },
+    { name: 'numeric FLOAT', type: 'FLOAT', kind: 'numeric' },
+    { name: 'string VARCHAR', type: 'VARCHAR', kind: 'string' },
+    { name: 'string TEXT', type: 'TEXT', kind: 'string' },
+    { name: 'string STRING', type: 'STRING', kind: 'string' },
+    { name: 'string CHAR', type: 'CHAR', kind: 'string' },
+    { name: 'string UUID', type: 'UUID', kind: 'string' },
+    { name: 'temporal DATE keyword', type: 'DATE', kind: 'temporal', temporalKeyword: 'DATE' },
+    { name: 'temporal TIME keyword', type: 'TIME', kind: 'temporal', temporalKeyword: 'TIME' },
+    {
+      name: 'temporal TIMESTAMP WITH TIME ZONE keyword',
+      type: 'TIMESTAMP WITH TIME ZONE',
       kind: 'temporal',
       temporalKeyword: 'TIMESTAMP',
-    })
-  })
-
-  it('classifies booleans', () => {
-    expect(kind('BOOLEAN')).toBe('boolean')
-    expect(kind('BOOL')).toBe('boolean')
-  })
-
-  it('folds composites, unknown, and unrecognized primitives into `other`', () => {
-    for (const type of [
-      'STRUCT(x INTEGER)',
-      'VARCHAR[]',
-      'MAP(VARCHAR, INTEGER)',
-      'BLOB',
-      'nonsense',
-    ]) {
-      expect(kind(type), type).toBe('other')
-    }
-  })
+    },
+    { name: 'boolean BOOLEAN', type: 'BOOLEAN', kind: 'boolean' },
+    { name: 'boolean BOOL', type: 'BOOL', kind: 'boolean' },
+    { name: 'composite STRUCT', type: 'STRUCT(x INTEGER)', kind: 'other' },
+    { name: 'composite list', type: 'VARCHAR[]', kind: 'other' },
+    { name: 'composite MAP', type: 'MAP(VARCHAR, INTEGER)', kind: 'other' },
+    { name: 'unrecognized primitive BLOB', type: 'BLOB', kind: 'other' },
+    { name: 'unrecognized primitive nonsense', type: 'nonsense', kind: 'other' },
+  ])(
+    'classifies raw DuckDB types into builder families — $name',
+    ({ type, kind: expectedKind, temporalKeyword }) => {
+      const profile = classifyColumnType(type)
+      if (temporalKeyword !== undefined) {
+        expect(profile, type).toEqual({ kind: expectedKind, temporalKeyword })
+      } else {
+        expect(profile.kind, type).toBe(expectedKind)
+      }
+    },
+  )
 })
 
 describe('operator catalogs', () => {
-  it('offers the required numeric comparison set plus null checks', () => {
-    expect(filterOperators('numeric').map((operator) => operator.id)).toEqual([
-      'eq',
-      'neq',
-      'gt',
-      'gte',
-      'lt',
-      'lte',
-      'is-null',
-      'is-not-null',
-    ])
-  })
-
-  it('offers equality, inequality, contains, and null checks for strings', () => {
-    expect(filterOperators('string').map((operator) => operator.id)).toEqual([
-      'eq',
-      'neq',
-      'contains',
-      'is-null',
-      'is-not-null',
-    ])
-  })
-
-  it('offers temporal comparisons and boolean literals', () => {
-    expect(filterOperators('temporal').map((operator) => operator.id)).toContain('gte')
-    expect(filterOperators('boolean').map((operator) => operator.id)).toEqual([
-      'is-true',
-      'is-false',
-      'is-null',
-      'is-not-null',
-    ])
-  })
-
-  it('offers only null checks for `other` kinds', () => {
-    expect(filterOperators('other').map((operator) => operator.id)).toEqual([
-      'is-null',
-      'is-not-null',
-    ])
+  it.each<{ name: string; kind: FilterColumnKind; ids: string[] }>([
+    {
+      name: 'numeric comparison set plus null checks',
+      kind: 'numeric',
+      ids: ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'is-null', 'is-not-null'],
+    },
+    {
+      name: 'string equality, contains, and null checks',
+      kind: 'string',
+      ids: ['eq', 'neq', 'contains', 'is-null', 'is-not-null'],
+    },
+    {
+      name: 'temporal comparison set plus null checks',
+      kind: 'temporal',
+      ids: ['eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'is-null', 'is-not-null'],
+    },
+    {
+      name: 'boolean literals and null checks',
+      kind: 'boolean',
+      ids: ['is-true', 'is-false', 'is-null', 'is-not-null'],
+    },
+    { name: 'other null checks only', kind: 'other', ids: ['is-null', 'is-not-null'] },
+  ])('offers the exact operator catalog — $name', ({ kind: columnKind, ids }) => {
+    expect(filterOperators(columnKind).map((operator) => operator.id)).toEqual(ids)
   })
 
   it('defaults to the first catalog operator', () => {
@@ -117,150 +106,350 @@ describe('operator catalogs', () => {
   })
 })
 
-describe('compilation — numeric', () => {
-  const profile = classifyColumnType('DOUBLE')
+describe('compilation — numeric, string quoting, temporal, boolean, and rejections', () => {
+  it.each<{
+    name: string
+    operator: FilterOperatorId
+    value: string
+    expected: FilterInputResult
+  }>([
+    {
+      name: 'numeric eq',
+      operator: 'eq',
+      value: '50000',
+      expected: { ok: true, predicate: '= 50000' },
+    },
+    {
+      name: 'numeric neq',
+      operator: 'neq',
+      value: '50000',
+      expected: { ok: true, predicate: '<> 50000' },
+    },
+    {
+      name: 'numeric gt',
+      operator: 'gt',
+      value: '50000',
+      expected: { ok: true, predicate: '> 50000' },
+    },
+    {
+      name: 'numeric gte',
+      operator: 'gte',
+      value: '50000',
+      expected: { ok: true, predicate: '>= 50000' },
+    },
+    {
+      name: 'numeric lt',
+      operator: 'lt',
+      value: '50000',
+      expected: { ok: true, predicate: '< 50000' },
+    },
+    {
+      name: 'numeric lte',
+      operator: 'lte',
+      value: '50000',
+      expected: { ok: true, predicate: '<= 50000' },
+    },
+    {
+      name: 'numeric decimal/scientific signs accepted',
+      operator: 'eq',
+      value: '-1.5e3',
+      expected: { ok: true, predicate: '= -1.5e3' },
+    },
+    {
+      name: 'numeric non-number rejected',
+      operator: 'eq',
+      value: 'abc',
+      expected: { ok: false, message: 'That is not a number.' },
+    },
+    {
+      name: 'numeric hex rejected',
+      operator: 'eq',
+      value: '0x10',
+      expected: { ok: false, message: 'That is not a number.' },
+    },
+  ])(
+    'compiles numeric comparisons and rejects non-numbers — $name',
+    ({ operator, value, expected }) => {
+      expect(compileFilterInput(classifyColumnType('DOUBLE'), operator, value)).toEqual(expected)
+    },
+  )
 
-  it('compiles each comparison operator with a bare numeric literal', () => {
-    expect(compileFilterInput(profile, 'eq', '50000')).toEqual({ ok: true, predicate: '= 50000' })
-    expect(compileFilterInput(profile, 'neq', '50000')).toEqual({ ok: true, predicate: '<> 50000' })
-    expect(compileFilterInput(profile, 'gt', '50000')).toEqual({ ok: true, predicate: '> 50000' })
-    expect(compileFilterInput(profile, 'gte', '50000')).toEqual({ ok: true, predicate: '>= 50000' })
-    expect(compileFilterInput(profile, 'lt', '50000')).toEqual({ ok: true, predicate: '< 50000' })
-    expect(compileFilterInput(profile, 'lte', '50000')).toEqual({ ok: true, predicate: '<= 50000' })
+  it.each<{
+    name: string
+    type: string
+    operator: FilterOperatorId
+    value: string
+    expected: FilterInputResult
+  }>([
+    {
+      name: 'string eq single-quoted',
+      type: 'VARCHAR',
+      operator: 'eq',
+      value: 'US',
+      expected: { ok: true, predicate: "= 'US'" },
+    },
+    {
+      name: 'string neq doubles embedded quotes',
+      type: 'VARCHAR',
+      operator: 'neq',
+      value: "O'Brien",
+      expected: { ok: true, predicate: "<> 'O''Brien'" },
+    },
+    {
+      name: 'string untrusted markup stays literal text',
+      type: 'VARCHAR',
+      operator: 'eq',
+      value: '<b>x</b>',
+      expected: { ok: true, predicate: "= '<b>x</b>'" },
+    },
+    {
+      name: 'contains plain value',
+      type: 'VARCHAR',
+      operator: 'contains',
+      value: 'US',
+      expected: { ok: true, predicate: "LIKE '%US%' ESCAPE '\\'" },
+    },
+    {
+      name: 'contains escapes percent',
+      type: 'VARCHAR',
+      operator: 'contains',
+      value: '50%',
+      expected: { ok: true, predicate: "LIKE '%50\\%%' ESCAPE '\\'" },
+    },
+    {
+      name: 'contains escapes underscore',
+      type: 'VARCHAR',
+      operator: 'contains',
+      value: 'a_b',
+      expected: { ok: true, predicate: "LIKE '%a\\_b%' ESCAPE '\\'" },
+    },
+    {
+      name: 'contains doubles embedded quote',
+      type: 'VARCHAR',
+      operator: 'contains',
+      value: "O'Brien",
+      expected: { ok: true, predicate: "LIKE '%O''Brien%' ESCAPE '\\'" },
+    },
+  ])('compiles string quoting and LIKE escaping — $name', ({ type, operator, value, expected }) => {
+    expect(compileFilterInput(classifyColumnType(type), operator, value)).toEqual(expected)
   })
 
-  it('accepts decimals and signs but rejects non-numbers and hex', () => {
-    expect(compileFilterInput(profile, 'eq', '-1.5e3')).toEqual({ ok: true, predicate: '= -1.5e3' })
-    expect(compileFilterInput(profile, 'eq', 'abc')).toEqual({
-      ok: false,
-      message: 'That is not a number.',
-    })
-    expect(compileFilterInput(profile, 'eq', '0x10')).toEqual({
-      ok: false,
-      message: 'That is not a number.',
-    })
-  })
-})
+  it.each<{
+    name: string
+    type: string
+    operator: FilterOperatorId
+    value: string
+    expected: FilterInputResult
+  }>([
+    {
+      name: 'DATE eq literal',
+      type: 'DATE',
+      operator: 'eq',
+      value: '2025-01-04',
+      expected: { ok: true, predicate: "= DATE '2025-01-04'" },
+    },
+    {
+      name: 'DATE gte literal',
+      type: 'DATE',
+      operator: 'gte',
+      value: '2025-01-04',
+      expected: { ok: true, predicate: ">= DATE '2025-01-04'" },
+    },
+    {
+      name: 'DATE lte literal',
+      type: 'DATE',
+      operator: 'lte',
+      value: '2025-01-04',
+      expected: { ok: true, predicate: "<= DATE '2025-01-04'" },
+    },
+    {
+      name: 'malformed DATE rejected',
+      type: 'DATE',
+      operator: 'eq',
+      value: '2025-1-4',
+      expected: { ok: false, message: 'Enter a date as YYYY-MM-DD.' },
+    },
+    {
+      name: 'impossible DATE rejected',
+      type: 'DATE',
+      operator: 'eq',
+      value: '2025-02-30',
+      expected: { ok: false, message: 'Enter a date as YYYY-MM-DD.' },
+    },
+    {
+      name: 'non-date text rejected',
+      type: 'DATE',
+      operator: 'eq',
+      value: 'not-a-date',
+      expected: { ok: false, message: 'Enter a date as YYYY-MM-DD.' },
+    },
+    {
+      name: 'DATE with timestamp suffix rejected',
+      type: 'DATE',
+      operator: 'eq',
+      value: '2025-01-04T00:00',
+      expected: { ok: false, message: 'Enter a date as YYYY-MM-DD.' },
+    },
+    {
+      name: 'TIMESTAMP literal',
+      type: 'TIMESTAMP',
+      operator: 'eq',
+      value: '2025-01-04 12:00:00',
+      expected: { ok: true, predicate: "= TIMESTAMP '2025-01-04 12:00:00'" },
+    },
+    {
+      name: 'TIME literal',
+      type: 'TIME',
+      operator: 'eq',
+      value: '12:00',
+      expected: { ok: true, predicate: "= TIME '12:00'" },
+    },
+    {
+      name: 'TIME outside the day rejected',
+      type: 'TIME',
+      operator: 'eq',
+      value: '25:00',
+      expected: { ok: false, message: 'Enter a time as HH:MM[:SS].' },
+    },
+  ])(
+    'compiles typed temporal literals and rejects invalid dates/times — $name',
+    ({ type, operator, value, expected }) => {
+      expect(compileFilterInput(classifyColumnType(type), operator, value)).toEqual(expected)
+    },
+  )
 
-describe('compilation — string quoting and LIKE escaping', () => {
-  const profile = classifyColumnType('VARCHAR')
+  it.each<{
+    name: string
+    type: string
+    operator: FilterOperatorId
+    value: string
+    expected: FilterInputResult
+  }>([
+    {
+      name: 'BOOLEAN is-true',
+      type: 'BOOLEAN',
+      operator: 'is-true',
+      value: '',
+      expected: { ok: true, predicate: '= TRUE' },
+    },
+    {
+      name: 'BOOLEAN is-false',
+      type: 'BOOLEAN',
+      operator: 'is-false',
+      value: '',
+      expected: { ok: true, predicate: '= FALSE' },
+    },
+    {
+      name: 'DOUBLE is-null',
+      type: 'DOUBLE',
+      operator: 'is-null',
+      value: '',
+      expected: { ok: true, predicate: 'IS NULL' },
+    },
+    {
+      name: 'DOUBLE is-not-null',
+      type: 'DOUBLE',
+      operator: 'is-not-null',
+      value: '',
+      expected: { ok: true, predicate: 'IS NOT NULL' },
+    },
+    {
+      name: 'VARCHAR is-null',
+      type: 'VARCHAR',
+      operator: 'is-null',
+      value: '',
+      expected: { ok: true, predicate: 'IS NULL' },
+    },
+    {
+      name: 'VARCHAR is-not-null',
+      type: 'VARCHAR',
+      operator: 'is-not-null',
+      value: '',
+      expected: { ok: true, predicate: 'IS NOT NULL' },
+    },
+    {
+      name: 'DATE is-null',
+      type: 'DATE',
+      operator: 'is-null',
+      value: '',
+      expected: { ok: true, predicate: 'IS NULL' },
+    },
+    {
+      name: 'DATE is-not-null',
+      type: 'DATE',
+      operator: 'is-not-null',
+      value: '',
+      expected: { ok: true, predicate: 'IS NOT NULL' },
+    },
+    {
+      name: 'BOOLEAN is-null',
+      type: 'BOOLEAN',
+      operator: 'is-null',
+      value: '',
+      expected: { ok: true, predicate: 'IS NULL' },
+    },
+    {
+      name: 'BOOLEAN is-not-null',
+      type: 'BOOLEAN',
+      operator: 'is-not-null',
+      value: '',
+      expected: { ok: true, predicate: 'IS NOT NULL' },
+    },
+    {
+      name: 'STRUCT is-null',
+      type: 'STRUCT(x INTEGER)',
+      operator: 'is-null',
+      value: '',
+      expected: { ok: true, predicate: 'IS NULL' },
+    },
+    {
+      name: 'STRUCT is-not-null',
+      type: 'STRUCT(x INTEGER)',
+      operator: 'is-not-null',
+      value: '',
+      expected: { ok: true, predicate: 'IS NOT NULL' },
+    },
+  ])(
+    'compiles boolean literals and null checks without a value — $name',
+    ({ type, operator, value, expected }) => {
+      expect(compileFilterInput(classifyColumnType(type), operator, value)).toEqual(expected)
+    },
+  )
 
-  it('single-quotes equality values and doubles embedded quotes', () => {
-    expect(compileFilterInput(profile, 'eq', 'US')).toEqual({ ok: true, predicate: "= 'US'" })
-    expect(compileFilterInput(profile, 'neq', "O'Brien")).toEqual({
-      ok: true,
-      predicate: "<> 'O''Brien'",
-    })
-  })
-
-  it('keeps untrusted markup as an ordinary string literal (never HTML)', () => {
-    expect(compileFilterInput(profile, 'eq', '<b>x</b>')).toEqual({
-      ok: true,
-      predicate: "= '<b>x</b>'",
-    })
-  })
-
-  it('compiles contains to a LIKE with the metacharacters escaped', () => {
-    expect(compileFilterInput(profile, 'contains', 'US')).toEqual({
-      ok: true,
-      predicate: "LIKE '%US%' ESCAPE '\\'",
-    })
-    expect(compileFilterInput(profile, 'contains', '50%')).toEqual({
-      ok: true,
-      predicate: "LIKE '%50\\%%' ESCAPE '\\'",
-    })
-    expect(compileFilterInput(profile, 'contains', 'a_b')).toEqual({
-      ok: true,
-      predicate: "LIKE '%a\\_b%' ESCAPE '\\'",
-    })
-    expect(compileFilterInput(profile, 'contains', "O'Brien")).toEqual({
-      ok: true,
-      predicate: "LIKE '%O''Brien%' ESCAPE '\\'",
-    })
+  it.each<{
+    name: string
+    type: string
+    operator: FilterOperatorId
+    value: string
+    expected: FilterInputResult
+  }>([
+    {
+      name: 'blank value for a value-requiring operator',
+      type: 'VARCHAR',
+      operator: 'eq',
+      value: '   ',
+      expected: { ok: false, message: 'Enter a value for this operator.' },
+    },
+    {
+      name: 'operator outside the numeric catalog',
+      type: 'DOUBLE',
+      operator: 'contains',
+      value: 'x',
+      expected: { ok: false, message: 'Choose an operator for this column.' },
+    },
+    {
+      name: 'operator outside the other catalog',
+      type: 'STRUCT(x INTEGER)',
+      operator: 'eq',
+      value: 'x',
+      expected: { ok: false, message: 'Choose an operator for this column.' },
+    },
+  ])('rejects client-side invalid inputs — $name', ({ type, operator, value, expected }) => {
+    expect(compileFilterInput(classifyColumnType(type), operator, value)).toEqual(expected)
   })
 
   it('escapes LIKE metacharacters in order (backslash first)', () => {
     expect(escapeLikePattern('a\\b')).toBe('a\\\\b')
     expect(sqlStringLiteral("it's")).toBe("'it''s'")
-  })
-})
-
-describe('compilation — temporal', () => {
-  it('compiles date comparisons with DATE literals', () => {
-    const profile = classifyColumnType('DATE')
-    expect(compileFilterInput(profile, 'eq', '2025-01-04')).toEqual({
-      ok: true,
-      predicate: "= DATE '2025-01-04'",
-    })
-    expect(compileFilterInput(profile, 'gte', '2025-01-04')).toEqual({
-      ok: true,
-      predicate: ">= DATE '2025-01-04'",
-    })
-    expect(compileFilterInput(profile, 'lte', '2025-01-04')).toEqual({
-      ok: true,
-      predicate: "<= DATE '2025-01-04'",
-    })
-  })
-
-  it('rejects malformed and impossible dates client-side', () => {
-    const profile = classifyColumnType('DATE')
-    for (const value of ['2025-1-4', '2025-02-30', 'not-a-date', '2025-01-04T00:00']) {
-      const result = compileFilterInput(profile, 'eq', value)
-      expect(result.ok, value).toBe(false)
-      if (!result.ok) expect(result.message).toBe('Enter a date as YYYY-MM-DD.')
-    }
-  })
-
-  it('compiles timestamp and time values with their typed literals', () => {
-    expect(
-      compileFilterInput(classifyColumnType('TIMESTAMP'), 'eq', '2025-01-04 12:00:00'),
-    ).toEqual({ ok: true, predicate: "= TIMESTAMP '2025-01-04 12:00:00'" })
-    expect(compileFilterInput(classifyColumnType('TIME'), 'eq', '12:00')).toEqual({
-      ok: true,
-      predicate: "= TIME '12:00'",
-    })
-    expect(compileFilterInput(classifyColumnType('TIME'), 'eq', '25:00').ok).toBe(false)
-  })
-})
-
-describe('compilation — boolean and null', () => {
-  it('compiles boolean literals without a value', () => {
-    const profile = classifyColumnType('BOOLEAN')
-    expect(compileFilterInput(profile, 'is-true', '')).toEqual({ ok: true, predicate: '= TRUE' })
-    expect(compileFilterInput(profile, 'is-false', '')).toEqual({ ok: true, predicate: '= FALSE' })
-  })
-
-  it('compiles null checks for every kind without a value', () => {
-    for (const type of ['DOUBLE', 'VARCHAR', 'DATE', 'BOOLEAN', 'STRUCT(x INTEGER)']) {
-      const profile = classifyColumnType(type)
-      expect(compileFilterInput(profile, 'is-null', ''), type).toEqual({
-        ok: true,
-        predicate: 'IS NULL',
-      })
-      expect(compileFilterInput(profile, 'is-not-null', ''), type).toEqual({
-        ok: true,
-        predicate: 'IS NOT NULL',
-      })
-    }
-  })
-})
-
-describe('client-side rejections', () => {
-  it('rejects a value-requiring operator with an empty value', () => {
-    expect(compileFilterInput(classifyColumnType('VARCHAR'), 'eq', '   ')).toEqual({
-      ok: false,
-      message: 'Enter a value for this operator.',
-    })
-  })
-
-  it('rejects an operator outside the column kind catalog', () => {
-    expect(compileFilterInput(classifyColumnType('DOUBLE'), 'contains', 'x')).toEqual({
-      ok: false,
-      message: 'Choose an operator for this column.',
-    })
-    expect(compileFilterInput(classifyColumnType('STRUCT(x INTEGER)'), 'eq', 'x')).toEqual({
-      ok: false,
-      message: 'Choose an operator for this column.',
-    })
   })
 })

@@ -18,7 +18,8 @@ const HARNESS_URL = `http://localhost:${process.env['ASSAY_E2E_PORT_ENGINE'] ?? 
 // Task M1-4 adds the file-lifecycle proof: open (OPFS-staged genuine
 // FileSystemFileHandle — same trick as the data-sources harness, ADR 0017
 // disposable-cache framing) → schema() → Arrow-backed fetchRange windows,
-// failed-query-then-reuse, and nested type-string passthrough.
+// Failed-query-then-reuse and nested type-string passthrough proofs live in
+// engine-conformance.spec.ts (nested-schema-fidelity).
 const REPO_ROOT = process.cwd()
 const FIXTURE_BYTES: Record<string, Buffer> = {}
 
@@ -43,26 +44,6 @@ test('harness fixture copies are byte-identical to the golden fixtures (manifest
     )
     expect(copy.equals(golden), `harness copy of ${name} is byte-identical`).toBe(true)
   }
-})
-
-test('engine-duckdb boots lazily in a worker and query() returns the first Arrow batch', async ({
-  page,
-}) => {
-  await page.goto(HARNESS_URL)
-
-  // Laziness: loading the page must not boot the engine.
-  await expect(page.getByTestId('engine-status')).toHaveText('idle')
-
-  await page.getByRole('button', { name: 'Boot engine and run SELECT 42 AS answer' }).click()
-
-  // The real DuckDB engine answered; the result was reconstituted on the main
-  // thread as an Arrow table and read back through the Arrow API.
-  await expect(page.getByTestId('engine-status')).toHaveText('ready')
-  await expect(page.getByTestId('duckdb-version')).toContainText(/v\d+\.\d+/)
-  await expect(page.getByTestId('arrow-schema')).toHaveText('answer:Int32')
-  await expect(page.getByTestId('arrow-num-rows')).toHaveText('1')
-  await expect(page.getByTestId('arrow-value')).toHaveText('42')
-  await expect(page.getByTestId('query-has-more')).toHaveText('false')
 })
 
 test('multi-batch result reports hasMore and the engine stays usable after the tail is cancelled', async ({
@@ -122,24 +103,6 @@ test('opens a staged fixture, serves its DESCRIBE schema and Arrow-backed row wi
   await expect(page.getByTestId('range-middle-has-more')).toHaveText('false')
 })
 
-test('schema() passes nested DuckDB type strings through unchanged', async ({ page }) => {
-  await page.goto(HARNESS_URL)
-
-  await page.getByRole('button', { name: 'Open nested fixture via engine' }).click()
-  await expect(page.getByTestId('engine-status')).toHaveText('ready')
-  await expect(page.getByTestId('open-status-nested')).toHaveText('opened', { timeout: 20_000 })
-  await expect(page.getByTestId('open-table-id-nested')).toHaveText('t1')
-
-  // The nested column arrives as its full SQL type string — exactly what
-  // DuckDB's DESCRIBE reports (m1-6 renders these in the schema tree).
-  await page.getByRole('button', { name: 'Read schema of opened nested fixture' }).click()
-  await expect(page.getByTestId('schema-nested')).toHaveText(
-    'id:BIGINT, payload:STRUCT("name" VARCHAR, geo STRUCT(lat DECIMAL(21,1), lon DECIMAL(21,1)), ' +
-      'tags VARCHAR[], scores STRUCT(q1 DOUBLE, q2 INTEGER))',
-  )
-  await expect(page.getByTestId('schema-count-nested')).toHaveText('2')
-})
-
 test('a failed query rejects with the engine error and the engine stays reusable', async ({
   page,
 }) => {
@@ -172,34 +135,26 @@ test('a failed query rejects with the engine error and the engine stays reusable
   await expect(page.getByTestId('engine-status')).toHaveText('ready')
 })
 
-// C04: every dispose() caller awaits the same real-engine teardown. The
-// pre-C04 client short-circuited a second dispose() on the terminal status, so
-// it resolved while the graceful handshake and the worker termination were
-// still in flight — visible here as a settlement order that starts with the
-// second caller.
+// C04: every dispose() caller awaits the same real-worker engine teardown.
+// Ordering/idempotence details are unit-owned (`client.test.ts`); the unique
+// browser-only claim is that the real worker handshake settles both callers
+// before reporting `disposed` (the pre-C04 client resolved the second caller
+// while teardown was still in flight).
 test('every dispose() caller awaits the same real-engine teardown (C04)', async ({ page }) => {
   await page.goto(HARNESS_URL)
   await page.getByRole('button', { name: 'Dispose twice concurrently' }).click()
   const element = page.getByTestId('dispose-twice-result')
   await expect(element).not.toHaveText('not run', { timeout: 60_000 })
   const facts = JSON.parse((await element.textContent())!) as {
-    booted?: boolean
-    firstQueryValue?: string
+    fatal?: string
     settlementOrder?: string[]
     bothSettled?: boolean
     statusAfter?: string
-    postDisposeRejected?: boolean
-    repeatedDisposeResolved?: boolean
-    fatal?: string
   }
 
   expect(facts.fatal).toBeUndefined()
-  expect(facts.booted).toBe(true)
-  expect(facts.firstQueryValue).toBe('7')
   expect(facts.bothSettled).toBe(true)
   // The first dispose() settles first: the second awaited the same teardown.
   expect(facts.settlementOrder).toEqual(['first', 'second'])
   expect(facts.statusAfter).toBe('disposed')
-  expect(facts.postDisposeRejected).toBe(true)
-  expect(facts.repeatedDisposeResolved).toBe(true)
 })

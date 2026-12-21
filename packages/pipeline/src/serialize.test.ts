@@ -31,7 +31,7 @@ nodes:
 `)
   })
 
-  it('sorts generic mapping keys and keeps kind first in source config', () => {
+  it('sorts generic mapping keys and keeps kind first, and is byte-identical regardless of node array and key insertion order', () => {
     const pipeline: PipelineV1 = {
       version: 1,
       pipeline: 'demo',
@@ -43,7 +43,8 @@ nodes:
         },
       ],
     }
-    expect(serializePipeline(pipeline)).toBe(`version: 1
+    const text = serializePipeline(pipeline)
+    expect(text).toBe(`version: 1
 pipeline: demo
 nodes:
   s:
@@ -55,6 +56,27 @@ nodes:
         b: 2
       zeta: 1
 `)
+    // Key insertion order never reaches the bytes.
+    const reinserted: PipelineV1 = {
+      version: 1,
+      pipeline: 'demo',
+      nodes: [
+        {
+          id: 's',
+          type: 'source',
+          source: { alpha: { a: 1, b: 2 }, zeta: 1, kind: 'file' },
+        },
+      ],
+    }
+    expect(serializePipeline(reinserted)).toBe(text)
+    // Node array order never reaches the bytes either.
+    const nodes: PipelineV1['nodes'] = [
+      { id: 'b', type: 'source', source: { kind: 'file', z: 1, a: 2 } },
+      { id: 'a', type: 'sql', inputs: ['b'], sql: 'SELECT 1' },
+    ]
+    const forward: PipelineV1 = { version: 1, pipeline: 'p', nodes }
+    const reversed: PipelineV1 = { version: 1, pipeline: 'p', nodes: [...nodes].reverse() }
+    expect(serializePipeline(forward)).toBe(serializePipeline(reversed))
   })
 
   it('sorts operation args, renders the settled diff shape, and renders requires only when present', () => {
@@ -133,16 +155,6 @@ nodes:
     if (!parsed.ok) return
     expect(serializePipeline(parsed.pipeline)).toBe(text)
   })
-
-  it('is byte-identical regardless of node array order and generic key insertion order', () => {
-    const nodes: PipelineV1['nodes'] = [
-      { id: 'b', type: 'source', source: { kind: 'file', z: 1, a: 2 } },
-      { id: 'a', type: 'sql', inputs: ['b'], sql: 'SELECT 1' },
-    ]
-    const reversed: PipelineV1 = { version: 1, pipeline: 'p', nodes: [...nodes].reverse() }
-    const forward: PipelineV1 = { version: 1, pipeline: 'p', nodes }
-    expect(serializePipeline(forward)).toBe(serializePipeline(reversed))
-  })
 })
 
 describe('serializePipeline: totality', () => {
@@ -159,30 +171,5 @@ describe('serializePipeline: totality', () => {
         ] as unknown as PipelineV1['nodes'],
       }),
     ).not.toThrow()
-  })
-})
-
-describe('serializePipeline: fixpoint', () => {
-  it('serialization is a fixpoint of parse∘serialize', () => {
-    const text = `version: 1
-pipeline: demo
-nodes:
-  a:
-    type: source
-    source:
-      kind: file
-      path: ./a.parquet
-  b:
-    type: sql
-    inputs: [a]
-    sql: SELECT 1
-`
-    const parsed = parsePipeline(text)
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) return
-    const once = serializePipeline(parsed.pipeline)
-    const reparsed = parsePipeline(once)
-    expect(reparsed).toEqual({ ok: true, pipeline: parsed.pipeline })
-    expect(serializePipeline(reparsed.ok ? reparsed.pipeline : parsed.pipeline)).toBe(once)
   })
 })

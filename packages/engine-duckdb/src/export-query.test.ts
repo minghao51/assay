@@ -67,32 +67,33 @@ function guardedAliasLiteral(name: string): string {
 /** The documented trigger forms for the CSV header guard (one name each). */
 const HOSTILE_NAMES = ['=SUM(A2:A3)', '+x', '-x', '@x', 'tab\there', 'lf\nhere', 'cr\rhere']
 
-describe('PARQUET_COPY_OPTIONS — one canonical owner (D04b)', () => {
-  it('pins the ADR 0038 parquet options and is the token the parquet COPY emits', () => {
-    expect(PARQUET_COPY_OPTIONS).toBe('FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880')
-    const sql = composeOverlayExportSql(compositionFor(), 'parquet', 'assay-export-1')
-    expect(sql).toContain(`) TO 'assay-export-1' (${PARQUET_COPY_OPTIONS})`)
-  })
-})
-
 describe('composeOverlayExportSql — COPY wraps the shared export SELECT', () => {
-  it('composes `COPY (<export SELECT>) TO <literal> (<options>)` for every copyable format', () => {
-    const composition = compositionFor()
-    const options: Record<Exclude<EngineExportFormat, 'arrow'>, string> = {
-      parquet: PARQUET_COPY_OPTIONS,
-      csv: "FORMAT CSV, HEADER true, DELIMITER ',', QUOTE '\"', ESCAPE '\"'",
-      jsonl: 'FORMAT JSON, ARRAY false',
-      json: 'FORMAT JSON, ARRAY true',
-    }
-    for (const [format, optionToken] of Object.entries(options)) {
-      const exportFormat = format as Exclude<EngineExportFormat, 'arrow'>
+  // The pinned option tokens have ONE canonical owner: the `parquet` row is
+  // both the ADR 0038 literal and the token the parquet COPY emits.
+  const COPY_FORMAT_CASES: ReadonlyArray<readonly [Exclude<EngineExportFormat, 'arrow'>, string]> =
+    [
+      ['parquet', PARQUET_COPY_OPTIONS],
+      ['csv', "FORMAT CSV, HEADER true, DELIMITER ',', QUOTE '\"', ESCAPE '\"'"],
+      ['jsonl', 'FORMAT JSON, ARRAY false'],
+      ['json', 'FORMAT JSON, ARRAY true'],
+    ]
+  it.each(COPY_FORMAT_CASES)(
+    'composes `COPY (<export SELECT>) TO <literal> (<options>)` for the %s format',
+    (format, optionToken) => {
+      const composition = compositionFor()
       const destination = `assay-export-${format}`
-      expect(composeOverlayExportSql(composition, exportFormat, destination)).toBe(
-        `COPY (${composeOverlayExportSelectSql(composition, exportFormat)}) ` +
+      expect(composeOverlayExportSql(composition, format, destination)).toBe(
+        `COPY (${composeOverlayExportSelectSql(composition, format)}) ` +
           `TO '${destination}' (${optionToken})`,
       )
-    }
-  })
+      if (format === 'parquet') {
+        // The ADR 0038 literal is ONE canonical owner, never a second copy.
+        expect(PARQUET_COPY_OPTIONS).toBe('FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880')
+        const sql = composeOverlayExportSql(composition, 'parquet', 'assay-export-1')
+        expect(sql).toContain(`) TO 'assay-export-1' (${PARQUET_COPY_OPTIONS})`)
+      }
+    },
+  )
 
   it('keeps arrow out of the COPY path (streamed Arrow IPC instead)', () => {
     expect(composeOverlayExportSql(compositionFor(), 'arrow', 'assay-export-arrow')).toBeNull()

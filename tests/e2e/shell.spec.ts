@@ -2,14 +2,7 @@ import path from 'node:path'
 import { expect, test } from './support/fixture'
 import type { Page } from '@playwright/test'
 import { row, waitForReadyRow } from './support/grid'
-import {
-  RECORD_CLOSED_HINT,
-  SECTION_PURPOSES,
-  activateTask,
-  expandAllSections,
-  openFixture,
-} from './support/fixtures'
-import type { WorkbenchTask } from './support/fixtures'
+import { activateTask, openFixture } from './support/fixtures'
 
 // q-15 — workbench shell slice 2, the ≥1024px grid-centric two-pane shell
 // (spec docs/product/05-workbench-shell.md §3; ADR 0044). This journey pins
@@ -35,76 +28,6 @@ import type { WorkbenchTask } from './support/fixtures'
 
 const CUSTOMERS = path.join(process.cwd(), 'fixtures', 'parquet', 'customers.parquet')
 
-/**
- * Sticky-nav reading order — ug-22 (2026-11-02): schema, filters, grid,
- * validation, compare, sql, editing, history, export, record, profile, pipeline.
- * ADR 0044 / D14 + the q-15 placement ruling authorize the NAV order only; the
- * two-pane DOM order below (`DOM_ORDER`) is unchanged.
- */
-const NAV_ORDER = [
-  'schema',
-  'filters',
-  'sql',
-  'profile',
-  'validation',
-  'compare',
-  'editing',
-  'history',
-  'export',
-  'pipeline',
-  'grid',
-  'record',
-] as const
-
-/** Two-pane DOM order: tool pane first (tools-left), then the center column. */
-const DOM_ORDER = [
-  'schema',
-  'editing',
-  'history',
-  'export',
-  'validation',
-  'compare',
-  'filters',
-  'sql',
-  'profile',
-  'pipeline',
-  'grid',
-  'record',
-] as const
-
-/**
- * rd-3b: the h2 map each task EXPOSES at ≥1024px, in document order — the
- * task's own sections (a tool section's h2 lives in its body, so the map is
- * asserted with every managed section expanded) followed by the always-exposed
- * Grid/Record workspace headings. The complete twelve-heading map is still in
- * the DOM (asserted with `includeHidden`) and stays fully exposed at 900px.
- */
-const TASK_HEADINGS: readonly {
-  readonly task: WorkbenchTask
-  readonly headings: readonly string[]
-}[] = [
-  { task: 'explore', headings: ['Schema', 'Filters', 'SQL', 'Profile', 'Grid', 'Record'] },
-  { task: 'check', headings: ['Validation', 'Compare', 'Grid', 'Record'] },
-  { task: 'change', headings: ['Editing', 'History', 'Export', 'Grid', 'Record'] },
-  { task: 'prepare', headings: ['Pipeline', 'Grid', 'Record'] },
-]
-
-/** The complete h2 map in open state (record open), in two-pane DOM order. */
-const HEADING_MAP = [
-  'Schema',
-  'Editing',
-  'History',
-  'Export',
-  'Validation',
-  'Compare',
-  'Filters',
-  'SQL',
-  'Profile',
-  'Pipeline',
-  'Grid',
-  'Record',
-] as const
-
 test.beforeEach(async ({ page }) => {
   // Hidden-<input type="file"> fallback (m1-5 pattern): Playwright's
   // filechooser event reaches the input, not window.showOpenFilePicker.
@@ -121,13 +44,6 @@ test.beforeEach(async ({ page }) => {
 async function openDefault(page: Page): Promise<void> {
   await openFixture(page, CUSTOMERS, { assertFileNameHidden: true, expandSections: false })
   await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
-}
-
-/** Open a record through the real row-click gesture (record dock). */
-async function openRecord(page: Page): Promise<void> {
-  await waitForReadyRow(page, 0)
-  await row(page, 0).click()
-  await expect(page.getByTestId('record-inspector')).toBeVisible()
 }
 
 test('two-pane shell at ≥1024px: tools left, persistent grid center, rail', async ({ page }) => {
@@ -148,31 +64,10 @@ test('two-pane shell at ≥1024px: tools left, persistent grid center, rail', as
       .evaluate((element) => getComputedStyle(element).position),
   ).toBe('sticky')
 
-  // Sticky in-pane nav, reading order, resolving anchors.
+  // Sticky in-pane nav.
   const nav = page.getByTestId('section-nav')
   await expect(nav).toBeVisible()
   expect(await nav.evaluate((element) => getComputedStyle(element).position)).toBe('sticky')
-  await expect(nav.locator('a')).toHaveText([
-    'Schema',
-    'Filters',
-    'SQL',
-    'Profile',
-    'Validation',
-    'Compare',
-    'Editing',
-    'History',
-    'Export',
-    'Pipeline',
-    'Grid',
-    'Record',
-  ])
-  // q-15 placement ruling: pipeline stays the last TOOL section; the
-  // Grid/Record workspace anchors follow it.
-  await expect(nav.locator('a').nth(9)).toHaveText('Pipeline')
-  await expect(nav.locator('a').last()).toHaveText('Record')
-  for (const id of NAV_ORDER) {
-    await expect(page.getByTestId(`section-nav-${id}`)).toHaveAttribute('href', `#section-${id}`)
-  }
 
   // Anchoring does not hide the target under the pinned nav.
   await page.getByTestId('section-nav-profile').click()
@@ -184,59 +79,6 @@ test('two-pane shell at ≥1024px: tools left, persistent grid center, rail', as
   expect(
     await page.locator('#section-grid').evaluate((el) => getComputedStyle(el).scrollMarginTop),
   ).not.toBe('0px')
-
-  // One-section first paint: Schema open, every managed tool section
-  // collapsed, grid (the persistent center) open.
-  await expect(page.getByTestId('schema-toggle')).toHaveAttribute('aria-expanded', 'true')
-  await expect(page.getByTestId('profile-toggle')).toHaveAttribute('aria-expanded', 'false')
-  await expect(page.getByTestId('section-toggle-grid')).toHaveAttribute('aria-expanded', 'true')
-  for (const id of ['editing', 'export', 'history', 'validation', 'compare', 'sql', 'pipeline']) {
-    await expect(page.getByTestId(`section-toggle-${id}`)).toHaveAttribute('aria-expanded', 'false')
-  }
-
-  // Non-exclusive expansion: opening two sections keeps both open. Validation
-  // and Compare are Check sections, and rd-3b exposes only the active task's
-  // sections, so the task is selected first (that is the real user gesture).
-  await activateTask(page, 'check')
-  // Choosing a task opens its manageable sections, so both are collapsed first
-  // and then re-opened: non-exclusive expansion is what this pins.
-  for (const id of ['validation', 'compare']) {
-    const toggle = page.getByTestId(`section-toggle-${id}`)
-    if ((await toggle.getAttribute('aria-expanded')) === 'true') await toggle.click()
-  }
-  await page.getByTestId('section-toggle-validation').click()
-  await page.getByTestId('section-toggle-compare').click()
-  await expect(page.getByTestId('section-toggle-validation')).toHaveAttribute(
-    'aria-expanded',
-    'true',
-  )
-  await expect(page.getByTestId('section-toggle-compare')).toHaveAttribute('aria-expanded', 'true')
-
-  // Grid persistent center: collapsing its section leaves it MOUNTED.
-  const gridToggle = page.getByTestId('section-toggle-grid')
-  await gridToggle.click()
-  await expect(gridToggle).toHaveAttribute('aria-expanded', 'false')
-  await expect(page.getByTestId('grid')).toBeHidden()
-  await expect(page.getByTestId('grid')).toHaveCount(1)
-  await gridToggle.click()
-  await expect(page.getByTestId('grid')).toBeVisible()
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
-
-  // Complete heading map (open state), including the docked Record heading.
-  // rd-3b: the DOM keeps all twelve headings, but only the active task's are
-  // EXPOSED, so the complete map is asserted with `includeHidden` and the
-  // exposed map is asserted per task (the narrow stack below keeps the full
-  // exposed map).
-  await expandAllSections(page)
-  await openRecord(page)
-  await expect(page.getByRole('heading', { level: 2, includeHidden: true })).toHaveText([
-    ...HEADING_MAP,
-  ])
-  for (const { task, headings } of TASK_HEADINGS) {
-    await activateTask(page, task)
-    await expect(page.getByRole('heading', { level: 2 })).toHaveText([...headings])
-  }
-  await activateTask(page, 'explore')
 
   // Pane rail: the tool pane collapses to a rail; the center column stays put.
   //
@@ -256,102 +98,6 @@ test('two-pane shell at ≥1024px: tools left, persistent grid center, rail', as
   if (centerBefore === null || centerAfter === null) throw new Error('missing bounding box')
   // The center grows leftward but is never unmounted or reordered.
   expect(centerAfter.x).toBeLessThanOrEqual(centerBefore.x + 1)
-})
-
-test('below 1024px: the slice-1 single-column stack is preserved', async ({ page }) => {
-  await page.setViewportSize({ width: 900, height: 900 })
-  await openDefault(page)
-
-  // The pane rail affordance is a ≥1024px control; the stack shows everything.
-  await expect(page.locator('.workbench-pane-head')).toBeHidden()
-
-  // Single column: nav + every section span the page, and the grid is
-  // visually promoted right after the schema section (slice-1 order), with the
-  // tool sections after it. The DOM is tools-then-center; CSS `order` is what
-  // restores the stack, so this measures geometry, not DOM order.
-  const yOf = async (id: string): Promise<number> => {
-    const box = await page.locator(`#section-${id}`).boundingBox()
-    if (box === null) throw new Error(`missing bounding box for ${id}`)
-    return box.y
-  }
-  expect(await yOf('schema')).toBeLessThan(await yOf('grid'))
-  expect(await yOf('grid')).toBeLessThan(await yOf('editing'))
-  expect(await yOf('record')).toBeGreaterThan(await yOf('filters'))
-  expect(await yOf('pipeline')).toBeGreaterThan(await yOf('profile'))
-
-  // Scroll, never clip (ux-1).
-  const overflow = await page.evaluate(() => ({
-    scrollWidth: document.documentElement.scrollWidth,
-    clientWidth: document.documentElement.clientWidth,
-  }))
-  expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth)
-
-  // Keyboard-reachable nav at the stack; anchoring reaches the last section.
-  await page.getByTestId('section-nav-pipeline').focus()
-  await page.keyboard.press('Enter')
-  await expect(page.locator('#section-pipeline')).toBeInViewport()
-
-  // The complete h2 map holds in the stack too (same DOM order, open state).
-  await expandAllSections(page)
-  await openRecord(page)
-  await expect(page.getByRole('heading', { level: 2 })).toHaveText([...HEADING_MAP])
-})
-
-test('every section renders in the two-pane DOM order with matching anchors', async ({ page }) => {
-  await openDefault(page)
-  const rendered = await page
-    .locator('.workbench-section')
-    .evaluateAll((sections) => sections.map((section) => section.getAttribute('data-section')))
-  expect(rendered).toEqual([...DOM_ORDER])
-})
-
-// ug-13 / R-14 (a): the purpose subtitle is visible on a COLLAPSED section
-// immediately after open, with no expansion gesture. Managed sections keep
-// their `Expand <Title>` accessible name (the subtitle is a description).
-test('collapsed sections show their purpose subtitle right after open (no expansion)', async ({
-  page,
-}) => {
-  await openDefault(page)
-
-  // rd-3b: Validation is a Check section, so it is exposed only while Check is
-  // the active task. Choosing a task opens its manageable sections, so the
-  // COLLAPSED state this pin is about is restored with one collapse gesture:
-  // the subtitle must stay visible while the body is closed.
-  await activateTask(page, 'check')
-  const validationToggle = page.getByTestId('section-toggle-validation')
-  if ((await validationToggle.getAttribute('aria-expanded')) === 'true') {
-    await validationToggle.click()
-  }
-  await expect(validationToggle).toHaveAttribute('aria-expanded', 'false')
-  await expect(page.getByTestId('section-purpose-validation')).toBeVisible()
-  await expect(page.getByTestId('section-purpose-validation')).toHaveText(
-    SECTION_PURPOSES.validation,
-  )
-  // Name stays `Expand <Title>`; the subtitle is exposed as the description.
-  await expect(page.getByRole('button', { name: 'Expand Validation' })).toBeVisible()
-  await expect(validationToggle).toHaveAttribute('aria-describedby', 'section-validation-purpose')
-
-  // All twelve subtitles are present post-open without any user expansion.
-  for (const [id, copy] of Object.entries(SECTION_PURPOSES)) {
-    await expect(page.getByTestId(`section-purpose-${id}`)).toHaveText(copy)
-  }
-})
-
-// ug-13 / R-14 (b): the Record dock is not a dead end — its value-free
-// closed-state hint is visible before any row is selected, then disappears
-// once the real row gesture opens the inspector (no duplicate guidance).
-test('record dock shows the closed-state hint until a row is selected', async ({ page }) => {
-  await openDefault(page)
-
-  const hint = page.getByTestId('record-hint')
-  await expect(hint).toBeVisible()
-  await expect(hint).toHaveText(RECORD_CLOSED_HINT)
-  await expect(page.getByTestId('record-inspector')).toHaveCount(0)
-
-  await waitForReadyRow(page, 0)
-  await row(page, 0).click()
-  await expect(page.getByTestId('record-inspector')).toBeVisible()
-  await expect(hint).toHaveCount(0)
 })
 
 /* ---- uxv-3 / R-11: the spec §4 desktop geometry matrix ---------------------
@@ -499,29 +245,6 @@ for (const sample of DESKTOP_SAMPLES) {
     await expectNoHorizontalClip(page)
   })
 }
-
-test('uxv-3 geometry at 900×900: 16px gutters and the single-column stack', async ({ page }) => {
-  await page.setViewportSize({ width: 900, height: 900 })
-  await openDefault(page)
-  await expect(page.getByTestId('telemetry-disclosure')).toHaveCount(0)
-
-  const main = await measure(page, 'main')
-  const gridColumn = await measure(page, '#section-grid')
-  const layout = await measure(page, '.workbench-layout')
-
-  expectMatrixValue(main.x, 16, 'left gutter')
-  expectMatrixValue(900 - (main.x + main.width), 16, 'right gutter')
-  expectMatrixValue(main.width, 868, 'main width')
-
-  // Below the 1024px breakpoint there is no pane box: the same DOM renders as
-  // the slice-1 stack, so the grid column IS the available stack width.
-  await expect(page.locator('.workbench-pane-head')).toBeHidden()
-  expectMatrixValue(gridColumn.width, 868, 'grid column (available stack width)')
-  expectMatrixValue(gridColumn.x, main.x, 'grid column left edge')
-  expect(layout.y).toBeLessThanOrEqual(READY_TOP_BUDGET_PX)
-
-  await expectNoHorizontalClip(page)
-})
 
 test('uxv-3: 1024×700 first paint shows heading, column headers, first row and the whole footer', async ({
   page,

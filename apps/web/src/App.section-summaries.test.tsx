@@ -371,17 +371,15 @@ async function validate(): Promise<void> {
 }
 
 describe('ug-17 — no summary at zero (App)', () => {
-  it('renders no summary element after open and keeps the twelve purpose descriptions intact', async () => {
+  it('renders no summary element after open, for any section', async () => {
     await open()
 
     // Nothing staged/run: no summary anywhere (count 0 is never rendered).
+    // The R-14 purpose descriptions and accessible names of these toggles are
+    // owned by `App.section-purposes.test.tsx` — not re-asserted here.
     expect(document.querySelectorAll('[data-testid^="section-summary-"]')).toHaveLength(0)
     for (const id of ['validation', 'compare', 'history']) {
       expect(screen.queryByTestId(`section-summary-${id}`)).toBeNull()
-      const toggle = screen.getByTestId(`section-toggle-${id}`)
-      // R-14 description unchanged while no summary exists.
-      expect(toggle.getAttribute('aria-describedby')).toBe(`section-${id}-purpose`)
-      expect(toggle.getAttribute('aria-label')).toBe(`Expand ${SECTION_TITLE[id]!}`)
     }
     // Inner-disclosure sections never carry a shell summary (Filters owns its
     // own `Filters · N active` idiom — not duplicated here).
@@ -390,12 +388,6 @@ describe('ug-17 — no summary at zero (App)', () => {
     }
   })
 })
-
-const SECTION_TITLE: Readonly<Record<string, string>> = {
-  validation: 'Validation',
-  compare: 'Compare',
-  history: 'History',
-}
 
 describe('ug-17 — history pending summary (App)', () => {
   it('renders inside the collapsed History toggle, joins aria-describedby, and disappears at 0 after undo', async () => {

@@ -41,8 +41,6 @@ const COL_TS = 0
 const COL_TS_NS = 1
 const COL_LABEL = 2
 
-/** Natural fixture order (base path): label per row index. */
-const NATURAL_LABELS = ['finite-late', 'infinity', '-infinity', 'finite-early']
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
     try {
@@ -65,7 +63,7 @@ async function openInfinityFixture(page: Page): Promise<void> {
   await expect(page.getByTestId('grid-total-rows')).toHaveText('4')
 }
 
-test('±infinity sentinels render as text on the base path; finite controls stay byte-identical', async ({
+test('DuckDB-WASM delivers ±infinity int64 sentinels without throwing, and the overlay + ns paths agree', async ({
   page,
 }) => {
   await openInfinityFixture(page)
@@ -79,79 +77,42 @@ test('±infinity sentinels render as text on the base path; finite controls stay
     page.locator('[data-testid="grid-header-cell"][data-col-name="ts_ns"]'),
   ).toHaveAttribute('data-col-type', 'TIMESTAMP_NS')
 
-  // Row 0 — finite µs timestamps (negative control): ISO-like text at the
-  // delivered precision, never mislabelled as infinity even though the raw
-  // values sit in the same int64 neighbourhood as the sentinels.
+  // The real engine delivers the int64 extremes that used to throw
+  // (`bigIntToNumber`'s safety check) and throw away the whole delivered
+  // window. With the guard, the window renders: sentinels as DuckDB's own
+  // text, finite controls byte-identical, TIMESTAMP_NS on the raw path.
   await waitForReadyRow(page, 0)
   await expect(cell(page, 0, COL_TS)).toHaveText('2400-01-01T00:00:00Z')
   await expect(cell(page, 0, COL_TS_NS)).toHaveText(/^9223200000123\.\d+$/)
 
-  // Row 1 — TIMESTAMP 'infinity': DuckDB's own sentinel text, and the whole
-  // window still renders (before the guard this row threw away the page).
   await waitForReadyRow(page, 1)
   await expect(cell(page, 1, COL_TS)).toHaveText('infinity')
-  // Row 2 — TIMESTAMP '-infinity': same, with the exact signed text.
+  // TIMESTAMP_NS stays raw even for the infinity payload: the lossy ms fold
+  // of the int64 extreme, never the sentinel text.
+  await expect(cell(page, 1, COL_TS_NS)).toHaveText('9223372036854.775')
+
   await waitForReadyRow(page, 2)
   await expect(cell(page, 2, COL_TS)).toHaveText('-infinity')
 
-  // Row 3 — a finite µs instant with a fraction: byte-identical to the
-  // pre-guard rendering (WF-01 delivered-precision rule).
   await waitForReadyRow(page, 3)
   await expect(cell(page, 3, COL_TS)).toHaveText('2024-02-29T13:45:12.123456Z')
 
-  // The labels anchor the row order on the base path (natural order).
-  for (const [index, label] of NATURAL_LABELS.entries()) {
-    await expect(cell(page, index, COL_LABEL)).toHaveText(label)
-  }
-})
-
-test('the sorted overlay window renders the same sentinels (projectOverlayPage)', async ({
-  page,
-}) => {
-  await openInfinityFixture(page)
-
-  // Sorting forces the composed overlay path: every cell below is projected
-  // through `projectOverlayPage` (with the engine's `assay_row_id` column
-  // stripped into the key channel), not the base fast path.
+  // The sorted overlay path (`projectOverlayPage`) renders the same sentinels
+  // and finite controls, and keeps TIMESTAMP_NS raw for every row.
   await page.locator('[data-testid="grid-sort-toggle"][data-col-name="label"]').click()
   await expect(
     page.locator('[data-testid="grid-sort-toggle"][data-col-name="label"]'),
   ).toHaveAttribute('data-sort', 'asc')
 
-  // String order: '-infinity' < 'finite-early' < 'finite-late' < 'infinity'.
   const sorted = ['-infinity', 'finite-early', 'finite-late', 'infinity']
   for (const [index, label] of sorted.entries()) {
     await waitForReadyRow(page, index)
     await expect(cell(page, index, COL_LABEL)).toHaveText(label)
   }
-
-  // Both sentinels survive the composed path with their exact text…
   await expect(cell(page, 0, COL_TS)).toHaveText('-infinity')
   await expect(cell(page, 3, COL_TS)).toHaveText('infinity')
-  // …and the finite controls keep the byte-identical ISO-like rendering.
   await expect(cell(page, 1, COL_TS)).toHaveText('2024-02-29T13:45:12.123456Z')
   await expect(cell(page, 2, COL_TS)).toHaveText('2400-01-01T00:00:00Z')
-})
-
-test('TIMESTAMP_NS stays raw for every row — including an infinity payload', async ({ page }) => {
-  await openInfinityFixture(page)
-  await waitForReadyRow(page, 0)
-
-  // An ns column has no display family (WF-01): every cell keeps the raw
-  // delivered number. The ns SENTINEL row proves it does not throw and is
-  // not diverted to the sentinel text — the lossy ms fold (9223372036854.775)
-  // is exactly what the plain accessor returns for the ns int64 extreme.
-  await expect(cell(page, 1, COL_TS_NS)).toHaveText('9223372036854.775')
-  await expect(cell(page, 1, COL_TS_NS)).not.toContainText('infinity')
-
-  // Finite ns cells equally stay raw, pre-1970 negative values included.
-  await expect(cell(page, 0, COL_TS_NS)).toHaveText(/^9223200000123\.\d+$/)
-  await expect(cell(page, 2, COL_TS_NS)).toHaveText(/^-0\.0+\d+$/)
-  await expect(cell(page, 3, COL_TS_NS)).toHaveText(/^1709214312123\.\d+$/)
-
-  // The ns column is never mislabelled on the overlay path either.
-  await page.locator('[data-testid="grid-sort-toggle"][data-col-name="label"]').click()
-  await waitForReadyRow(page, 0)
   for (const index of [0, 1, 2, 3]) {
     await expect(cell(page, index, COL_TS_NS)).not.toContainText('infinity')
     await expect(cell(page, index, COL_TS_NS)).not.toContainText('T')

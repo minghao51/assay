@@ -17,9 +17,8 @@
  *    message's blob URLs (pin 3), parks — without hanging or booting — if a
  *    request races ahead of the assets message (pin 4), swallows repeated
  *    assets messages instead of double-booting (pin 5), and a static-mode core
- *    forwards every message to the executor untouched (pin 6 — a stray
- *    `engine/assets` there is an unknown no-requestId envelope, which the
- *    protocol ignores silently).
+ *    boots only from its configured static URLs (pin 6 — a stray
+ *    `engine/assets` there cannot rebind the boot or produce a post).
  *
  * DuckDB-WASM is mocked: the core must only ever call
  * `new Worker(duckdbWorkerUrl)` + `instantiate(duckdbWasmUrl)` with the URLs
@@ -191,62 +190,80 @@ describe('default client boot (no injected seam on the web path)', () => {
 
 // ---- 2. The injection logic (the webview host's contract) -----------------
 
+/** Sentinel row step: flush and assert nothing booted or posted yet. */
+const PARKED = Symbol('parked')
+
+interface InjectedBootCase {
+  readonly name: string
+  readonly script: readonly unknown[]
+  readonly glueUrl: string
+  readonly wasmUrl: string
+  readonly requestId: number
+}
+
+const injectedBootCases: readonly InjectedBootCase[] = [
+  {
+    name: 'boots DuckDB from the engine/assets blob URLs and replies engine/ready',
+    script: [
+      assetsMessage('blob:https://host/glue', 'blob:https://host/wasm'),
+      { type: 'engine/init', requestId: 7 },
+    ],
+    glueUrl: 'blob:https://host/glue',
+    wasmUrl: 'blob:https://host/wasm',
+    requestId: 7,
+  },
+  {
+    name: 'parks a request that races ahead of the assets message, then boots once it arrives',
+    script: [
+      // Init first — the host is expected to post assets first, so this order
+      // must degrade to a wait, never to a hang or a boot from empty URLs.
+      { type: 'engine/init', requestId: 1 },
+      PARKED,
+      assetsMessage('blob:late/glue', 'blob:late/wasm'),
+    ],
+    glueUrl: 'blob:late/glue',
+    wasmUrl: 'blob:late/wasm',
+    requestId: 1,
+  },
+  {
+    name: 'swallows repeated engine/assets messages (the seam resolves exactly once)',
+    script: [
+      assetsMessage('blob:first/glue', 'blob:first/wasm'),
+      assetsMessage('blob:second/glue', 'blob:second/wasm'),
+      { type: 'engine/init', requestId: 3 },
+    ],
+    glueUrl: 'blob:first/glue',
+    wasmUrl: 'blob:first/wasm',
+    requestId: 3,
+  },
+]
+
 describe('startEngineWorkerCore({ source: "injected" })', () => {
-  it('boots DuckDB from the engine/assets blob URLs and replies engine/ready', async () => {
+  it.each(injectedBootCases)('$name', async ({ script, glueUrl, wasmUrl, requestId }) => {
     const scope = new FakeScope()
     startEngineWorkerCore({ source: 'injected' }, scope)
 
-    scope.dispatch(assetsMessage('blob:https://host/glue', 'blob:https://host/wasm'))
-    scope.dispatch({ type: 'engine/init', requestId: 7 })
+    for (const step of script) {
+      if (step === PARKED) {
+        await flush()
+        expect(FakeGlueWorker.urls).toEqual([])
+        expect(scope.posted).toEqual([])
+      } else {
+        scope.dispatch(step)
+      }
+    }
     await flush()
 
-    expect(FakeGlueWorker.urls).toEqual(['blob:https://host/glue'])
-    expect(duckdbMock.instantiateUrls).toEqual(['blob:https://host/wasm'])
+    expect(FakeGlueWorker.urls).toEqual([glueUrl])
+    expect(duckdbMock.instantiateUrls).toEqual([wasmUrl])
     expect(scope.posted).toEqual([
-      { type: 'engine/ready', requestId: 7, duckdbVersion: duckdbMock.version },
-    ])
-  })
-
-  it('parks a request that races ahead of the assets message, then boots once it arrives', async () => {
-    const scope = new FakeScope()
-    startEngineWorkerCore({ source: 'injected' }, scope)
-
-    // Init first — the host is expected to post assets first, so this order
-    // must degrade to a wait, never to a hang or a boot from empty URLs.
-    scope.dispatch({ type: 'engine/init', requestId: 1 })
-    await flush()
-    expect(FakeGlueWorker.urls).toEqual([])
-    expect(scope.posted).toEqual([])
-
-    scope.dispatch(assetsMessage('blob:late/glue', 'blob:late/wasm'))
-    await flush()
-
-    expect(FakeGlueWorker.urls).toEqual(['blob:late/glue'])
-    expect(duckdbMock.instantiateUrls).toEqual(['blob:late/wasm'])
-    expect(scope.posted).toEqual([
-      { type: 'engine/ready', requestId: 1, duckdbVersion: duckdbMock.version },
-    ])
-  })
-
-  it('swallows repeated engine/assets messages (the seam resolves exactly once)', async () => {
-    const scope = new FakeScope()
-    startEngineWorkerCore({ source: 'injected' }, scope)
-
-    scope.dispatch(assetsMessage('blob:first/glue', 'blob:first/wasm'))
-    scope.dispatch(assetsMessage('blob:second/glue', 'blob:second/wasm'))
-    scope.dispatch({ type: 'engine/init', requestId: 3 })
-    await flush()
-
-    expect(FakeGlueWorker.urls).toEqual(['blob:first/glue'])
-    expect(duckdbMock.instantiateUrls).toEqual(['blob:first/wasm'])
-    expect(scope.posted).toEqual([
-      { type: 'engine/ready', requestId: 3, duckdbVersion: duckdbMock.version },
+      { type: 'engine/ready', requestId, duckdbVersion: duckdbMock.version },
     ])
   })
 })
 
 describe('startEngineWorkerCore({ source: "static" }) — the web entry mode', () => {
-  it('boots from the static URLs and forwards stray non-protocol messages untouched', async () => {
+  it('boots from the static URLs and ignores a stray injected-seam message', async () => {
     const scope = new FakeScope()
     const assets: EngineWorkerCoreAssets = {
       source: 'static',
@@ -257,10 +274,9 @@ describe('startEngineWorkerCore({ source: "static" }) — the web entry mode', (
     }
     startEngineWorkerCore(assets, scope)
 
-    // A stray injected-seam control message is NOT special-cased in static
-    // mode: it reaches the executor as an unknown no-requestId envelope, which
-    // the protocol ignores silently (no error post, no crash) — exactly the
-    // pre-extraction worker's behavior for unrecognized messages.
+    // A stray injected-seam control message cannot rebind the static URLs in
+    // static mode; the core still boots only its configured URLs and the
+    // unknown no-requestId envelope produces no error post or crash.
     scope.dispatch(assetsMessage('blob:should-be-ignored/glue', 'blob:should-be-ignored/wasm'))
     scope.dispatch({ type: 'engine/init', requestId: 9 })
     await flush()

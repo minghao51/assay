@@ -10,17 +10,19 @@
  * introspection faked (the session seam; the real-engine path is the
  * playwright journey) — produces bytes IDENTICAL to the committed golden
  * `fixtures/dcr/cli-gated-run.yaml` the p3-3 CLI path minted. That is the
- * web≡CLI byte-agreement, asserted byte-for-byte, plus round-trip and
- * run-to-run stability.
+ * web≡CLI byte-agreement, asserted byte-for-byte, plus run-to-run stability.
  *
  * Also pinned here: the D19-OQ-5 export-time liveness refusal (typed data,
  * nothing built), the full typed refusal taxonomy, the value-free scan
  * (ADR 0025), and the m5-3/m6-4 delivery discipline (messages + both save
- * strategies + the same-source refusal).
+ * strategies + the same-source refusal). The liveness, refusal-taxonomy,
+ * delivery-write and destination matrices are table-driven `it.each` blocks;
+ * every row names itself in the test title so a failure identifies the row.
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { parseDcr, parsePipeline, serializeDcr } from '@assay/pipeline'
+import { parsePipeline } from '@assay/pipeline'
+import type { PipelineV1 } from '@assay/pipeline'
 import type { PipelineRunColumn, PipelineRunResult } from '@assay/engine-duckdb'
 import { describe, expect, it } from 'vitest'
 import {
@@ -35,7 +37,13 @@ import {
   requestDcrDestination,
   writeDcrCopy,
 } from './dcr-export'
-import type { DcrExportRefusal, DcrExportSpec } from './dcr-export'
+import type { SaveDestination, SaveStrategy } from '../export/save-destination'
+import type {
+  DcrExportRefusal,
+  DcrExportRun,
+  DcrExportSpec,
+  RequestDcrDestinationDeps,
+} from './dcr-export'
 
 const REPO_ROOT = process.cwd()
 const GOLDEN_PIPELINE_PATH = join(REPO_ROOT, 'fixtures', 'pipeline', 'cli_dcr_gated.yaml')
@@ -152,18 +160,6 @@ describe('deriveDcrArtifact — the web≡CLI byte-agreement pin (load-bearing)'
     expect(webBytes.equals(committedGoldenBytes())).toBe(true)
   })
 
-  it('the derived bytes round-trip through the total parser byte-identically', async () => {
-    const derived = await deriveGolden()
-    expect(derived.ok).toBe(true)
-    if (!derived.ok) return
-    const parsed = parseDcr(derived.yaml)
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) return
-    expect(
-      Buffer.from(serializeDcr(parsed.artifact), 'utf8').equals(Buffer.from(derived.yaml, 'utf8')),
-    ).toBe(true)
-  })
-
   it('is byte-stable across derivations (no wall-clock)', async () => {
     const first = await deriveGolden()
     const second = await deriveGolden()
@@ -198,142 +194,177 @@ describe('deriveDcrArtifact — the web≡CLI byte-agreement pin (load-bearing)'
 })
 
 describe('deriveDcrArtifact — the D19-OQ-5 export-time liveness refusal', () => {
-  it('a relation that no longer resolves refuses loudly — dangling, typed, nothing built', async () => {
-    const parsed = parsePipeline(goldenPipelineText())
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) return
-    const derived = await deriveDcrArtifact({
-      run: goldenGatedRun(),
-      plan: parsed.pipeline,
-      schemaOf: async () => {
+  // Call order in deriveDcrArtifact: 1 = base derive (renamed), 2 = candidate
+  // derive (by_country), 3 = export-time verify of the base, 4 = export-time
+  // verify of the candidate. The call count pins that the verify-time rows
+  // actually reach `verifyMaterializationLive` rather than failing earlier.
+  const LIVENESS_CASES: readonly {
+    readonly label: string
+    readonly nodeId: string
+    readonly schemaCalls: number
+    readonly resolve: (call: number, relation: string) => readonly PipelineRunColumn[]
+  }[] = [
+    {
+      label: 'the base derivation introspection throws (call 1)',
+      nodeId: 'renamed',
+      schemaCalls: 1,
+      resolve: () => {
         throw new Error('the view was dropped')
       },
-      spec: goldenSpec(),
-    })
-    expect(derived).toEqual({
-      ok: false,
-      refusal: { reason: 'dangling-materialization', nodeId: 'renamed' },
-    })
-  })
-
-  it('a relation introspecting to an empty schema is dangling too', async () => {
-    const parsed = parsePipeline(goldenPipelineText())
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) return
-    const derived = await deriveDcrArtifact({
-      run: goldenGatedRun(),
-      plan: parsed.pipeline,
-      schemaOf: async () => [],
-      spec: goldenSpec(),
-    })
-    expect(derived).toEqual({
-      ok: false,
-      refusal: { reason: 'dangling-materialization', nodeId: 'renamed' },
-    })
-  })
-
-  it('the candidate side is liveness-verified too (base first, then candidate)', async () => {
-    const parsed = parsePipeline(goldenPipelineText())
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) return
-    const derived = await deriveDcrArtifact({
-      run: goldenGatedRun(),
-      plan: parsed.pipeline,
-      schemaOf: async (relation) => (relation === 'by_country' ? [] : goldenSchemaOf(relation)),
-      spec: goldenSpec(),
-    })
-    expect(derived).toEqual({
-      ok: false,
-      refusal: { reason: 'dangling-materialization', nodeId: 'by_country' },
-    })
-  })
-
-  it('the refusal message says NOTHING was written (the OQ-5 in-panel line)', () => {
-    const message = dcrRefusalMessage({
-      reason: 'dangling-materialization',
+    },
+    {
+      label: 'the base derivation introspection returns an empty schema (call 1)',
+      nodeId: 'renamed',
+      schemaCalls: 1,
+      resolve: () => [],
+    },
+    {
+      label: 'the export-time verify of the base throws after derivation (call 3)',
+      nodeId: 'renamed',
+      schemaCalls: 3,
+      resolve: (call, relation) => {
+        if (call === 3) throw new Error('the view was dropped after derivation')
+        return goldenSchemaOf(relation)
+      },
+    },
+    {
+      label: 'the export-time verify of the candidate is an empty schema (call 4)',
       nodeId: 'by_country',
-    })
-    expect(message).toContain('no longer')
-    expect(message).toContain('Nothing was written')
-  })
+      schemaCalls: 4,
+      resolve: (call, relation) => (call === 4 ? [] : goldenSchemaOf(relation)),
+    },
+  ]
+
+  it.each(LIVENESS_CASES)(
+    'a relation that cannot be resolved at export time refuses loudly — dangling, typed, nothing built: $label',
+    async ({ label, nodeId, schemaCalls, resolve }) => {
+      const parsed = parsePipeline(goldenPipelineText())
+      expect(parsed.ok).toBe(true)
+      if (!parsed.ok) return
+      let calls = 0
+      const derived = await deriveDcrArtifact({
+        run: goldenGatedRun(),
+        plan: parsed.pipeline,
+        schemaOf: async (relation) => {
+          calls += 1
+          return resolve(calls, relation)
+        },
+        spec: goldenSpec(),
+      })
+      expect(calls, `${label}: schemaOf call count`).toBe(schemaCalls)
+      expect(derived).toEqual({
+        ok: false,
+        refusal: { reason: 'dangling-materialization', nodeId },
+      })
+    },
+  )
 })
 
 describe('deriveDcrArtifact — the typed refusal taxonomy', () => {
   const parsed = parsePipeline(goldenPipelineText())
   const plan = parsed.ok ? parsed.pipeline : null
 
-  function expectRefusal(
-    derived: Awaited<ReturnType<typeof deriveDcrArtifact>>,
-    refusal: DcrExportRefusal,
-  ): void {
-    expect(derived).toEqual({ ok: false, refusal })
+  interface RefusalInput {
+    readonly run: DcrExportRun
+    readonly plan: PipelineV1
+    readonly spec: DcrExportSpec
   }
 
-  it('an unknown node id is node-unknown', async () => {
-    if (plan === null) throw new Error('the golden pipeline must parse')
-    expectRefusal(
-      await deriveDcrArtifact({
-        run: goldenGatedRun(),
-        plan,
-        schemaOf: async (relation) => goldenSchemaOf(relation),
-        spec: { ...goldenSpec(), baseNodeId: 'ghost' },
-      }),
-      { reason: 'node-unknown', nodeId: 'ghost' },
-    )
-  })
+  type RefusalRow = {
+    readonly label: string
+    readonly expected: DcrExportRefusal
+    readonly patch: (input: RefusalInput) => RefusalInput
+  }
 
-  it('a node the run never executed is node-absent', async () => {
-    if (plan === null) throw new Error('the golden pipeline must parse')
-    const run = goldenGatedRun()
-    expectRefusal(
-      await deriveDcrArtifact({
+  const withSpec =
+    (over: Partial<DcrExportSpec>): RefusalRow['patch'] =>
+    ({ run, plan: basePlan, spec }) => ({ run, plan: basePlan, spec: { ...spec, ...over } })
+
+  const withPlannedMaterialization =
+    (nodeId: string, materialization: 'publish' | 'cache'): RefusalRow['patch'] =>
+    ({ run, plan: basePlan, spec }) => ({
+      run,
+      plan: {
+        ...basePlan,
+        nodes: basePlan.nodes.map((node) =>
+          node.id === nodeId && node.type === 'transform' ? { ...node, materialization } : node,
+        ),
+      },
+      spec,
+    })
+
+  const REFUSAL_ROWS: readonly RefusalRow[] = [
+    {
+      label: 'an unknown node id is node-unknown',
+      patch: withSpec({ baseNodeId: 'ghost' }),
+      expected: { reason: 'node-unknown', nodeId: 'ghost' },
+    },
+    {
+      label: 'a node the run never executed is node-absent',
+      patch: ({ run, plan: basePlan, spec }) => ({
         run: { ...run, nodes: run.nodes.slice(0, 2) },
-        plan,
-        schemaOf: async (relation) => goldenSchemaOf(relation),
-        spec: goldenSpec(),
+        plan: basePlan,
+        spec,
       }),
-      { reason: 'node-absent', nodeId: 'by_country' },
-    )
-  })
+      expected: { reason: 'node-absent', nodeId: 'by_country' },
+    },
+    {
+      label: 'a gate node is node-unknown (gates are not data nodes of the plan)',
+      patch: withSpec({ candidateNodeId: 'quality' }),
+      expected: { reason: 'node-unknown', nodeId: 'quality' },
+    },
+    {
+      label: 'a source node is node-not-materialized too',
+      patch: withSpec({ baseNodeId: 'customers' }),
+      expected: { reason: 'node-not-materialized', nodeId: 'customers' },
+    },
+    {
+      label: 'an empty base dataset id is identity-invalid',
+      patch: withSpec({ baseDatasetId: '' }),
+      expected: { reason: 'identity-invalid', nodeId: 'renamed' },
+    },
+    {
+      label: 'an empty candidate dataset id is identity-invalid',
+      patch: withSpec({ candidateDatasetId: '' }),
+      expected: { reason: 'identity-invalid', nodeId: 'by_country' },
+    },
+    {
+      label: 'a publish-mode node is publish-materialization (ADR 0033/0035 boundary)',
+      patch: withPlannedMaterialization('by_country', 'publish'),
+      expected: { reason: 'publish-materialization', nodeId: 'by_country' },
+    },
+    {
+      label: 'a non-local cache-mode node is unsupported-materialization',
+      patch: withPlannedMaterialization('by_country', 'cache'),
+      expected: { reason: 'unsupported-materialization', nodeId: 'by_country' },
+    },
+    {
+      label: 'a canceled run is run-canceled even when the node executed',
+      patch: ({ plan: basePlan, spec }) => ({
+        // The panel never passes a canceled run (DcrExportRun is total by
+        // construction); this reaches mapRefusal's canceled mapping directly.
+        run: { status: 'canceled', nodes: [], nextNodeId: 'customers' } as unknown as DcrExportRun,
+        plan: basePlan,
+        spec,
+      }),
+      expected: { reason: 'run-canceled', nodeId: 'renamed' },
+    },
+  ]
 
-  it('a gate node is node-unknown (gates are not data nodes of the plan)', async () => {
-    if (plan === null) throw new Error('the golden pipeline must parse')
-    expectRefusal(
-      await deriveDcrArtifact({
-        run: goldenGatedRun(),
-        plan,
+  it.each(REFUSAL_ROWS)(
+    'maps the refusal to typed data: $label',
+    async ({ label, patch, expected }) => {
+      if (plan === null) throw new Error('the golden pipeline must parse')
+      const input = patch({ run: goldenGatedRun(), plan, spec: goldenSpec() })
+      const derived = await deriveDcrArtifact({
+        run: input.run,
+        plan: input.plan,
         schemaOf: async (relation) => goldenSchemaOf(relation),
-        spec: { ...goldenSpec(), candidateNodeId: 'quality' },
-      }),
-      { reason: 'node-unknown', nodeId: 'quality' },
-    )
-  })
-
-  it('a source node is node-not-materialized too', async () => {
-    if (plan === null) throw new Error('the golden pipeline must parse')
-    expectRefusal(
-      await deriveDcrArtifact({
-        run: goldenGatedRun(),
-        plan,
-        schemaOf: async (relation) => goldenSchemaOf(relation),
-        spec: { ...goldenSpec(), baseNodeId: 'customers' },
-      }),
-      { reason: 'node-not-materialized', nodeId: 'customers' },
-    )
-  })
-
-  it('an empty dataset id is identity-invalid', async () => {
-    if (plan === null) throw new Error('the golden pipeline must parse')
-    expectRefusal(
-      await deriveDcrArtifact({
-        run: goldenGatedRun(),
-        plan,
-        schemaOf: async (relation) => goldenSchemaOf(relation),
-        spec: { ...goldenSpec(), baseDatasetId: '' },
-      }),
-      { reason: 'identity-invalid', nodeId: 'renamed' },
-    )
-  })
+        spec: input.spec,
+      })
+      expect(derived, label).toEqual({ ok: false, refusal: expected })
+    },
+  )
 
   it('every refusal message states that nothing was written', () => {
     for (const reason of [
@@ -350,15 +381,19 @@ describe('deriveDcrArtifact — the typed refusal taxonomy', () => {
     ] as const) {
       expect(dcrRefusalMessage({ reason, nodeId: null })).toContain('Nothing was written')
     }
+    // The dangling body copy (the OQ-5 in-panel line) names the resolution
+    // failure itself, not just the common no-write promise.
+    expect(
+      dcrRefusalMessage({ reason: 'dangling-materialization', nodeId: 'by_country' }),
+    ).toContain('no longer')
   })
 })
 
 describe('dcrExportableNodeIds — the offered side options', () => {
-  it('offers materialized data nodes in execution order, never source/gate nodes', () => {
+  it('offers materialized data nodes in execution order, never source/gate nodes (export nodes included)', () => {
     expect(dcrExportableNodeIds(goldenGatedRun())).toEqual(['renamed', 'sg_only', 'by_country'])
-  })
 
-  it('an export node is offered (the derivation refuses it loudly if it dangles)', () => {
+    // An export node is offered (the derivation refuses it loudly if it dangles).
     const run = goldenGatedRun()
     const withExport: Extract<PipelineRunResult, { status: 'gated' }> = {
       ...run,
@@ -380,33 +415,67 @@ describe('dcrExportableNodeIds — the offered side options', () => {
 describe('the m5-3/m6-4 delivery discipline', () => {
   const YAML = 'format: assay-dcr\nversion: 1\n'
 
-  it('suggests a new-file artifact name, never a source name', () => {
-    expect(dcrArtifactFileName()).toBe('assay-dcr.yaml')
-  })
-
-  it('an input-fallback session (no provable identity) is download-only by construction', async () => {
-    const strategy = await writeDcrCopy({ via: 'download' }, { yaml: YAML })
-    expect(strategy).toBe('download')
-  })
-
-  it('an FSA destination gets a direct write of the exact bytes', async () => {
-    const written: Uint8Array<ArrayBuffer>[] = []
-    const strategy = await writeDcrCopy(
-      {
-        via: 'file-system-access',
-        handle: {
-          createWritable: async () => ({
-            write: async (chunk) => {
-              written.push(chunk)
+  const WRITE_ROWS: readonly {
+    readonly label: string
+    readonly expectedStrategy: SaveStrategy
+    readonly exercise: (yaml: string, expectedStrategy: SaveStrategy) => Promise<void>
+  }[] = [
+    {
+      label:
+        'download delivers the exact blob bytes with the YAML type and new-file artifact name (never a source name)',
+      expectedStrategy: 'download',
+      exercise: async (yaml, expectedStrategy) => {
+        const delivered: { readonly blob: Blob; readonly fileName: string }[] = []
+        const strategy = await writeDcrCopy(
+          { via: 'download' },
+          { yaml },
+          {
+            deliverDownload: (blob, fileName) => {
+              delivered.push({ blob, fileName })
             },
-            close: async () => {},
-          }),
-        },
+          },
+        )
+        expect(strategy).toBe(expectedStrategy)
+        expect(delivered).toHaveLength(1)
+        const entry = delivered[0]
+        if (entry === undefined) throw new Error('the download was not delivered')
+        expect(entry.fileName).toBe('assay-dcr.yaml')
+        expect(entry.fileName).toBe(dcrArtifactFileName())
+        expect(entry.blob.type).toBe('application/yaml')
+        expect(Buffer.from(await entry.blob.arrayBuffer()).toString('utf8')).toBe(yaml)
       },
-      { yaml: YAML },
-    )
-    expect(strategy).toBe('file-system-access')
-    expect(Buffer.from(written[0] ?? []).toString('utf8')).toBe(YAML)
+    },
+    {
+      label: 'file-system-access writes the exact bytes to the picked handle and closes it',
+      expectedStrategy: 'file-system-access',
+      exercise: async (yaml, expectedStrategy) => {
+        const written: Uint8Array<ArrayBuffer>[] = []
+        let closeCalls = 0
+        const strategy = await writeDcrCopy(
+          {
+            via: 'file-system-access',
+            handle: {
+              createWritable: async () => ({
+                write: async (chunk) => {
+                  written.push(chunk)
+                },
+                close: async () => {
+                  closeCalls += 1
+                },
+              }),
+            },
+          },
+          { yaml },
+        )
+        expect(strategy).toBe(expectedStrategy)
+        expect(Buffer.from(written[0] ?? []).toString('utf8')).toBe(yaml)
+        expect(closeCalls).toBe(1)
+      },
+    },
+  ]
+
+  it.each(WRITE_ROWS)('writeDcrCopy delivery: $label', async ({ exercise, expectedStrategy }) => {
+    await exercise(YAML, expectedStrategy)
   })
 
   it('without a retained source identity the save picker is never offered', async () => {
@@ -418,40 +487,86 @@ describe('the m5-3/m6-4 delivery discipline', () => {
     expect(destination).toEqual({ via: 'download' })
   })
 
-  it('a picked handle that IS the opened source is refused before any write', async () => {
-    const destination = await requestDcrDestination({
-      capabilities: { fileSavePicker: true },
-      showSaveFilePicker: async () => ({
-        createWritable: async () => {
-          throw new Error('must never reach a write')
-        },
-      }),
-      sourceIdentity: { isSameEntry: async () => true },
-    })
-    expect(destination).toEqual({ via: 'refused-source' })
-  })
+  interface DestinationRow {
+    readonly label: string
+    readonly deps: RequestDcrDestinationDeps
+    readonly expected?: SaveDestination | null
+    readonly rejects?: string
+  }
 
-  it('a picker that fails for a real reason propagates (surfaced by the caller)', async () => {
-    await expect(
-      requestDcrDestination({
+  const DESTINATION_ROWS: readonly DestinationRow[] = [
+    {
+      label: 'a picked handle that IS the opened source is refused before any write',
+      deps: {
+        capabilities: { fileSavePicker: true },
+        showSaveFilePicker: async () => ({
+          createWritable: async () => {
+            throw new Error('must never reach a write')
+          },
+        }),
+        sourceIdentity: { isSameEntry: async () => true },
+      },
+      expected: { via: 'refused-source' },
+    },
+    {
+      label: 'an isSameEntry check that throws fails closed to refused-source',
+      deps: {
+        capabilities: { fileSavePicker: true },
+        showSaveFilePicker: async () => ({
+          createWritable: async () => {
+            throw new Error('must never reach a write')
+          },
+        }),
+        sourceIdentity: {
+          isSameEntry: async () => {
+            throw new Error('identity unprovable')
+          },
+        },
+      },
+      expected: { via: 'refused-source' },
+    },
+    {
+      label: 'a picker that fails for a real reason propagates (surfaced by the caller)',
+      deps: {
         capabilities: { fileSavePicker: true },
         showSaveFilePicker: async () => {
           throw new Error('picker crashed')
         },
         sourceIdentity: { isSameEntry: async () => false },
-      }),
-    ).rejects.toThrow('picker crashed')
-  })
-
-  it('a dismissed picker resolves null (a real cancel, not a failure)', async () => {
-    const destination = await requestDcrDestination({
-      capabilities: { fileSavePicker: true },
-      showSaveFilePicker: async () => {
-        throw Object.assign(new Error('user dismissed'), { name: 'AbortError' })
       },
-      sourceIdentity: { isSameEntry: async () => false },
-    })
-    expect(destination).toBeNull()
+      rejects: 'picker crashed',
+    },
+    {
+      label: 'a dismissed picker resolves null (a real cancel, not a failure)',
+      deps: {
+        capabilities: { fileSavePicker: true },
+        showSaveFilePicker: async () => {
+          throw Object.assign(new Error('user dismissed'), { name: 'AbortError' })
+        },
+        sourceIdentity: { isSameEntry: async () => false },
+      },
+      expected: null,
+    },
+    {
+      label: 'an unsupported fileSavePicker capability routes to download (picker never offered)',
+      deps: {
+        capabilities: { fileSavePicker: false },
+        showSaveFilePicker: async () => {
+          throw new Error('the picker must never be offered')
+        },
+        sourceIdentity: { isSameEntry: async () => false },
+      },
+      expected: { via: 'download' },
+    },
+  ]
+
+  it.each(DESTINATION_ROWS)('requestDcrDestination: $label', async (row) => {
+    if (row.rejects !== undefined) {
+      await expect(requestDcrDestination(row.deps)).rejects.toThrow(row.rejects)
+      return
+    }
+    const destination = await requestDcrDestination(row.deps)
+    expect(destination).toEqual(row.expected)
   })
 
   it('the result lines are honest about strategy and the unchanged source', () => {

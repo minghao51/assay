@@ -13,6 +13,7 @@ import {
   rowDiffCountExcess,
 } from './diff-query'
 import { ROW_DIFF_SAMPLE_HARD_MAX } from './diff-plan-wire'
+import type { EngineRowDiffAspect } from './diff-plan-wire'
 
 describe('diff-query composition (m6-2)', () => {
   it('clamps the effective sample limit to the engine hard max (never refuses)', () => {
@@ -41,37 +42,44 @@ describe('diff-query composition (m6-2)', () => {
 })
 
 describe('rowDiffCountExcess (m6-2 result-sanity bounds)', () => {
-  it('bounds added by side B and removed by side A (unconditional)', () => {
-    expect(rowDiffCountExcess('added', 3, 5, 3)).toBeNull()
-    expect(rowDiffCountExcess('added', 4, 5, 3)).toMatch(/added/)
-    expect(rowDiffCountExcess('removed', 5, 5, 9)).toBeNull()
-    expect(rowDiffCountExcess('removed', 6, 5, 9)).toMatch(/removed/)
-  })
-
-  it('bounds changed by rowCountA × rowCountB (keys need not be unique)', () => {
-    expect(rowDiffCountExcess('changed', 9, 5, 3)).toBeNull() // 9 > min(5,3) — the old bound was wrong
-    expect(rowDiffCountExcess('changed', 15, 5, 3)).toBeNull()
-    expect(rowDiffCountExcess('changed', 16, 5, 3)).toMatch(/changed/)
-    // A zero-row side can produce no pair at all.
-    expect(rowDiffCountExcess('changed', 0, 0, 5)).toBeNull()
-    expect(rowDiffCountExcess('changed', 1, 0, 5)).toMatch(/changed/)
-    expect(rowDiffCountExcess('changed', 1, 5, 0)).toMatch(/changed/)
-  })
-
-  it('compares the changed bound without overflowing the safe-integer range', () => {
+  // The changed bound is rowCountA × rowCountB: the keys need not be unique,
+  // so the old `min(rowCountA, rowCountB)` bound was wrong. The product is
+  // compared without overflowing the safe-integer range.
+  const side = 2 ** 27
+  const big = 2 ** 26
+  const product = big * big // 2^52, safely representable
+  it.each([
+    ['added within the side-B bound', 'added', 3, 5, 3, null],
+    ['added past the side-B bound', 'added', 4, 5, 3, /added/],
+    ['removed within the side-A bound', 'removed', 5, 5, 9, null],
+    ['removed past the side-A bound', 'removed', 6, 5, 9, /removed/],
+    ['changed 9 above min(rowCountA, rowCountB) is legal', 'changed', 9, 5, 3, null],
+    ['changed at the product bound', 'changed', 15, 5, 3, null],
+    ['changed one past the product bound', 'changed', 16, 5, 3, /changed/],
+    ['changed 0 with an empty side A', 'changed', 0, 0, 5, null],
+    ['changed 1 with an empty side A', 'changed', 1, 0, 5, /changed/],
+    ['changed 1 with an empty side B', 'changed', 1, 5, 0, /changed/],
     // 2^27 × 2^27 = 2^54 > MAX_SAFE_INTEGER: every safe count is inside it.
-    const side = 2 ** 27
-    expect(rowDiffCountExcess('changed', Number.MAX_SAFE_INTEGER, side, side)).toBeNull()
-    // A product that lands exactly on the safe boundary still bounds a count one past it.
-    const big = 2 ** 26
-    const product = big * big // 2^52, safely representable
-    expect(rowDiffCountExcess('changed', product, big, big)).toBeNull()
-    expect(rowDiffCountExcess('changed', product + 1, big, big)).toMatch(/changed/)
-  })
-
-  it('accepts the m6-1 legal NULL-key grouping count (2×2 group → changed 4)', () => {
+    [
+      'changed accepts MAX_SAFE_INTEGER against a 2^54 product',
+      'changed',
+      Number.MAX_SAFE_INTEGER,
+      side,
+      side,
+      null,
+    ],
+    // A product that lands exactly on the safe boundary still bounds a count
+    // one past it.
+    ['changed at the exact 2^52 product bound', 'changed', product, big, big, null],
+    ['changed one past the exact 2^52 product bound', 'changed', product + 1, big, big, /changed/],
     // Two NULL-key rows per side group into a 2×2 pair set: changed 4 > min(2,2).
-    expect(rowDiffCountExcess('changed', 4, 2, 2)).toBeNull()
+    ['changed 4 accepted for a 2×2 NULL-key group', 'changed', 4, 2, 2, null],
+  ] as ReadonlyArray<
+    readonly [string, EngineRowDiffAspect, number, number, number, RegExp | null]
+  >)('rowDiffCountExcess — %s', (_label, aspect, count, rowCountA, rowCountB, excess) => {
+    const result = rowDiffCountExcess(aspect, count, rowCountA, rowCountB)
+    if (excess === null) expect(result).toBeNull()
+    else expect(result).toMatch(excess)
   })
 })
 
@@ -80,52 +88,60 @@ describe('readDiffAspectRows / readDiffTotalsRows (m6-2 readers)', () => {
     expect(readDiffAspectRows(tableFromArrays({}), 'added')).toEqual({ count: 0, rows: [] })
   })
 
-  it('reads side-qualified ordinals and changed-column lists', () => {
-    const changed = vectorFromArray(
+  const qualifiedTable = new Table({
+    assay_side: vectorFromArray(['A', 'A']),
+    assay_row_ordinal: vectorFromArray([1n, 4n]),
+    assay_changed: vectorFromArray(
       [['val'], ['val', 'score']],
       new List(new Field('item', new Utf8())),
-    )
-    const table = new Table({
-      assay_side: vectorFromArray(['A', 'A']),
-      assay_row_ordinal: vectorFromArray([1n, 4n]),
-      assay_changed: changed,
-      sample_index: vectorFromArray([0n, 1n]),
-      assay_count: vectorFromArray([2n, 2n]),
-    })
-    expect(readDiffAspectRows(table, 'changed')).toEqual({
-      count: 2,
-      rows: [
-        { side: 'A', ordinal: 1, changedColumns: ['val'] },
-        { side: 'A', ordinal: 4, changedColumns: ['val', 'score'] },
-      ],
-    })
+    ),
+    sample_index: vectorFromArray([0n, 1n]),
+    assay_count: vectorFromArray([2n, 2n]),
   })
-
-  it('normalizes unsorted ordinals to ascending order and is stable on ties', () => {
-    // The plan emits its sample set in engine-join order; the reader presents
-    // it ascending by ordinal. Equal ordinals are legal (non-unique keys and
-    // grouped NULL keys) and keep the plan's own relative order.
-    const changed = vectorFromArray(
+  // The plan emits its sample set in engine-join order; the reader presents
+  // it ascending by ordinal. Equal ordinals are legal (non-unique keys and
+  // grouped NULL keys) and keep the plan's own relative order.
+  const unsortedTable = new Table({
+    assay_side: vectorFromArray(['A', 'A', 'A', 'A']),
+    assay_row_ordinal: vectorFromArray([1n, 0n, 1n, 0n]),
+    assay_changed: vectorFromArray(
       [['a'], ['b'], ['c'], ['d']],
       new List(new Field('item', new Utf8())),
-    )
-    const table = new Table({
-      assay_side: vectorFromArray(['A', 'A', 'A', 'A']),
-      assay_row_ordinal: vectorFromArray([1n, 0n, 1n, 0n]),
-      assay_changed: changed,
-      sample_index: vectorFromArray([0n, 1n, 2n, 3n]),
-      assay_count: vectorFromArray([4n, 4n, 4n, 4n]),
-    })
-    expect(readDiffAspectRows(table, 'changed')).toEqual({
-      count: 4,
-      rows: [
-        { side: 'A', ordinal: 0, changedColumns: ['b'] },
-        { side: 'A', ordinal: 0, changedColumns: ['d'] },
-        { side: 'A', ordinal: 1, changedColumns: ['a'] },
-        { side: 'A', ordinal: 1, changedColumns: ['c'] },
-      ],
-    })
+    ),
+    sample_index: vectorFromArray([0n, 1n, 2n, 3n]),
+    assay_count: vectorFromArray([4n, 4n, 4n, 4n]),
   })
+  it.each([
+    [
+      'side-qualified ordinals and changed-column lists',
+      qualifiedTable,
+      {
+        count: 2,
+        rows: [
+          { side: 'A', ordinal: 1, changedColumns: ['val'] },
+          { side: 'A', ordinal: 4, changedColumns: ['val', 'score'] },
+        ],
+      },
+    ],
+    [
+      'unsorted ordinals normalized to ascending order, stable on ties',
+      unsortedTable,
+      {
+        count: 4,
+        rows: [
+          { side: 'A', ordinal: 0, changedColumns: ['b'] },
+          { side: 'A', ordinal: 0, changedColumns: ['d'] },
+          { side: 'A', ordinal: 1, changedColumns: ['a'] },
+          { side: 'A', ordinal: 1, changedColumns: ['c'] },
+        ],
+      },
+    ],
+  ] as ReadonlyArray<readonly [string, Table, unknown]>)(
+    'reads a changed aspect (%s)',
+    (_label, table, expected) => {
+      expect(readDiffAspectRows(table, 'changed')).toEqual(expected)
+    },
+  )
 
   it('fails loudly on an inconsistent count or a mismatched side', () => {
     const inconsistent = tableFromArrays({

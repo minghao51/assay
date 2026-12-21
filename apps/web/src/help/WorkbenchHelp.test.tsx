@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { StrictMode } from 'react'
+import { StrictMode, type ReactElement } from 'react'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { EngineTableHandle } from '@assay/engine-duckdb'
@@ -13,6 +13,7 @@ import {
 import { App } from '../App'
 import type { WebTelemetryRuntime } from '../telemetry/runtime'
 import type { ArrowTableLike } from '../grid/provider'
+import { WORKBENCH_TASKS } from '../workbench/tasks'
 
 /**
  * The App composition root is exercised with the picker/engine boundaries faked
@@ -75,15 +76,22 @@ function fakeRuntime(overrides: Partial<WebTelemetryRuntime> = {}): WebTelemetry
  * The browser leg (`tests/e2e/workbench-help.spec.ts`) proves the real modal
  * behaviour (top-layer inertness, Tab containment, Esc, focus return, axe in
  * both schemes, 1024/1440/900). These component pins are the fast complement,
- * and they are the copy gate: every approved §4 string is pinned against an
- * INDEPENDENT literal here, so a reworded or partially-reworded guide fails
- * instead of passing on a substring. The four task purposes are pinned twice
- * over — as the approved literals, and against the task strip's own source of
- * truth (`workbench/tasks.ts`), so the guide and the strip cannot drift apart.
+ * grouped so one assertion cannot be true three ways:
+ *
+ * - **Copy gate.** Every approved §4 string is compared ONCE, byte-exactly,
+ *   against an INDEPENDENT literal — and ordered by document position, not by
+ *   `indexOf` on concatenated text. The four task purposes are additionally
+ *   checked against the task strip's own source of truth (`workbench/tasks.ts`)
+ *   so the guide and the strip cannot drift apart.
+ * - **Focus.** Opening, boundary Tab wrap (including focus that escaped to the
+ *   page body) and unmount restore.
+ * - **Arbitration.** One owned surface at a time, at App level.
  *
  * Privacy (ADR 0025): the suite asserts the guide carries no value of any kind
- * — no file name, path, row count or dataset content — and that rendering and
- * closing it emits no telemetry.
+ * — no file name, path, row count or dataset content. It does NOT spy for
+ * telemetry: `WorkbenchHelp` takes only `onClose` (no runtime, no context, no
+ * engine), so an `emit` spy could never be called and the assertion could never
+ * fail.
  */
 
 /** §4 approved copy, byte-exact, as literals (never imported from the component). */
@@ -101,6 +109,8 @@ const APPROVED = {
   ],
   taskNote:
     'Choose a task to see the sections it uses. Grid and Record stay available in every task.',
+  /** The §4-3 code span, on its own (the paragraph around it is `formats`). */
+  host: 'extensions.duckdb.org',
   formats:
     "Reads Parquet, CSV, JSONL/NDJSON and JSON; Arrow is an export format, not an input. This browser app may download DuckDB's Parquet or JSON reader from extensions.duckdb.org the first time it opens such a file, so opening one without a network connection is not guaranteed. The desktop app ships those readers locally.",
   keyboard:
@@ -127,6 +137,142 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+/**
+ * One approved literal: how to read it off the rendered guide, and what it must
+ * say. `const:` reads an exported constant, `help-formats:code` reads the
+ * `<code>` child of a testid (so re-rendering the host as plain text fails the
+ * row instead of passing on the paragraph), everything else reads a testid.
+ */
+interface CopyRow {
+  readonly key: string
+  readonly expected: string
+  /** Extra literals `expected` must contain (the task strip's own source). */
+  readonly alsoContains?: readonly string[]
+}
+
+function readApproved(key: string): string {
+  if (key === 'const:title') return WORKBENCH_HELP_TITLE
+  if (key === 'const:openLabel') return WORKBENCH_HELP_OPEN_LABEL
+  if (key === 'const:closeLabel') return WORKBENCH_HELP_CLOSE_LABEL
+  const [testId = '', child] = key.split(':')
+  const element = screen.getByTestId(testId)
+  return (
+    (child === undefined
+      ? element.textContent
+      : (element.querySelector(child)?.textContent ?? '')) ?? ''
+  )
+}
+
+/**
+ * The approved §4 copy, one row per literal: the three exported constants, the
+ * four approved paragraphs, the four task lines (name → purpose) and the DuckDB
+ * extension host as a real `<code>` span.
+ */
+const COPY_ROWS: readonly CopyRow[] = [
+  { key: 'const:title', expected: APPROVED.title },
+  { key: 'const:openLabel', expected: APPROVED.openLabel },
+  { key: 'const:closeLabel', expected: APPROVED.closeLabel },
+  { key: 'help-what-this-is', expected: APPROVED.whatThisIs },
+  // The guide imports the strip's name and purpose instead of retyping them, so
+  // the approved literal must contain both: the two cannot drift apart.
+  ...WORKBENCH_TASKS.map((task, index): CopyRow => ({
+    key: `help-task-${task.id}`,
+    expected: APPROVED.tasks[index] as string,
+    alsoContains: [task.name, task.purpose],
+  })),
+  { key: 'help-formats:code', expected: APPROVED.host },
+  { key: 'help-task-note', expected: APPROVED.taskNote },
+  { key: 'help-formats', expected: APPROVED.formats },
+  { key: 'help-keyboard', expected: APPROVED.keyboard },
+  { key: 'help-close', expected: APPROVED.closeLabel },
+]
+
+/** The approved §4 reading order: what this is → the four tasks → note → formats → keyboard. */
+const APPROVED_ORDER = [
+  'help-what-this-is',
+  'help-tasks',
+  'help-task-explore',
+  'help-task-check',
+  'help-task-change',
+  'help-task-prepare',
+  'help-task-note',
+  'help-formats',
+  'help-keyboard',
+] as const
+
+/**
+ * One focus claim per row: where focus is before the gesture, the gesture, and
+ * where focus must land. `from: 'outside'` is the page body — what Chromium's
+ * `document.activeElement` reports when the UA hands focus to browser chrome
+ * past the last stop; the guide's document-level listener must still wrap it.
+ * `key: null` is the guide's own initial focus (no gesture).
+ */
+interface FocusRow {
+  readonly claim: string
+  readonly from: 'close' | 'body' | 'title' | 'outside'
+  readonly key: 'Tab' | null
+  readonly shift?: boolean
+  /** true = the guide consumes the Tab (the wrap); false = it passes through. */
+  readonly consumed?: boolean
+  readonly landsOn: 'close' | 'body' | 'title'
+}
+
+const FOCUS_ROWS: readonly FocusRow[] = [
+  // Focus starts on the title — the reading start, never the Close control.
+  { claim: 'focus starts on the reading-start title', from: 'title', key: null, landsOn: 'title' },
+  // Tab on the last stop wraps to the first (the event is consumed).
+  {
+    claim: 'Tab on the last stop wraps to the body',
+    from: 'close',
+    key: 'Tab',
+    consumed: true,
+    landsOn: 'body',
+  },
+  // Shift+Tab on the first stop wraps to the last…
+  {
+    claim: 'Shift+Tab on the first stop wraps to the Close control',
+    from: 'body',
+    key: 'Tab',
+    shift: true,
+    consumed: true,
+    landsOn: 'close',
+  },
+  // …and Shift+Tab from the reading-start title also lands on the last stop.
+  {
+    claim: 'Shift+Tab from the title lands on the Close control',
+    from: 'title',
+    key: 'Tab',
+    shift: true,
+    consumed: true,
+    landsOn: 'close',
+  },
+  // A Tab that stays inside is never consumed.
+  {
+    claim: 'a Tab that stays inside is never consumed',
+    from: 'body',
+    key: 'Tab',
+    consumed: false,
+    landsOn: 'body',
+  },
+  // Focus that escaped to the page body must still be pulled back in.
+  {
+    claim: 'focus that escaped to the page body still wraps',
+    from: 'outside',
+    key: 'Tab',
+    consumed: true,
+    landsOn: 'body',
+  },
+]
+
+/** Unmount focus restore, in a plain tree and under StrictMode's double effect. */
+const UNMOUNT_ROWS: readonly {
+  readonly mode: string
+  readonly wrap: (children: ReactElement) => ReactElement
+}[] = [
+  { mode: 'plain', wrap: (children) => children },
+  { mode: 'StrictMode', wrap: (children) => <StrictMode>{children}</StrictMode> },
+]
+
 describe('rd-7 WorkbenchHelp — one native modal guide', () => {
   it('opens as a native <dialog> with the approved accessible name', () => {
     const showModal = vi.spyOn(HTMLDialogElement.prototype, 'showModal')
@@ -142,69 +288,63 @@ describe('rd-7 WorkbenchHelp — one native modal guide', () => {
     expect(screen.getByRole('dialog', { name: APPROVED.title })).toBe(surface)
   })
 
-  it('pins the constants to the approved literals', () => {
-    expect(WORKBENCH_HELP_TITLE).toBe(APPROVED.title)
-    expect(WORKBENCH_HELP_OPEN_LABEL).toBe(APPROVED.openLabel)
-    expect(WORKBENCH_HELP_CLOSE_LABEL).toBe(APPROVED.closeLabel)
+  it.each(COPY_ROWS)('renders the approved copy for $key, byte-exactly', (row) => {
+    render(<WorkbenchHelp onClose={() => undefined} />)
+    expect(readApproved(row.key)).toBe(row.expected)
+    for (const needle of row.alsoContains ?? []) {
+      expect(row.expected, `${row.key} reuses the task strip's own ${needle}`).toContain(needle)
+    }
   })
 
-  it('renders every approved string byte-exactly, in the approved order', () => {
+  it('keeps the approved section order', () => {
     render(<WorkbenchHelp onClose={() => undefined} />)
 
-    expect(screen.getByTestId('help-what-this-is').textContent).toBe(APPROVED.whatThisIs)
-    expect(screen.getByTestId('help-task-note').textContent).toBe(APPROVED.taskNote)
-    expect(screen.getByTestId('help-formats').textContent).toBe(APPROVED.formats)
-    expect(screen.getByTestId('help-keyboard').textContent).toBe(APPROVED.keyboard)
-    expect(screen.getByTestId('help-close').textContent).toBe(APPROVED.closeLabel)
-
-    // The four tasks, in the approved order, each a name → purpose pair.
-    const items = ['explore', 'check', 'change', 'prepare'].map((id) => {
-      const item = screen.getByTestId(`help-task-${id}`)
-      expect(item.textContent).toBe(
-        APPROVED.tasks[['explore', 'check', 'change', 'prepare'].indexOf(id)],
-      )
-      return item
-    })
-    const rendered = items.map((item) => item.textContent)
-    expect(rendered).toEqual([...APPROVED.tasks])
-
-    // Document order: what this is → the four tasks → formats and locality →
-    // keyboard. Compared by position in the dialog's own text, so a section
-    // moved above another fails here even if every string still renders.
-    const body = screen.getByTestId('workbench-help-body').textContent ?? ''
-    const at = (needle: string): number => body.indexOf(needle)
-    expect(at(APPROVED.whatThisIs)).toBeGreaterThanOrEqual(0)
-    expect(at(APPROVED.tasks[0] as string)).toBeGreaterThan(at(APPROVED.whatThisIs))
-    expect(at(APPROVED.taskNote)).toBeGreaterThan(at(APPROVED.tasks[3] as string))
-    expect(at(APPROVED.formats)).toBeGreaterThan(at(APPROVED.taskNote))
-    expect(at(APPROVED.keyboard)).toBeGreaterThan(at(APPROVED.formats))
+    // Document order, compared as the ordered list of the approved blocks'
+    // testids: a section moved above another fails here even if every string
+    // still renders byte-exactly.
+    const rendered = Array.from(
+      screen.getByTestId('workbench-help-body').querySelectorAll('[data-testid]'),
+    )
+      .map((element) => element.getAttribute('data-testid') ?? '')
+      .filter((testId) => (APPROVED_ORDER as readonly string[]).includes(testId))
+    expect(rendered).toEqual([...APPROVED_ORDER])
   })
 
-  it('marks the DuckDB extension host as a code span', () => {
-    render(<WorkbenchHelp onClose={() => undefined} />)
-    const code = screen.getByTestId('help-formats').querySelector('code')
-    expect(code?.textContent).toBe('extensions.duckdb.org')
-  })
-
-  it('reuses the task strip’s approved purposes instead of retyping them', async () => {
-    const { WORKBENCH_TASKS } = await import('../workbench/tasks')
-    render(<WorkbenchHelp onClose={() => undefined} />)
-    WORKBENCH_TASKS.forEach((task, index) => {
-      expect(screen.getByTestId(`help-task-${task.id}`).textContent).toBe(APPROVED.tasks[index])
-      expect(APPROVED.tasks[index]).toContain(task.purpose)
-      expect(APPROVED.tasks[index]).toContain(task.name)
-    })
-  })
-
-  it('starts focus on the title, then reaches the Close control', () => {
+  it.each(FOCUS_ROWS)('keeps focus inside the guide — $claim', (row) => {
     render(<WorkbenchHelp onClose={() => undefined} />)
     const title = document.getElementById('workbench-help-title')
+    const body = screen.getByTestId('workbench-help-body')
+    const close = screen.getByTestId('help-close')
+    const stop = (name: FocusRow['landsOn']): HTMLElement =>
+      name === 'title' ? (title as HTMLElement) : name === 'body' ? body : close
+
+    // The title is the `tabindex="-1"` reading start, never a tab stop.
     expect(title?.getAttribute('tabindex')).toBe('-1')
-    expect(document.activeElement).toBe(title)
-    expect(document.activeElement).not.toBe(screen.getByTestId('help-close'))
+
+    if (row.key === null) {
+      expect(document.activeElement).toBe(title)
+      expect(document.activeElement).not.toBe(close)
+      return
+    }
+
+    if (row.from === 'outside') {
+      // Nothing inside the guide holds focus: the UA moved it to the chrome,
+      // which `document.activeElement` reports as the page body.
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      expect(dialog().contains(document.activeElement)).toBe(false)
+    } else {
+      stop(row.from).focus()
+      expect(document.activeElement).toBe(stop(row.from))
+    }
+    const target = row.from === 'outside' ? document.body : stop(row.from)
+
+    expect(fireEvent.keyDown(target, { key: 'Tab', shiftKey: row.shift === true })).toBe(
+      !row.consumed,
+    )
+    expect(document.activeElement).toBe(stop(row.landsOn))
   })
 
-  it('closes through the Close control and restores focus to the opener', () => {
+  it.each(UNMOUNT_ROWS)('restores focus to the opener on unmount ($mode)', (row) => {
     const onClose = vi.fn()
     const opener = document.createElement('button')
     opener.type = 'button'
@@ -212,12 +352,17 @@ describe('rd-7 WorkbenchHelp — one native modal guide', () => {
     opener.focus()
     expect(document.activeElement).toBe(opener)
 
-    const { rerender } = render(<WorkbenchHelp onClose={onClose} />)
+    const { unmount } = render(row.wrap(<WorkbenchHelp onClose={onClose} />))
+    // One modal, and opening it moved focus out of the opener.
+    expect(screen.getAllByTestId('workbench-help')).toHaveLength(1)
     expect(document.activeElement).not.toBe(opener)
 
-    rerender(<div />)
-    expect(onClose).not.toHaveBeenCalled()
+    // Unmounting (what the parent does for BOTH close paths) restores focus to
+    // the control that opened the guide exactly once, and never calls onClose:
+    // the parent owns the open state, not the dialog.
+    unmount()
     expect(document.activeElement).toBe(opener)
+    expect(onClose).not.toHaveBeenCalled()
     opener.remove()
   })
 
@@ -231,33 +376,6 @@ describe('rd-7 WorkbenchHelp — one native modal guide', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
-  it('wraps Tab and Shift+Tab inside the guide at the boundary', () => {
-    render(<WorkbenchHelp onClose={() => undefined} />)
-    const body = screen.getByTestId('workbench-help-body')
-    const close = screen.getByTestId('help-close')
-
-    // Tab on the last stop wraps to the first (the event is consumed).
-    close.focus()
-    expect(fireEvent.keyDown(close, { key: 'Tab' })).toBe(false)
-    expect(document.activeElement).toBe(body)
-
-    // Shift+Tab on the first stop wraps to the last…
-    body.focus()
-    expect(fireEvent.keyDown(body, { key: 'Tab', shiftKey: true })).toBe(false)
-    expect(document.activeElement).toBe(close)
-
-    // …and Shift+Tab from the reading-start title also lands on the last stop.
-    const title = document.getElementById('workbench-help-title')
-    title?.focus()
-    expect(fireEvent.keyDown(title as HTMLElement, { key: 'Tab', shiftKey: true })).toBe(false)
-    expect(document.activeElement).toBe(close)
-
-    // A Tab that stays inside is never consumed.
-    body.focus()
-    expect(fireEvent.keyDown(body, { key: 'Tab' })).toBe(true)
-    expect(document.activeElement).toBe(body)
-  })
-
   it('invokes the latest onClose even when the parent passes a fresh callback', () => {
     const first = vi.fn()
     const second = vi.fn()
@@ -268,27 +386,11 @@ describe('rd-7 WorkbenchHelp — one native modal guide', () => {
     expect(second).toHaveBeenCalledTimes(1)
   })
 
-  it('survives StrictMode’s double effect (one modal, one focus restore)', () => {
-    const onClose = vi.fn()
-    const opener = document.createElement('button')
-    document.body.append(opener)
-    opener.focus()
-    const { unmount } = render(
-      <StrictMode>
-        <WorkbenchHelp onClose={onClose} />
-      </StrictMode>,
-    )
-    expect(dialog().tagName).toBe('DIALOG')
-    unmount()
-    expect(document.activeElement).toBe(opener)
-    expect(onClose).not.toHaveBeenCalled()
-    opener.remove()
-  })
-
-  it('carries no dataset value, no file name and no telemetry call', () => {
-    const emit = vi.fn()
+  it('carries no dataset value, no file name and no link out', () => {
     // The component takes no telemetry context at all: rendering it inside the
-    // provider-less tree below would throw if it ever reached for one.
+    // provider-less tree below would throw if it ever reached for one. There is
+    // no `emit` spy to assert on — `WorkbenchHelp` has no telemetry seam (its
+    // props are `onClose` only), so such an assertion could never fail.
     render(<WorkbenchHelp onClose={() => undefined} />)
     const text = dialog().textContent ?? ''
     expect(text).not.toMatch(/\.parquet|\.csv|\.jsonl|\.json\b/i)
@@ -296,7 +398,6 @@ describe('rd-7 WorkbenchHelp — one native modal guide', () => {
     expect(text).not.toMatch(/[/\\][\w.-]+[/\\]/)
     // No link out and no image: the guide is text only.
     expect(dialog().querySelectorAll('a, img, iframe, form')).toHaveLength(0)
-    expect(emit).not.toHaveBeenCalled()
   })
 })
 
@@ -312,86 +413,115 @@ describe('rd-7 WorkbenchHelp — one native modal guide', () => {
  * the browser's native top-layer inertness, which has no jsdom equivalent, so
  * `tests/e2e/workbench-help.spec.ts` proves it with real pointer and keyboard
  * events instead of a fake here.
+ *
+ * Each row asserts the same three beats: the opener is disabled while the
+ * surface owns the modal, a click on it does not open the guide, and the opener
+ * is enabled again once that surface closes. The Settings panel's OWN focus
+ * return is not tested here: it is not Help behaviour at all (owner:
+ * `tests/e2e/workbench-help.spec.ts`, "each close returns its own focus").
  */
+interface GuardRow {
+  readonly surface: string
+  /** Click to open the surface, or `null` when it opens with the frame. */
+  readonly openVia: string | null
+  readonly closeVia: string
+  /** True when the surface needs the ready frame (the export dialog lives in it). */
+  readonly ready: boolean
+  /** True when the surface IS the first-run disclosure (it opens with the frame). */
+  readonly firstRun: boolean
+  /**
+   * A marker that exists only while the surface is open. Settings has none: its
+   * dialog is always rendered and `hidden`-toggled, so an existence check there
+   * could never fail.
+   */
+  readonly openMarker: string | null
+}
+
+const GUARD_ROWS: readonly GuardRow[] = [
+  {
+    surface: 'the export dialog',
+    openVia: 'export-open',
+    closeVia: 'export-close',
+    ready: true,
+    firstRun: false,
+    openMarker: 'export-dialog',
+  },
+  {
+    surface: 'the telemetry Settings panel',
+    openVia: 'settings-toggle',
+    closeVia: 'settings-close',
+    ready: false,
+    firstRun: false,
+    openMarker: null,
+  },
+  {
+    surface: 'the first-run telemetry disclosure',
+    openVia: null,
+    closeVia: 'telemetry-keep-on',
+    ready: false,
+    firstRun: true,
+    openMarker: 'telemetry-disclosure',
+  },
+]
+
 describe('rd-7 Help modal arbitration (one owned surface at a time)', () => {
-  it('disables the guide opener while the export dialog is open, and re-enables it on close', async () => {
-    render(<App telemetry={fakeRuntime({ shouldShowDisclosure: () => false })} />)
-    // The export dialog lives in the ready frame's Export section.
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-    await screen.findByTestId('export-open')
-    expect(helpOpener().disabled).toBe(false)
+  it.each(GUARD_ROWS)('disables the guide opener while $surface is open', async (row) => {
+    // The first-run disclosure is the one surface that must be open on mount;
+    // every other row starts from a shell with no modal owner.
+    render(
+      <App telemetry={fakeRuntime(row.firstRun ? {} : { shouldShowDisclosure: () => false })} />,
+    )
+    if (row.ready) {
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('open-button'))
+      })
+      await screen.findByTestId('export-open')
+    }
+    if (row.openVia !== null) {
+      // Baseline: nothing owns the modal, so the guide opener is reachable.
+      expect(helpOpener().disabled).toBe(false)
+      fireEvent.click(screen.getByTestId(row.openVia))
+    }
 
-    fireEvent.click(screen.getByTestId('export-open'))
-    expect(screen.getByTestId('export-dialog')).toBeTruthy()
+    if (row.openMarker !== null) expect(screen.getByTestId(row.openMarker)).toBeTruthy()
     expect(helpOpener().disabled).toBe(true)
+    // Disabled — not merely ignored: a synthetic activation opens nothing.
     fireEvent.click(screen.getByTestId('help-open'))
     expect(screen.queryByTestId('workbench-help')).toBeNull()
 
-    fireEvent.click(screen.getByTestId('export-close'))
-    expect(screen.queryByTestId('export-dialog')).toBeNull()
+    fireEvent.click(screen.getByTestId(row.closeVia))
     expect(helpOpener().disabled).toBe(false)
+    if (row.openMarker !== null) expect(screen.queryByTestId(row.openMarker)).toBeNull()
   })
 
-  it('disables the guide opener while the telemetry Settings panel is open', () => {
-    render(<App telemetry={fakeRuntime({ shouldShowDisclosure: () => false })} />)
-    fireEvent.click(screen.getByTestId('settings-toggle'))
-    expect(screen.getByTestId('settings-dialog')).toBeTruthy()
-    expect(helpOpener().disabled).toBe(true)
-
-    fireEvent.click(screen.getByTestId('settings-close'))
-    expect(helpOpener().disabled).toBe(false)
-  })
-
-  it('returns focus to the Settings toggle when the panel closes from its own control', () => {
-    render(<App telemetry={fakeRuntime({ shouldShowDisclosure: () => false })} />)
-    const toggle = screen.getByTestId('settings-toggle')
-    toggle.focus()
-    fireEvent.click(toggle)
-    fireEvent.click(screen.getByTestId('settings-close'))
-    expect(document.activeElement).toBe(screen.getByTestId('settings-toggle'))
-  })
-
-  it('disables the guide opener while the first-run telemetry disclosure is open', () => {
-    render(<App telemetry={fakeRuntime()} />)
-    expect(screen.getByTestId('telemetry-disclosure')).toBeTruthy()
-    expect(helpOpener().disabled).toBe(true)
-    fireEvent.click(screen.getByTestId('help-open'))
-    expect(screen.queryByTestId('workbench-help')).toBeNull()
-
-    fireEvent.click(screen.getByTestId('telemetry-keep-on'))
-    expect(screen.queryByTestId('telemetry-disclosure')).toBeNull()
-    expect(helpOpener().disabled).toBe(false)
-  })
-
-  it('opens from the header, and Escape closes it back onto the opener', () => {
-    render(<App telemetry={fakeRuntime({ shouldShowDisclosure: () => false })} />)
-    const opener = screen.getByTestId('help-open')
-    opener.focus()
-    fireEvent.click(opener)
-
-    const dialog = screen.getByTestId('workbench-help')
-    expect(dialog).toBeTruthy()
-    expect(document.activeElement).not.toBe(opener)
-    expect(dialog.contains(document.activeElement)).toBe(true)
-    // The opener stays enabled (it is the focus-return target) but the guide is
-    // the only dialog on the page.
-    expect(screen.queryByTestId('export-dialog')).toBeNull()
-    expect(screen.queryByTestId('settings-dialog')).toBeTruthy()
-
-    const cancel = new Event('cancel', { cancelable: true })
-    fireEvent(dialog, cancel)
-    expect(screen.queryByTestId('workbench-help')).toBeNull()
-    expect(document.activeElement).toBe(screen.getByTestId('help-open'))
-  })
-
-  it('closes from the Close control and returns focus to the opener', () => {
+  /**
+   * Both close paths, at App level: the guide opens from the header and gives
+   * focus back to that header control, whether it closes through the native
+   * `cancel` event (Esc) or through its own Close control.
+   */
+  it.each([
+    { via: 'the native cancel (Esc) event', how: 'cancel' as const },
+    { via: 'the Close control', how: 'control' as const },
+  ])('closes through $via and returns focus to the opener', ({ how }) => {
     render(<App telemetry={fakeRuntime({ shouldShowDisclosure: () => false })} />)
     const opener = helpOpener()
     opener.focus()
     fireEvent.click(opener)
-    fireEvent.click(screen.getByTestId('help-close'))
+
+    const surface = screen.getByTestId('workbench-help')
+    // Focus is inside the guide, not on the opener it came from.
+    expect(document.activeElement).not.toBe(opener)
+    expect(surface.contains(document.activeElement)).toBe(true)
+    // The guide is the only dialog that can be open here: Export is rendered
+    // only while open (Settings is the always-rendered, hidden panel).
+    expect(screen.queryByTestId('export-dialog')).toBeNull()
+
+    if (how === 'cancel') {
+      fireEvent(surface, new Event('cancel', { cancelable: true }))
+    } else {
+      fireEvent.click(screen.getByTestId('help-close'))
+    }
+
     expect(screen.queryByTestId('workbench-help')).toBeNull()
     expect(document.activeElement).toBe(screen.getByTestId('help-open'))
   })

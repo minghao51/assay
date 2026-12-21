@@ -582,7 +582,7 @@
         "node": ">=20"
       },
       "peerDependencies": null,
-      "useSiteCount": 77,
+      "useSiteCount": 69,
       "useSites": [
         {
           "file": ".github/workflows/ci.yml",
@@ -640,7 +640,7 @@
         },
         {
           "file": "tests/e2e/csv-preview.spec.ts",
-          "line": 499,
+          "line": 239,
           "via": "dynamic-import",
           "symbols": []
         }
@@ -662,7 +662,7 @@
       "workspaceTarget": null,
       "engines": null,
       "peerDependencies": {},
-      "useSiteCount": 192,
+      "useSiteCount": 185,
       "useSites": [
         {
           "file": "netlify/functions/collect.ts",
@@ -1165,7 +1165,7 @@
       "workspaceTarget": "packages/contracts",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 5,
+      "useSiteCount": 4,
       "useSites": [
         {
           "file": "apps/cli/src/node-executor.ts",
@@ -1178,12 +1178,6 @@
           "line": 58,
           "via": "import",
           "symbols": ["parseContract", "describeContractError"]
-        },
-        {
-          "file": "apps/cli/src/validate.integration.test.ts",
-          "line": 32,
-          "via": "import",
-          "symbols": ["parseContract"]
         },
         {
           "file": "apps/cli/src/validate.ts",
@@ -1345,7 +1339,7 @@
       "workspaceTarget": "packages/engine-duckdb",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 30,
+      "useSiteCount": 27,
       "useSites": [
         {
           "file": "apps/cli/src/connection.ts",
@@ -1361,7 +1355,7 @@
         },
         {
           "file": "apps/cli/src/dcr.test.ts",
-          "line": 17,
+          "line": 16,
           "via": "import-type",
           "symbols": ["PipelineRunNodeResult", "PipelineRunResult"]
         },
@@ -1402,16 +1396,28 @@
           "symbols": ["EngineRowDiffResult"]
         },
         {
-          "file": "apps/cli/src/diff-report.test.ts",
-          "line": 35,
-          "via": "dynamic-import",
-          "symbols": []
-        },
-        {
           "file": "apps/cli/src/diff.ts",
           "line": 44,
           "via": "import",
           "symbols": ["ROW_DIFF_SAMPLE_HARD_MAX"]
+        },
+        {
+          "file": "apps/cli/src/node-executor.ts",
+          "line": 129,
+          "via": "import-type",
+          "symbols": [
+            "EngineRowDiffAspect",
+            "EngineRowDiffPlan",
+            "EngineRowDiffResult",
+            "EngineValidationPlan",
+            "EngineValidationResult",
+            "EngineValidationRuleResult",
+            "PipelineRunCompilers",
+            "PipelineRunDiffCompilerInput",
+            "PipelineRunEngineOps",
+            "PipelineRunValidationCompilerInput",
+            "RowDiffSampleRow"
+          ]
         }
       ],
       "useSitesTruncated": true,
@@ -1431,7 +1437,7 @@
       "workspaceTarget": "packages/pipeline",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 12,
+      "useSiteCount": 11,
       "useSites": [
         {
           "file": "apps/cli/src/dcr.integration.test.ts",
@@ -1442,12 +1448,6 @@
         {
           "file": "apps/cli/src/dcr.test.ts",
           "line": 15,
-          "via": "import",
-          "symbols": ["parseDcr", "serializeDcr"]
-        },
-        {
-          "file": "apps/cli/src/dcr.test.ts",
-          "line": 16,
           "via": "import-type",
           "symbols": ["PipelineV1"]
         },
@@ -1501,6 +1501,17 @@
           "line": 12,
           "via": "import-type",
           "symbols": ["PipelineV1"]
+        },
+        {
+          "file": "apps/cli/src/report-pipeline.ts",
+          "line": 43,
+          "via": "import",
+          "symbols": [
+            "describePipelineError",
+            "isDataNode",
+            "materializationOf",
+            "sanitizePipelineText"
+          ]
         }
       ],
       "useSitesTruncated": true,
@@ -1628,7 +1639,7 @@
       "workspaceTarget": "packages/validation",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 7,
+      "useSiteCount": 6,
       "useSites": [
         {
           "file": "apps/cli/src/connection.ts",
@@ -1653,12 +1664,6 @@
           "line": 149,
           "via": "import-type",
           "symbols": ["EngineSchema"]
-        },
-        {
-          "file": "apps/cli/src/validate.integration.test.ts",
-          "line": 30,
-          "via": "import",
-          "symbols": ["compileContract"]
         },
         {
           "file": "apps/cli/src/validate.ts",
@@ -1960,7 +1965,7 @@
           "file": "apps/cli/src/diff-report.test.ts",
           "line": 9,
           "via": "import",
-          "symbols": ["describe", "expect", "it", "vi"]
+          "symbols": ["describe", "expect", "it"]
         },
         {
           "file": "apps/cli/src/diff.integration.test.ts",
@@ -1994,7 +1999,7 @@
         },
         {
           "file": "apps/cli/src/profile.integration.test.ts",
-          "line": 17,
+          "line": 18,
           "via": "import",
           "symbols": ["beforeAll", "describe", "expect", "it"]
         }
@@ -2117,7 +2122,7 @@
       "workspaceTarget": "packages/domain",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 31,
+      "useSiteCount": 30,
       "useSites": [
         {
           "file": "apps/vscode/src/pure/cell-input.ts",
@@ -2153,7 +2158,7 @@
           "file": "apps/vscode/src/pure/edit-controller.test.ts",
           "line": 3,
           "via": "import",
-          "symbols": ["baseRowId", "effectiveRowIds", "overlayEdit"]
+          "symbols": ["baseRowId"]
         },
         {
           "file": "apps/vscode/src/pure/edit-controller.test.ts",
@@ -2163,13 +2168,7 @@
         },
         {
           "file": "apps/vscode/src/pure/edit-controller.test.ts",
-          "line": 118,
-          "via": "dynamic-import",
-          "symbols": []
-        },
-        {
-          "file": "apps/vscode/src/pure/edit-controller.test.ts",
-          "line": 169,
+          "line": 131,
           "via": "dynamic-import",
           "symbols": []
         },
@@ -2178,6 +2177,12 @@
           "line": 4,
           "via": "import-type",
           "symbols": ["CellValue", "EditOp", "OverlayBase", "TransformationHistory"]
+        },
+        {
+          "file": "apps/vscode/src/pure/edit-controller.ts",
+          "line": 5,
+          "via": "import",
+          "symbols": ["appendOp", "emptyHistory", "insertRowId", "redo", "stateAtCursor", "undo"]
         }
       ],
       "useSitesTruncated": true,
@@ -2772,7 +2777,7 @@
       "workspaceTarget": "packages/contracts",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 24,
+      "useSiteCount": 23,
       "useSites": [
         {
           "file": "apps/web/src/App.pipeline.test.tsx",
@@ -2862,7 +2867,7 @@
         },
         {
           "file": "apps/web/src/App.repair.test.tsx",
-          "line": 128,
+          "line": 132,
           "via": "dynamic-import",
           "symbols": []
         },
@@ -3280,13 +3285,19 @@
       "workspaceTarget": "packages/pipeline",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 13,
+      "useSiteCount": 14,
       "useSites": [
         {
           "file": "apps/web/src/pipeline/dcr-export.test.ts",
-          "line": 23,
+          "line": 24,
           "via": "import",
-          "symbols": ["parseDcr", "parsePipeline", "serializeDcr"]
+          "symbols": ["parsePipeline"]
+        },
+        {
+          "file": "apps/web/src/pipeline/dcr-export.test.ts",
+          "line": 25,
+          "via": "import-type",
+          "symbols": ["PipelineV1"]
         },
         {
           "file": "apps/web/src/pipeline/dcr-export.ts",
@@ -3335,12 +3346,6 @@
           "line": 6,
           "via": "import-type",
           "symbols": ["PipelineV1"]
-        },
-        {
-          "file": "apps/web/src/pipeline/PipelinePanel.tsx",
-          "line": 4,
-          "via": "import-type",
-          "symbols": ["PipelineError"]
         }
       ],
       "useSitesTruncated": true,
@@ -3360,8 +3365,14 @@
       "workspaceTarget": "packages/telemetry",
       "engines": null,
       "peerDependencies": null,
-      "useSiteCount": 17,
+      "useSiteCount": 22,
       "useSites": [
+        {
+          "file": "apps/web/src/App.telemetry.test.tsx",
+          "line": 6,
+          "via": "import",
+          "symbols": ["BUILD_CHANNELS", "OS_FAMILIES"]
+        },
         {
           "file": "apps/web/src/App.tsx",
           "line": 15,
@@ -3387,48 +3398,34 @@
           "symbols": ["bucketColumnCount", "bucketRowCount", "bucketSize"]
         },
         {
+          "file": "apps/web/src/sql/SqlPanel.run.test.tsx",
+          "line": 13,
+          "via": "import",
+          "symbols": ["DURATION_BUCKETS"]
+        },
+        {
+          "file": "apps/web/src/sql/SqlPanel.run.test.tsx",
+          "line": 14,
+          "via": "import-type",
+          "symbols": ["TelemetryPayload"]
+        },
+        {
+          "file": "apps/web/src/sql/SqlPanel.telemetry.test.tsx",
+          "line": 5,
+          "via": "import",
+          "symbols": ["DURATION_BUCKETS"]
+        },
+        {
+          "file": "apps/web/src/sql/SqlPanel.telemetry.test.tsx",
+          "line": 6,
+          "via": "import-type",
+          "symbols": ["QueryKind", "TelemetryPayload"]
+        },
+        {
           "file": "apps/web/src/sql/SqlPanel.tsx",
           "line": 6,
           "via": "import",
           "symbols": ["bucketRowCount"]
-        },
-        {
-          "file": "apps/web/src/sql/SqlPanel.tsx",
-          "line": 7,
-          "via": "import-type",
-          "symbols": ["QueryKind"]
-        },
-        {
-          "file": "apps/web/src/telemetry/config.ts",
-          "line": 17,
-          "via": "import-type",
-          "symbols": ["BuildChannel"]
-        },
-        {
-          "file": "apps/web/src/telemetry/emit.ts",
-          "line": 12,
-          "via": "import-type",
-          "symbols": [
-            "DiffOutcome",
-            "DurationBucket",
-            "ExportOutcome",
-            "FormatKind",
-            "OpenFailureReason",
-            "SuccessOutcome",
-            "ValidationOutcome"
-          ]
-        },
-        {
-          "file": "apps/web/src/telemetry/emit.ts",
-          "line": 21,
-          "via": "import",
-          "symbols": ["bucketDuration"]
-        },
-        {
-          "file": "apps/web/src/telemetry/runtime.test.ts",
-          "line": 4,
-          "via": "import-type",
-          "symbols": ["TelemetryEvent"]
         }
       ],
       "useSitesTruncated": true,
@@ -3553,7 +3550,7 @@
         "react": "^18.0.0 || ^19.0.0",
         "react-dom": "^18.0.0 || ^19.0.0"
       },
-      "useSiteCount": 81,
+      "useSiteCount": 83,
       "useSites": [
         {
           "file": "apps/web/src/App.capability-tour.test.tsx",
@@ -3637,61 +3634,61 @@
       "useSites": [
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 119,
+          "line": 121,
           "via": "module-types",
           "symbols": ["react"]
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 133,
+          "line": 135,
           "via": "module-types",
           "symbols": ["react"]
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 147,
+          "line": 149,
           "via": "module-types",
           "symbols": ["react"]
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 161,
+          "line": 163,
           "via": "module-types",
           "symbols": ["react"]
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 175,
+          "line": 177,
           "via": "module-types",
           "symbols": ["react"]
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 189,
+          "line": 191,
           "via": "module-types",
           "symbols": ["react"]
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 203,
+          "line": 205,
           "via": "module-types",
           "symbols": ["react"]
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 217,
+          "line": 219,
           "via": "module-types",
           "symbols": ["react"]
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 230,
+          "line": 232,
           "via": "module-types",
           "symbols": ["react"]
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 244,
+          "line": 246,
           "via": "module-types",
           "symbols": ["react"]
         }
@@ -3798,61 +3795,61 @@
       "useSites": [
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 119,
+          "line": 121,
           "via": "dynamic-import",
           "symbols": []
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 133,
+          "line": 135,
           "via": "dynamic-import",
           "symbols": []
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 147,
+          "line": 149,
           "via": "dynamic-import",
           "symbols": []
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 161,
+          "line": 163,
           "via": "dynamic-import",
           "symbols": []
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 175,
+          "line": 177,
           "via": "dynamic-import",
           "symbols": []
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 189,
+          "line": 191,
           "via": "dynamic-import",
           "symbols": []
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 203,
+          "line": 205,
           "via": "dynamic-import",
           "symbols": []
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 217,
+          "line": 219,
           "via": "dynamic-import",
           "symbols": []
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 230,
+          "line": 232,
           "via": "dynamic-import",
           "symbols": []
         },
         {
           "file": "apps/web/src/App.panel-boundary.test.tsx",
-          "line": 244,
+          "line": 246,
           "via": "dynamic-import",
           "symbols": []
         }
@@ -4016,7 +4013,7 @@
         "@vitest/coverage-istanbul": "4.1.11",
         "@vitest/ui": "4.1.11"
       },
-      "useSiteCount": 154,
+      "useSiteCount": 159,
       "useSites": [
         {
           "file": "apps/web/src/App.capability-tour.test.tsx",
@@ -4028,7 +4025,7 @@
           "file": "apps/web/src/App.column-ops.test.tsx",
           "line": 4,
           "via": "import",
-          "symbols": ["afterEach", "describe", "expect", "it", "vi"]
+          "symbols": ["afterEach", "beforeEach", "describe", "expect", "it", "vi"]
         },
         {
           "file": "apps/web/src/App.csv-review.test.tsx",
@@ -4583,7 +4580,7 @@
         "@vitest/coverage-istanbul": "4.1.11",
         "@vitest/ui": "4.1.11"
       },
-      "useSiteCount": 13,
+      "useSiteCount": 12,
       "useSites": [
         {
           "file": "packages/diff/src/bins.test.ts",
@@ -5078,7 +5075,7 @@
         },
         {
           "file": "packages/engine-duckdb/src/client.test.ts",
-          "line": 1949,
+          "line": 1679,
           "via": "import-type",
           "symbols": ["PipelineV1"]
         },
@@ -5715,19 +5712,19 @@
         },
         {
           "file": "packages/pipeline/src/dcr-conformance.test.ts",
-          "line": 34,
+          "line": 31,
           "via": "module-types",
           "symbols": ["node:fs"]
         },
         {
           "file": "packages/pipeline/src/dcr-conformance.test.ts",
-          "line": 35,
+          "line": 32,
           "via": "module-types",
           "symbols": ["node:path"]
         },
         {
           "file": "packages/pipeline/src/dcr-conformance.test.ts",
-          "line": 36,
+          "line": 33,
           "via": "module-types",
           "symbols": ["node:url"]
         },
@@ -5856,7 +5853,7 @@
         },
         {
           "file": "packages/pipeline/src/dcr-conformance.test.ts",
-          "line": 37,
+          "line": 34,
           "via": "import",
           "symbols": ["describe", "expect", "it"]
         },
@@ -6575,7 +6572,7 @@
         },
         {
           "file": "packages/validation/src/golden-plan.test.ts",
-          "line": 8,
+          "line": 7,
           "via": "import-type",
           "symbols": ["ContractV1"]
         },

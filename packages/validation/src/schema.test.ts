@@ -11,7 +11,7 @@ import { classifyColumnType, describeUnbindableType } from './schema'
  * recognized spellings).
  */
 
-describe('classifyColumnType — recognized canonical spellings', () => {
+describe('classifyColumnType — the documented family table', () => {
   it.each([
     // numeric
     ['TINYINT', 'numeric'],
@@ -44,73 +44,58 @@ describe('classifyColumnType — recognized canonical spellings', () => {
     ['UUID', 'uuid'],
     ['JSON', 'json'],
     ['BLOB', 'blob'],
-  ])('%s → %s', (type, family) => {
-    expect(classifyColumnType(type)).toBe(family)
-  })
-})
-
-describe('classifyColumnType — parameterized forms classified honestly', () => {
-  it.each([
+    // parameterized forms classified honestly
     ['DECIMAL(10,2)', 'numeric'],
     ['DECIMAL(1,0)', 'numeric'],
     ['DECIMAL(38,38)', 'numeric'],
     ['DECIMAL(38,10)', 'numeric'],
     ['VARCHAR(3)', 'textual'],
     ['VARCHAR(0)', 'textual'],
-  ])('%s → %s', (type, family) => {
-    expect(classifyColumnType(type)).toBe(family)
-  })
-
-  it.each([
-    'DECIMAL(10)', // scale is mandatory in DESCRIBE output
-    'DECIMAL(0,0)', // precision below the engine's documented range
-    'DECIMAL(39,0)', // precision above DuckDB's 38
-    'DECIMAL(5,9)', // scale > precision
-    'DECIMAL(a,b)', // non-numeric parameters
-    'DECIMAL(10, 2)', // spaces are not the canonical spelling
-    'DECIMAL()', // empty parameters
-    'VARCHAR(-1)',
-    'VARCHAR()',
-    'VARCHAR(3', // unterminated modifier
-  ])('%s → other (fail-closed)', (type) => {
-    expect(classifyColumnType(type)).toBe('other')
-  })
-})
-
-describe('classifyColumnType — arrays, nested types, unknown spellings', () => {
-  it.each([
-    'INTEGER[]',
-    'VARCHAR[]',
-    'DECIMAL(10,2)[]',
-    'INTEGER[][]',
-    'STRUCT(a INTEGER)',
-    'MAP(VARCHAR, INTEGER)',
-    'UNION(a INTEGER, b VARCHAR)',
-    'ENUM(a, b)',
+    // malformed parameterized forms fail closed
+    ['DECIMAL(10)', 'other'], // scale is mandatory in DESCRIBE output
+    ['DECIMAL(0,0)', 'other'], // precision below the engine's documented range
+    ['DECIMAL(39,0)', 'other'], // precision above DuckDB's 38
+    ['DECIMAL(5,9)', 'other'], // scale > precision
+    ['DECIMAL(a,b)', 'other'], // non-numeric parameters
+    ['DECIMAL(10, 2)', 'other'], // spaces are not the canonical spelling
+    ['DECIMAL()', 'other'], // empty parameters
+    ['VARCHAR(-1)', 'other'],
+    ['VARCHAR()', 'other'],
+    ['VARCHAR(3', 'other'], // unterminated modifier
+    // arrays, nested types, unknown spellings
+    ['INTEGER[]', 'other'],
+    ['VARCHAR[]', 'other'],
+    ['DECIMAL(10,2)[]', 'other'],
+    ['INTEGER[][]', 'other'],
+    ['STRUCT(a INTEGER)', 'other'],
+    ['MAP(VARCHAR, INTEGER)', 'other'],
+    ['UNION(a INTEGER, b VARCHAR)', 'other'],
+    ['ENUM(a, b)', 'other'],
     // Recognized DESCRIBE spellings with no bindable value family in v1 (AR-V4).
-    'INTERVAL',
-    'BIT',
-    'FOO',
-    'varchar', // case-sensitive: aliases/lowercase are not canonical output
-    'TEXT', // an alias, never engine output — refused like the m5-0 vocabulary
-    'INT',
-    '',
-  ])('%s → other', (type) => {
-    expect(classifyColumnType(type)).toBe('other')
+    ['INTERVAL', 'other'],
+    ['BIT', 'other'],
+    ['FOO', 'other'],
+    ['varchar', 'other'], // case-sensitive: aliases/lowercase are not canonical output
+    ['TEXT', 'other'], // an alias, never engine output — refused like the m5-0 vocabulary
+    ['INT', 'other'],
+    ['', 'other'],
+  ])('classifyColumnType(%s) → %s', (type, family) => {
+    expect(classifyColumnType(type)).toBe(family)
   })
 })
 
 describe('describeUnbindableType — honest rejection classes', () => {
-  it('names arrays, nested types, recognized-unbindable and unknown spellings distinctly', () => {
-    expect(describeUnbindableType('INTEGER[]')).toBe("array type 'INTEGER[]'")
-    expect(describeUnbindableType('STRUCT(a INTEGER)')).toBe("nested type 'STRUCT(a INTEGER)'")
-    expect(describeUnbindableType('FOO')).toBe("unknown engine type spelling 'FOO'")
+  it.each([
+    ['INTEGER[]', "array type 'INTEGER[]'"],
+    ['STRUCT(a INTEGER)', "nested type 'STRUCT(a INTEGER)'"],
+    ['MAP(VARCHAR, INTEGER)', "nested type 'MAP(VARCHAR, INTEGER)'"],
+    ['UNION(a INTEGER, b VARCHAR)', "nested type 'UNION(a INTEGER, b VARCHAR)'"],
+    ['ENUM(a, b)', "nested type 'ENUM(a, b)'"],
+    ['FOO', "unknown engine type spelling 'FOO'"],
     // Recognized DESCRIBE output is never called an unknown spelling (AR-V4).
-    expect(describeUnbindableType('INTERVAL')).toBe(
-      "recognized engine type 'INTERVAL' (no bindable value family in v1)",
-    )
-    expect(describeUnbindableType('BIT')).toBe(
-      "recognized engine type 'BIT' (no bindable value family in v1)",
-    )
+    ['INTERVAL', "recognized engine type 'INTERVAL' (no bindable value family in v1)"],
+    ['BIT', "recognized engine type 'BIT' (no bindable value family in v1)"],
+  ])('describeUnbindableType(%s) → %s', (type, description) => {
+    expect(describeUnbindableType(type)).toBe(description)
   })
 })

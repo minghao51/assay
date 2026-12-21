@@ -31,6 +31,14 @@ function abortError(): Error {
   return error
 }
 
+const PICKER_ROWS: readonly {
+  readonly format: 'jsonl' | 'parquet'
+  readonly suggestedName: string
+}[] = [
+  { format: 'jsonl', suggestedName: 'assay-export.jsonl' },
+  { format: 'parquet', suggestedName: 'assay-export.parquet' },
+]
+
 describe('detectSaveCapabilities — existence only, no user data', () => {
   it('reports the save picker only when it is a function', () => {
     expect(detectSaveCapabilities({ showSaveFilePicker: () => undefined })).toEqual({
@@ -50,20 +58,23 @@ describe('requestSaveDestination — established picker patterns', () => {
     ).resolves.toEqual({ via: 'download' })
   })
 
-  it('asks the save picker with a privacy-safe suggested name and returns the handle', async () => {
-    const handle = fakeHandle([])
-    const pick = vi.fn(async () => handle)
-    const destination = await requestSaveDestination('jsonl', {
-      capabilities: { fileSavePicker: true },
-      showSaveFilePicker: pick,
-      // FSA-opened source, provably a different entry — the only session
-      // shape still offered the picker (m4-5 fix round 2).
-      sourceIdentity: fsaIdentity(false),
-    })
-    expect(destination).toEqual({ via: 'file-system-access', handle })
-    // Engine-generated-looking name; never the opened source's name (ADR 0025).
-    expect(pick).toHaveBeenCalledWith({ suggestedName: 'assay-export.jsonl' })
-  })
+  it.each(PICKER_ROWS)(
+    'asks the save picker with a privacy-safe suggested name for $format and returns the handle',
+    async ({ format, suggestedName }) => {
+      const handle = fakeHandle([])
+      const pick = vi.fn(async () => handle)
+      const destination = await requestSaveDestination(format, {
+        capabilities: { fileSavePicker: true },
+        showSaveFilePicker: pick,
+        // FSA-opened source, provably a different entry — the only session
+        // shape still offered the picker (m4-5 fix round 2).
+        sourceIdentity: fsaIdentity(false),
+      })
+      expect(destination).toEqual({ via: 'file-system-access', handle })
+      // Engine-generated-looking name; never the opened source's name (ADR 0025).
+      expect(pick).toHaveBeenCalledWith({ suggestedName })
+    },
+  )
 
   it('resolves null when the user dismisses the picker (AbortError)', async () => {
     await expect(
@@ -132,17 +143,6 @@ describe('requestSaveDestination — same-source refusal for FSA-opened sources'
     expect(writes).toHaveLength(0)
   })
 
-  it('lets a provably different destination through with its handle', async () => {
-    const writes: Uint8Array[] = []
-    const handle = fakeHandle(writes)
-    const destination = await requestSaveDestination('parquet', {
-      capabilities: { fileSavePicker: true },
-      showSaveFilePicker: async () => handle,
-      sourceIdentity: fsaIdentity(false),
-    })
-    expect(destination).toEqual({ via: 'file-system-access', handle })
-  })
-
   it('fails closed when the authoritative same-entry verdict cannot be obtained', async () => {
     // A refused lookalike costs the user a re-pick; a wrongly allowed
     // same-entry write destroys the opened file. Doubt refuses.
@@ -164,7 +164,7 @@ const result = {
 } as const
 
 describe('writeExportCopy — reads OPFS scratch and delivers to the destination', () => {
-  it('writes the OPFS bytes into a picked handle and reports the strategy', async () => {
+  it('writes the OPFS bytes into a picked handle once and reports the strategy', async () => {
     const writes: Uint8Array[] = []
     const readBytes = vi.fn(async () => new Uint8Array([1, 2, 3]))
     const strategy = await writeExportCopy(
@@ -174,6 +174,8 @@ describe('writeExportCopy — reads OPFS scratch and delivers to the destination
     )
     expect(strategy).toBe('file-system-access')
     expect(readBytes).toHaveBeenCalledWith('assay-exports/assay-export-1.csv')
+    // Exactly one write of the bytes the engine materialized.
+    expect(writes).toHaveLength(1)
     expect(Array.from(writes[0]!)).toEqual([1, 2, 3])
   })
 
@@ -189,14 +191,16 @@ describe('writeExportCopy — reads OPFS scratch and delivers to the destination
     expect(delivered).toEqual([{ name: 'assay-export.csv', type: 'text/csv', size: 3 }])
   })
 
-  it('propagates a scratch read failure so the caller can report it', async () => {
+  it('propagates a download-delivery failure on the fallback path', async () => {
+    const deliveryError = new Error('the anchor click was blocked')
     await expect(
       writeExportCopy({ via: 'download' }, result, {
-        readBytes: async () => {
-          throw new Error('scratch entry missing')
+        readBytes: async () => bytes,
+        deliverDownload: () => {
+          throw deliveryError
         },
       }),
-    ).rejects.toThrow('scratch entry missing')
+    ).rejects.toBe(deliveryError)
   })
 })
 
@@ -257,92 +261,118 @@ function probeWritable(plan: WritablePlan = {}): WritableProbe {
 
 const bytes = new Uint8Array([1, 2, 3])
 
-describe('writeExportCopy — the writable failure lifecycle (B03)', () => {
-  it('reads first: a read failure never creates or touches a writable', async () => {
-    const readError = new Error('scratch entry missing')
-    const probe = probeWritable()
-    const rejection = writeExportCopy({ via: 'file-system-access', handle: probe.handle }, result, {
-      readBytes: async () => {
-        throw readError
-      },
-    })
-    await expect(rejection).rejects.toBe(readError)
-    expect(probe.createCalls()).toBe(0)
-    expect(probe.calls).toEqual([])
-  })
+const WRITE_ERROR = new Error('write failed')
+const ABORT_ERROR = new Error('abort failed')
+const CLOSE_ERROR = new Error('close failed')
 
-  it('propagates a createWritable failure without calling methods on a missing writable', async () => {
+const WRITABLE_ROWS: readonly {
+  readonly name: string
+  readonly plan: WritablePlan
+  readonly expectedRejection: Error | null
+  readonly expectedCalls: readonly WritableCall[]
+  readonly expectedAbortReasons: number
+}[] = [
+  {
+    // No close after a failed write (never a success path), one abort.
+    name: 'failed write aborts once and keeps the write failure',
+    plan: { write: WRITE_ERROR },
+    expectedRejection: WRITE_ERROR,
+    expectedCalls: ['write', 'abort'],
+    expectedAbortReasons: 1,
+  },
+  {
+    // An abort that itself rejects is swallowed: replacing the primary
+    // rejection with the cleanup's error would misreport why the export failed.
+    name: 'failed abort does not replace the primary rejection',
+    plan: { write: WRITE_ERROR, abort: ABORT_ERROR },
+    expectedRejection: WRITE_ERROR,
+    expectedCalls: ['write', 'abort'],
+    expectedAbortReasons: 1,
+  },
+  {
+    name: 'writable without abort still rejects with the write failure',
+    plan: { write: WRITE_ERROR, abort: 'absent' },
+    expectedRejection: WRITE_ERROR,
+    expectedCalls: ['write'],
+    expectedAbortReasons: 0,
+  },
+  {
+    // A close failure still gets one best-effort abort; the close failure stays
+    // the rejection the caller reports.
+    name: 'failed close aborts best effort and keeps the close failure',
+    plan: { close: CLOSE_ERROR },
+    expectedRejection: CLOSE_ERROR,
+    expectedCalls: ['write', 'close', 'abort'],
+    expectedAbortReasons: 1,
+  },
+  {
+    // A successful close is the only path that resolves; never aborts.
+    name: 'success closes exactly once and never aborts',
+    plan: {},
+    expectedRejection: null,
+    expectedCalls: ['write', 'close'],
+    expectedAbortReasons: 0,
+  },
+]
+
+const READ_FAILURE_ROWS: readonly {
+  readonly name: string
+  readonly via: 'download' | 'file-system-access'
+}[] = [
+  { name: 'download delivery', via: 'download' },
+  { name: 'FSA write path', via: 'file-system-access' },
+]
+
+describe('writeExportCopy — the writable failure lifecycle (B03)', () => {
+  it.each(READ_FAILURE_ROWS)(
+    '$name: propagates a scratch read failure and reads before any writable exists',
+    async ({ via }) => {
+      const readError = new Error('scratch entry missing')
+      const probe = via === 'file-system-access' ? probeWritable() : null
+      const destination =
+        probe === null
+          ? ({ via: 'download' } as const)
+          : ({ via: 'file-system-access', handle: probe.handle } as const)
+      const rejection = writeExportCopy(destination, result, {
+        readBytes: async () => {
+          throw readError
+        },
+      })
+      await expect(rejection).rejects.toBe(readError)
+      if (probe !== null) {
+        // The writable is never created — a read failure never touches one.
+        expect(probe.createCalls()).toBe(0)
+        expect(probe.calls).toEqual([])
+      }
+    },
+  )
+
+  it('propagates a createWritable failure without retrying the acquisition', async () => {
     const createError = new Error('the picker handle was disconnected')
-    const calls: WritableCall[] = []
-    const handle: SaveFileHandle = {
-      createWritable: async () => {
-        throw createError
-      },
-    }
+    const createWritable = vi.fn(async () => {
+      throw createError
+    })
+    const handle: SaveFileHandle = { createWritable }
     await expect(
       writeExportCopy({ via: 'file-system-access', handle }, result, {
         readBytes: async () => bytes,
       }),
     ).rejects.toBe(createError)
-    expect(calls).toEqual([])
+    expect(createWritable).toHaveBeenCalledTimes(1)
   })
 
-  it('aborts once after a failed write and keeps the write failure as the rejection', async () => {
-    const writeError = new Error('write failed')
-    const probe = probeWritable({ write: writeError })
-    await expect(
-      writeExportCopy({ via: 'file-system-access', handle: probe.handle }, result, {
-        readBytes: async () => bytes,
-      }),
-    ).rejects.toBe(writeError)
-    // No close after a failed write (never a success path), one abort.
-    expect(probe.calls).toEqual(['write', 'abort'])
-    expect(probe.abortReasons).toHaveLength(1)
-  })
-
-  it('does not replace the primary rejection when abort itself fails', async () => {
-    const writeError = new Error('write failed')
-    const abortError = new Error('abort failed')
-    const probe = probeWritable({ write: writeError, abort: abortError })
-    await expect(
-      writeExportCopy({ via: 'file-system-access', handle: probe.handle }, result, {
-        readBytes: async () => bytes,
-      }),
-    ).rejects.toBe(writeError)
-    expect(probe.calls).toEqual(['write', 'abort'])
-  })
-
-  it('still rejects with the write failure when the writable has no abort', async () => {
-    const writeError = new Error('write failed')
-    const probe = probeWritable({ write: writeError, abort: 'absent' })
-    await expect(
-      writeExportCopy({ via: 'file-system-access', handle: probe.handle }, result, {
-        readBytes: async () => bytes,
-      }),
-    ).rejects.toBe(writeError)
-    expect(probe.calls).toEqual(['write'])
-  })
-
-  it('aborts after a close failure, best effort, keeping the close failure', async () => {
-    const closeError = new Error('close failed')
-    const probe = probeWritable({ close: closeError })
-    await expect(
-      writeExportCopy({ via: 'file-system-access', handle: probe.handle }, result, {
-        readBytes: async () => bytes,
-      }),
-    ).rejects.toBe(closeError)
-    expect(probe.calls).toEqual(['write', 'close', 'abort'])
-  })
-
-  it('closes exactly once and never aborts on the success path', async () => {
-    const probe = probeWritable()
-    await expect(
-      writeExportCopy({ via: 'file-system-access', handle: probe.handle }, result, {
-        readBytes: async () => bytes,
-      }),
-    ).resolves.toBe('file-system-access')
-    expect(probe.calls).toEqual(['write', 'close'])
-    expect(probe.abortReasons).toEqual([])
+  it.each(WRITABLE_ROWS)('writable lifecycle — $name', async (row) => {
+    const probe = probeWritable(row.plan)
+    const rejection = writeExportCopy({ via: 'file-system-access', handle: probe.handle }, result, {
+      readBytes: async () => bytes,
+    })
+    if (row.expectedRejection === null) {
+      await expect(rejection).resolves.toBe('file-system-access')
+    } else {
+      await expect(rejection).rejects.toBe(row.expectedRejection)
+    }
+    expect(probe.calls).toEqual(row.expectedCalls)
+    expect(probe.abortReasons).toHaveLength(row.expectedAbortReasons)
     expect(probe.createCalls()).toBe(1)
   })
 
@@ -359,17 +389,5 @@ describe('writeExportCopy — the writable failure lifecycle (B03)', () => {
     expect(typeof reason).toBe('string')
     expect(String(reason)).not.toContain(result.path)
     expect(String(reason)).not.toContain('COPY')
-  })
-
-  it('propagates a download-delivery failure on the fallback path', async () => {
-    const deliveryError = new Error('the anchor click was blocked')
-    await expect(
-      writeExportCopy({ via: 'download' }, result, {
-        readBytes: async () => bytes,
-        deliverDownload: () => {
-          throw deliveryError
-        },
-      }),
-    ).rejects.toBe(deliveryError)
   })
 })

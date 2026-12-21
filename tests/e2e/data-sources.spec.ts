@@ -36,9 +36,10 @@ test('real Chromium reports the File System Access capabilities the package dete
   await expect(page.getByTestId('source-status')).toHaveText('idle')
 })
 
-test('File System Access path: picking a synthesized handle → open() + metadata() work', async ({
+test('both picker paths in real Chromium: synthesized handle and hidden-input fallback', async ({
   page,
 }) => {
+  // --- File System Access path: synthesized OPFS handle. ---
   await page.goto(HARNESS_URL)
   await page.getByRole('button', { name: /File System Access API/ }).click()
 
@@ -57,11 +58,8 @@ test('File System Access path: picking a synthesized handle → open() + metadat
   // metadata(): format from the extension, exact size, no dataset bytes read.
   await expect(page.getByTestId('meta-format')).toHaveText('csv')
   await expect(page.getByTestId('meta-size')).toHaveText(String(EXPECTED_SIZE_BYTES))
-})
 
-test('input fallback path: picking through the hidden input → open() + metadata() work', async ({
-  page,
-}) => {
+  // --- Input fallback path: secret hidden input through filechooser. ---
   await page.goto(HARNESS_URL)
 
   // The package creates its input dynamically, so Playwright's file-chooser
@@ -76,9 +74,9 @@ test('input fallback path: picking through the hidden input → open() + metadat
 
   await expect(page.getByTestId('source-kind')).toHaveText('browser-file')
   await expect(page.getByTestId('handle-kind')).toHaveText('data-handle')
-  const firstId = await page.getByTestId('source-id-1').textContent()
-  expect(firstId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
-  await expect(page.getByTestId('source-id-2')).toHaveText(firstId ?? '')
+  const fallbackId = await page.getByTestId('source-id-1').textContent()
+  expect(fallbackId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)
+  await expect(page.getByTestId('source-id-2')).toHaveText(fallbackId ?? '')
   await expect(page.getByTestId('ids-match')).toHaveText('true')
 
   await expect(page.getByTestId('meta-format')).toHaveText('csv')

@@ -31,7 +31,7 @@ function flush(): Promise<void> {
 }
 
 describe('OpChannel (T2 single pending-query channel)', () => {
-  it('runs enqueued tasks one at a time, in FIFO arrival order', async () => {
+  it('runs enqueued tasks one at a time in FIFO arrival order, including 10-way concurrent enqueue', async () => {
     const channel = new OpChannel()
     const gates = [deferred<void>(), deferred<void>(), deferred<void>()]
     const events: string[] = []
@@ -67,9 +67,24 @@ describe('OpChannel (T2 single pending-query channel)', () => {
 
     // The collision guard: no two tasks were ever in flight at once.
     expect(maxInFlight).toBe(1)
+
+    const wideChannel = new OpChannel()
+    const order: number[] = []
+    const results = await Promise.all(
+      Array.from({ length: 10 }, (_, index) =>
+        wideChannel.run(async () => {
+          order.push(index)
+          return index * 2
+        }),
+      ),
+    )
+    // `Promise.all` invokes the `run` calls synchronously in array order, so
+    // arrival order is 0..9 and execution must follow it exactly.
+    expect(order).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    expect(results).toEqual([0, 2, 4, 6, 8, 10, 12, 14, 16, 18])
   })
 
-  it('delivers each task’s error only to its own caller and keeps the queue usable', async () => {
+  it('delivers errors only to their caller, survives sequential failures, and starts tasks after settled runs', async () => {
     const channel = new OpChannel()
     const boom = deferred<void>()
     const events: string[] = []
@@ -100,40 +115,19 @@ describe('OpChannel (T2 single pending-query channel)', () => {
     // and received no trace of its predecessor's error.
     await expect(after).resolves.toBe('recovered')
     expect(events).toEqual(['first', 'failing', 'after'])
-  })
 
-  it('survives many sequential failures (the queue never stays wedged)', async () => {
-    const channel = new OpChannel()
+    const failingChannel = new OpChannel()
     for (let index = 0; index < 5; index += 1) {
       await expect(
-        channel.run(async () => {
+        failingChannel.run(async () => {
           throw new Error(`fail ${index}`)
         }),
       ).rejects.toThrow(`fail ${index}`)
     }
-    await expect(channel.run(async () => 'alive')).resolves.toBe('alive')
-  })
+    await expect(failingChannel.run(async () => 'alive')).resolves.toBe('alive')
 
-  it('preserves FIFO order when many callers enqueue concurrently', async () => {
-    const channel = new OpChannel()
-    const order: number[] = []
-    const results = await Promise.all(
-      Array.from({ length: 10 }, (_, index) =>
-        channel.run(async () => {
-          order.push(index)
-          return index * 2
-        }),
-      ),
-    )
-    // `Promise.all` invokes the `run` calls synchronously in array order, so
-    // arrival order is 0..9 and execution must follow it exactly.
-    expect(order).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
-    expect(results).toEqual([0, 2, 4, 6, 8, 10, 12, 14, 16, 18])
-  })
-
-  it('starts a task that was enqueued after a synchronous (already-settled) run', async () => {
-    const channel = new OpChannel()
-    await expect(channel.run(async () => 'one')).resolves.toBe('one')
-    await expect(channel.run(async () => 'two')).resolves.toBe('two')
+    const settledChannel = new OpChannel()
+    await expect(settledChannel.run(async () => 'one')).resolves.toBe('one')
+    await expect(settledChannel.run(async () => 'two')).resolves.toBe('two')
   })
 })

@@ -89,6 +89,20 @@ claim (2026-11-21 decision — see the
   dependencies whose licenses are incompatible with AGPL for core code.
 - **Commits:** Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`…).
 - **TypeScript:** strict; no `any` without an explanatory comment.
+- **Tests:** **add a test only if you can name the bug it catches. Prefer
+  extending a parametrized test (`it.each`) over adding a new one. Never edit
+  an assertion just to make it pass** — fix the code or the premise instead.
+  Assert on public inputs and outputs: no assertions on private helpers, call
+  order, or log text; never `vi.mock` our own modules (fake only network,
+  clock and vendor APIs); no exact-float equality (use a tolerance) and no
+  large snapshots without a stated reason. Keep each behaviour at one level and
+  never pin the _same assertion_ twice: a pure unit test owns maths/parsing, an
+  integration test owns a round trip through a real fixture, an e2e journey owns
+  the wiring — a component test may pin the wiring of a rule whose maths is
+  already unit-pinned, but it must not re-derive the same expected string. Do
+  not pin a behaviour that belongs to another package (that package's suite is
+  its home). The coverage floor in `vitest.config.ts` is a
+  floor, not a target: never add a filler test to clear it.
 
 ## Where things live
 

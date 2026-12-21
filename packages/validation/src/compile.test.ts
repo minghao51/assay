@@ -3,6 +3,7 @@
 import { describe, expect, it } from 'vitest'
 import type { ColumnRuleSet, ContractV1 } from '@assay/contracts'
 import { compileContract, DEFAULT_SAMPLE_LIMIT } from './compile'
+import type { CompileOptions } from './compile'
 import { describeBindingError } from './errors'
 import type { BindingError, BindingErrorCode } from './errors'
 
@@ -55,95 +56,174 @@ function firstError(result: ReturnType<typeof compileContract>): BindingError {
 }
 
 describe('missing-column — attribution, hint, case sensitivity', () => {
-  it('rejects a rule addressing an absent column with full attribution', () => {
-    const error = firstError(compileOne({ name: 'user_id', required: true }))
+  const AMBIGUOUS_SCHEMA = [
+    { name: 'id', type: 'BIGINT' },
+    { name: 'ID', type: 'VARCHAR' },
+  ]
+  const CASES: readonly {
+    readonly label: string
+    readonly column: ColumnRuleSet
+    readonly schema: readonly { name: string; type: string }[]
+    readonly hint: string | null
+    readonly binds: boolean
+  }[] = [
+    {
+      label: 'rejects a rule addressing an absent column with full attribution',
+      column: { name: 'user_id', required: true },
+      schema: BASE_SCHEMA,
+      hint: null,
+      binds: false,
+    },
+    {
+      label: 'suggests the single case-insensitive candidate',
+      column: { name: 'ID', required: true },
+      schema: BASE_SCHEMA,
+      hint: "did you mean 'id'?",
+      binds: false,
+    },
+    {
+      label: 'stays silent on ambiguous case-insensitive candidates',
+      column: { name: 'Id', required: true },
+      schema: AMBIGUOUS_SCHEMA,
+      hint: null,
+      binds: false,
+    },
+    {
+      label: 'offers no suggestion when nothing matches case-insensitively',
+      column: { name: 'zzz', required: true },
+      schema: BASE_SCHEMA,
+      hint: null,
+      binds: false,
+    },
+    {
+      label: 'binds exactly and case-sensitively when the name matches',
+      column: { name: 'id', required: true },
+      schema: BASE_SCHEMA,
+      hint: null,
+      binds: true,
+    },
+  ]
+
+  it.each(CASES)('$label', ({ column, schema, hint, binds }) => {
+    if (binds) {
+      expect(compileOne(column, schema).ok).toBe(true)
+      return
+    }
+    const error = firstError(compileOne(column, schema))
     expect(error.code).toBe('missing-column')
     expect(error.path).toBe('columns[0].required')
     expect(error.ruleId).toBe('columns[0].required')
-    expect(error.column).toBe('user_id')
-    expect(error.message).toContain("'user_id'")
+    expect(error.column).toBe(column.name)
+    expect(error.message).toContain(`'${column.name}'`)
     expect(error.message).toContain('does not exist in the target schema')
     expect(error.message).toContain('case-sensitive')
-  })
-
-  it('suggests the single case-insensitive candidate', () => {
-    const error = firstError(compileOne({ name: 'ID', required: true }))
-    expect(error.code).toBe('missing-column')
-    expect(error.message).toContain("did you mean 'id'?")
-  })
-
-  it('stays silent on ambiguous case-insensitive candidates', () => {
-    const schema = [
-      { name: 'id', type: 'BIGINT' },
-      { name: 'ID', type: 'VARCHAR' },
-    ]
-    const error = firstError(compileOne({ name: 'Id', required: true }, schema))
-    expect(error.code).toBe('missing-column')
-    expect(error.message).not.toContain('did you mean')
-  })
-
-  it('offers no suggestion when nothing matches case-insensitively', () => {
-    const error = firstError(compileOne({ name: 'zzz', required: true }))
-    expect(error.message).not.toContain('did you mean')
-  })
-
-  it('binds exactly and case-sensitively when the name matches', () => {
-    const result = compileOne({ name: 'id', required: true })
-    expect(result.ok).toBe(true)
+    if (hint === null) {
+      expect(error.message).not.toContain('did you mean')
+    } else {
+      expect(error.message).toContain(hint)
+    }
   })
 })
 
 describe('rule-not-applicable — the documented applicability matrix', () => {
+  /** Static rule-key → canonical path-segment map (the contract vocabulary). */
+  const CANONICAL_KEY = {
+    type: 'type',
+    required: 'required',
+    unique: 'unique',
+    min: 'min',
+    max: 'max',
+    allowedValues: 'allowed-values',
+    regex: 'regex',
+    maxNullShare: 'max-null-share',
+    minDistinctShare: 'min-distinct-share',
+  } as const
+
   function expectNotApplicable(
     column: ColumnRuleSet,
-    messageFragment: string,
-    schema = BASE_SCHEMA,
+    ruleField: keyof typeof CANONICAL_KEY,
+    fragments: readonly string[],
+    schema: readonly { name: string; type: string }[] = BASE_SCHEMA,
   ): void {
-    const CANONICAL_KEY: Readonly<Record<string, string>> = {
-      type: 'type',
-      required: 'required',
-      unique: 'unique',
-      min: 'min',
-      max: 'max',
-      allowedValues: 'allowed-values',
-      regex: 'regex',
-      maxNullShare: 'max-null-share',
-      minDistinctShare: 'min-distinct-share',
-    }
     const error = firstError(compileOne(column, schema))
     expect(error.code).toBe('rule-not-applicable')
-    const field = Object.keys(column).find((k) => k !== 'name') ?? ''
-    expect(error.path).toBe(`columns[0].${CANONICAL_KEY[field]}`)
+    expect(error.path).toBe(`columns[0].${CANONICAL_KEY[ruleField]}`)
     expect(error.column).toBe(column.name)
-    expect(error.message).toContain(messageFragment)
+    for (const fragment of fragments) {
+      expect(error.message).toContain(fragment)
+    }
     expect(error.message).toContain(`column '${String(column.name)}'`)
   }
 
-  it('rejects min on a textual column', () => {
-    expectNotApplicable({ name: 'name', min: 0 }, 'min/max bounds require a numeric column')
+  const NOT_APPLICABLE_CASES: readonly {
+    readonly label: string
+    readonly column: ColumnRuleSet
+    readonly ruleField: keyof typeof CANONICAL_KEY
+    readonly fragments: readonly string[]
+    readonly schema?: readonly { name: string; type: string }[]
+  }[] = [
+    {
+      label: 'rejects min on a textual column',
+      column: { name: 'name', min: 0 },
+      ruleField: 'min',
+      fragments: ['min/max bounds require a numeric column'],
+    },
+    {
+      label: 'rejects max on a boolean column',
+      column: { name: 'flag', max: 5 },
+      ruleField: 'max',
+      fragments: ['require a numeric column'],
+    },
+    {
+      label: 'rejects regex on a numeric column (naming the engine type and family)',
+      column: { name: 'id', regex: '^\\d+$' },
+      ruleField: 'regex',
+      fragments: ['regex requires a textual (VARCHAR) column', "'BIGINT'", "'numeric'"],
+    },
+    {
+      label: 'rejects allowed-values on a temporal column',
+      column: { name: 'day', allowedValues: ['MON', 'TUE'] },
+      ruleField: 'allowedValues',
+      fragments: ['applies only to numeric, textual or boolean columns'],
+      schema: [...BASE_SCHEMA, { name: 'day', type: 'DATE' }],
+    },
+    {
+      label: 'rejects unique on a JSON column (textual equality would be approximate)',
+      column: { name: 'doc', unique: true },
+      ruleField: 'unique',
+      fragments: ['JSON equality is textual'],
+      schema: [...BASE_SCHEMA, { name: 'doc', type: 'JSON' }],
+    },
+    {
+      label: 'rejects cross-kind allowed-values entries (would fail or coerce at execution)',
+      column: { name: 'id', allowedValues: ['US'] },
+      ruleField: 'allowedValues',
+      fragments: ['entry 0 is a string', "'BIGINT'", 'numeric columns bind only number literals'],
+    },
+    {
+      label: 'rejects number entries on textual columns, naming the first offending entry',
+      column: { name: 'name', allowedValues: ['ok', 5] },
+      ruleField: 'allowedValues',
+      fragments: ['entry 1 is a number', "'VARCHAR'", 'textual columns bind only string literals'],
+    },
+    {
+      label: 'rejects boolean entries on textual columns',
+      column: { name: 'name', allowedValues: [true] },
+      ruleField: 'allowedValues',
+      fragments: ['entry 0 is a boolean'],
+    },
+    {
+      label: 'rejects string entries on boolean columns',
+      column: { name: 'flag', allowedValues: ['TRUE'] },
+      ruleField: 'allowedValues',
+      fragments: ['boolean columns bind only boolean literals'],
+    },
+  ]
+
+  it.each(NOT_APPLICABLE_CASES)('$label', ({ column, ruleField, fragments, schema }) => {
+    expectNotApplicable(column, ruleField, fragments, schema)
   })
-  it('rejects max on a boolean column', () => {
-    expectNotApplicable({ name: 'flag', max: 5 }, 'require a numeric column')
-  })
-  it('rejects regex on a numeric column (naming the engine type and family)', () => {
-    const error = firstError(compileOne({ name: 'id', regex: '^\\d+$' }))
-    expect(error.code).toBe('rule-not-applicable')
-    expect(error.message).toContain('regex requires a textual (VARCHAR) column')
-    expect(error.message).toContain("'BIGINT'")
-    expect(error.message).toContain("'numeric'")
-  })
-  it('rejects allowed-values on a temporal column', () => {
-    const schema = [...BASE_SCHEMA, { name: 'day', type: 'DATE' }]
-    expectNotApplicable(
-      { name: 'day', allowedValues: ['MON', 'TUE'] },
-      'applies only to numeric, textual or boolean columns',
-      schema,
-    )
-  })
-  it('rejects unique on a JSON column (textual equality would be approximate)', () => {
-    const schema = [...BASE_SCHEMA, { name: 'doc', type: 'JSON' }]
-    expectNotApplicable({ name: 'doc', unique: true }, 'JSON equality is textual', schema)
-  })
+
   it('binds a rule on a column spelled like a plan alias (no reserved names)', () => {
     // DuckDB identifiers are case-insensitive even when quoted, so no name
     // is unreachable by a dataset column; the compiled SQL is collision-
@@ -173,31 +253,6 @@ describe('rule-not-applicable — the documented applicability matrix', () => {
     }
   })
 
-  it('rejects cross-kind allowed-values entries (would fail or coerce at execution)', () => {
-    const error = firstError(compileOne({ name: 'id', allowedValues: ['US'] }))
-    expect(error.code).toBe('rule-not-applicable')
-    expect(error.message).toContain('entry 0 is a string')
-    expect(error.message).toContain("'BIGINT'")
-    expect(error.message).toContain('numeric columns bind only number literals')
-  })
-  it('rejects number entries on textual columns, naming the first offending entry', () => {
-    const error = firstError(compileOne({ name: 'name', allowedValues: ['ok', 5] }))
-    expect(error.code).toBe('rule-not-applicable')
-    expect(error.message).toContain('entry 1 is a number')
-    expect(error.message).toContain("'VARCHAR'")
-    expect(error.message).toContain('textual columns bind only string literals')
-  })
-  it('rejects boolean entries on textual columns', () => {
-    const error = firstError(compileOne({ name: 'name', allowedValues: [true] }))
-    expect(error.code).toBe('rule-not-applicable')
-    expect(error.message).toContain('entry 0 is a boolean')
-  })
-  it('rejects string entries on boolean columns', () => {
-    const error = firstError(compileOne({ name: 'flag', allowedValues: ['TRUE'] }))
-    expect(error.code).toBe('rule-not-applicable')
-    expect(error.message).toContain('boolean columns bind only boolean literals')
-  })
-
   it('binds kind-consistent allowed-values on every family (incl. the degenerate empty list)', () => {
     expect(compileOne({ name: 'id', allowedValues: [1, 2] }).ok).toBe(true)
     expect(compileOne({ name: 'name', allowedValues: ['US'] }).ok).toBe(true)
@@ -206,8 +261,13 @@ describe('rule-not-applicable — the documented applicability matrix', () => {
       const result = compileOne({ name, allowedValues: [] })
       expect(result.ok).toBe(true)
       if (result.ok) {
-        // the documented degenerate semantics: every non-NULL value fails
-        expect(result.plan.rules[0]?.sql).toContain('IS NOT NULL)')
+        // the documented degenerate semantics: every non-NULL value fails.
+        // The predicate is a plain NULL test — never an empty `NOT IN ()`
+        // (which would be a syntax error at execution).
+        expect(result.plan.rules[0]?.sql).toContain('WHERE ("assay_value" IS NOT NULL)')
+        expect(result.plan.rules[0]?.sql).not.toContain('NOT IN')
+        expect(result.plan.summarySql).toContain(`WHERE ("src"."${name}" IS NOT NULL)`)
+        expect(result.plan.summarySql).not.toContain('NOT IN')
       }
     }
   })
@@ -223,88 +283,194 @@ describe('unknown-column-type — unclassifiable engine spellings reject honestl
     expect(error.message).toContain('only flat scalar engine types are bindable in v1')
   }
 
-  it('rejects min on an array column', () => {
-    expectUnknownType({ name: 'xs', min: 0 }, 'INTEGER[]', "array type 'INTEGER[]'")
-  })
-  it('rejects regex on a nested column', () => {
-    expectUnknownType(
-      { name: 's', regex: 'a' },
-      'STRUCT(a INTEGER)',
-      "nested type 'STRUCT(a INTEGER)'",
-    )
-  })
-  it('rejects min on an unknown spelling', () => {
-    expectUnknownType(
-      { name: 'x', min: 0 },
-      'WEIRD_TYPE',
-      "unknown engine type spelling 'WEIRD_TYPE'",
-    )
-  })
-  it('rejects alias spellings the engine never reports (TEXT, lowercase)', () => {
-    expectUnknownType({ name: 'x', min: 0 }, 'TEXT', "unknown engine type spelling 'TEXT'")
-    expectUnknownType({ name: 'x', min: 0 }, 'varchar', "unknown engine type spelling 'varchar'")
-  })
-  it('rejects malformed parameterized decimals fail-closed', () => {
-    expectUnknownType(
-      { name: 'x', min: 0 },
-      'DECIMAL(5,9)',
-      "unknown engine type spelling 'DECIMAL(5,9)'",
-    )
+  const UNKNOWN_TYPE_CASES: readonly {
+    readonly label: string
+    readonly column: ColumnRuleSet
+    readonly type: string
+    readonly description: string
+  }[] = [
+    {
+      label: 'rejects min on an array column',
+      column: { name: 'xs', min: 0 },
+      type: 'INTEGER[]',
+      description: "array type 'INTEGER[]'",
+    },
+    {
+      label: 'rejects regex on a nested column',
+      column: { name: 's', regex: 'a' },
+      type: 'STRUCT(a INTEGER)',
+      description: "nested type 'STRUCT(a INTEGER)'",
+    },
+    {
+      label: 'rejects min on an unknown spelling',
+      column: { name: 'x', min: 0 },
+      type: 'WEIRD_TYPE',
+      description: "unknown engine type spelling 'WEIRD_TYPE'",
+    },
+    {
+      label: 'rejects the engine-alias spelling TEXT',
+      column: { name: 'x', min: 0 },
+      type: 'TEXT',
+      description: "unknown engine type spelling 'TEXT'",
+    },
+    {
+      label: 'rejects the lowercase spelling varchar',
+      column: { name: 'x', min: 0 },
+      type: 'varchar',
+      description: "unknown engine type spelling 'varchar'",
+    },
+    {
+      label: 'rejects malformed parameterized decimals fail-closed',
+      column: { name: 'x', min: 0 },
+      type: 'DECIMAL(5,9)',
+      description: "unknown engine type spelling 'DECIMAL(5,9)'",
+    },
+  ]
+
+  it.each(UNKNOWN_TYPE_CASES)('$label', ({ column, type, description }) => {
+    expectUnknownType(column, type, description)
   })
 
-  it('still binds family-free rules on unclassifiable types (NULL arithmetic is total)', () => {
-    const schema = [
-      { name: 'xs', type: 'INTEGER[]' },
-      { name: 's', type: 'STRUCT(a INTEGER)' },
-    ]
-    const result = compileContract(
-      contractOf([
-        { name: 'xs', required: true, maxNullShare: 0 },
-        { name: 's', required: true },
-      ]),
-      schema,
-      { relation: 't1' },
-    )
-    expect(result.ok).toBe(true)
-  })
+  const UNCLASSIFIABLE_BINDS: readonly {
+    readonly label: string
+    readonly run: () => ReturnType<typeof compileContract>
+  }[] = [
+    {
+      label: 'still binds family-free rules on unclassifiable types (NULL arithmetic is total)',
+      run: () =>
+        compileContract(
+          contractOf([
+            { name: 'xs', required: true, maxNullShare: 0 },
+            { name: 's', required: true },
+          ]),
+          [
+            { name: 'xs', type: 'INTEGER[]' },
+            { name: 's', type: 'STRUCT(a INTEGER)' },
+          ],
+          { relation: 't1' },
+        ),
+    },
+    {
+      label: 'still binds declared-type expectations on unclassifiable types (exact spelling fact)',
+      run: () =>
+        compileOne({ name: 'xs', type: 'INTEGER[]' as ColumnRuleSet['type'] }, [
+          { name: 'xs', type: 'INTEGER[]' },
+        ]),
+    },
+  ]
 
-  it('still binds declared-type expectations on unclassifiable types (exact spelling fact)', () => {
-    const result = compileOne({ name: 'xs', type: 'INTEGER[]' as ColumnRuleSet['type'] }, [
-      { name: 'xs', type: 'INTEGER[]' },
-    ])
-    expect(result.ok).toBe(true)
+  it.each(UNCLASSIFIABLE_BINDS)('$label', ({ run }) => {
+    expect(run().ok).toBe(true)
   })
 })
 
 describe('invalid-regex — RE2 dialect honesty at binding time', () => {
-  it('rejects backreferences with attribution', () => {
-    const error = firstError(compileOne({ name: 'name', regex: '(a)\\1' }))
+  const AR_V1_ACCEPTED = [
+    '\\v',
+    '[\\v]',
+    '[]a]',
+    '[]]',
+    '[^]a]',
+    '^*',
+    '$+',
+    '^{2,3}',
+    '\\b{2}',
+    '\\B+',
+    '\\A?',
+    '\\z{2}',
+    'a(?i)*',
+    '\\x{0000061}',
+    '\\x{00000000000000000000000000000000000000000000000000000000000000000061}',
+  ] as const
+
+  const REGEX_CASES: readonly (
+    | {
+        readonly label: string
+        readonly columnName?: string
+        readonly pattern: string
+        readonly reasonFragments: readonly string[]
+      }
+    | {
+        readonly label: string
+        readonly acceptedPatterns: readonly string[]
+      }
+  )[] = [
+    {
+      label: 'rejects backreferences with attribution',
+      pattern: '(a)\\1',
+      reasonFragments: ['RE2', 'backreferences'],
+    },
+    {
+      label: 'rejects lookbehind',
+      pattern: '(?<=a)b',
+      reasonFragments: ['lookbehind'],
+    },
+    {
+      label: 'rejects malformed flag group (?i-) (DuckDB: "invalid perl operator")',
+      pattern: '(?i-)abc',
+      reasonFragments: ['flag group'],
+    },
+    {
+      label: 'rejects malformed flag group (?--i) (DuckDB: "invalid perl operator")',
+      pattern: '(?--i)abc',
+      reasonFragments: ['flag group'],
+    },
+    {
+      label: 'rejects malformed flag group (?i--s) (DuckDB: "invalid perl operator")',
+      pattern: '(?i--s)abc',
+      reasonFragments: ['flag group'],
+    },
+    {
+      label: 'rejects escaped non-ASCII codepoint \\é (DuckDB: "invalid escape sequence")',
+      pattern: '\\é',
+      reasonFragments: ['invalid escape sequence'],
+    },
+    {
+      label: 'rejects escaped non-ASCII codepoint \\😀 (DuckDB: "invalid escape sequence")',
+      pattern: '\\😀',
+      reasonFragments: ['invalid escape sequence'],
+    },
+    {
+      label: 'rejects escaped non-ASCII codepoint [\\é] (DuckDB: "invalid escape sequence")',
+      pattern: '[\\é]',
+      reasonFragments: ['invalid escape sequence'],
+    },
+    {
+      label: 'rejects escaped non-ASCII codepoint a\\ü (DuckDB: "invalid escape sequence")',
+      pattern: 'a\\ü',
+      reasonFragments: ['invalid escape sequence'],
+    },
+    {
+      label: 'rejects the pattern regardless of the column type (dialect before applicability)',
+      columnName: 'id',
+      pattern: 'a*+',
+      reasonFragments: ['nothing to repeat'],
+    },
+    {
+      label: 'AR-V1 newly accepted patterns compile (no invalid-regex)',
+      acceptedPatterns: AR_V1_ACCEPTED,
+    },
+  ]
+
+  it.each(REGEX_CASES)('$label', (row) => {
+    if ('acceptedPatterns' in row) {
+      for (const pattern of row.acceptedPatterns) {
+        const result = compileOne({ name: 'name', regex: pattern })
+        expect(result.ok, pattern).toBe(true)
+      }
+      return
+    }
+    const columnName = row.columnName ?? 'name'
+    const error = firstError(compileOne({ name: columnName, regex: row.pattern }))
     expect(error.code).toBe('invalid-regex')
     expect(error.path).toBe('columns[0].regex')
     expect(error.ruleId).toBe('columns[0].regex')
-    expect(error.column).toBe('name')
-    expect(error.message).toContain('RE2')
-    expect(error.message).toContain('backreferences')
-  })
-  it('rejects lookbehind', () => {
-    const error = firstError(compileOne({ name: 'name', regex: '(?<=a)b' }))
-    expect(error.code).toBe('invalid-regex')
-    expect(error.message).toContain('lookbehind')
-  })
-  it('rejects malformed flag groups (DuckDB: "invalid perl operator")', () => {
-    for (const pattern of ['(?i-)abc', '(?--i)abc', '(?i--s)abc']) {
-      const error = firstError(compileOne({ name: 'name', regex: pattern }))
-      expect(error.code, pattern).toBe('invalid-regex')
-      expect(error.message, pattern).toContain('flag group')
+    expect(error.column).toBe(columnName)
+    for (const fragment of row.reasonFragments) {
+      expect(error.message).toContain(fragment)
     }
   })
-  it('rejects escaped non-ASCII codepoints (DuckDB: "invalid escape sequence")', () => {
-    for (const pattern of ['\\é', '\\😀', '[\\é]', 'a\\ü']) {
-      const error = firstError(compileOne({ name: 'name', regex: pattern }))
-      expect(error.code, pattern).toBe('invalid-regex')
-      expect(error.message, pattern).toContain('invalid escape sequence')
-    }
-  })
+
   it('never throws on deep nesting — a past-the-bound pattern is typed data (m5-1 review item 3)', () => {
     // DuckDB 1.5.5 accepts 5,000 nested groups; the checker's documented
     // bound (100) is a checker-safety bound, so this DuckDB-valid pattern
@@ -318,33 +484,7 @@ describe('invalid-regex — RE2 dialect honesty at binding time', () => {
     expect(error.code).toBe('invalid-regex')
     expect(error.message).toContain('nest')
   })
-  it('rejects the pattern regardless of the column type (dialect before applicability)', () => {
-    const error = firstError(compileOne({ name: 'id', regex: 'a*+' }))
-    expect(error.code).toBe('invalid-regex')
-    expect(error.message).toContain('nothing to repeat')
-  })
-  it('AR-V1 newly accepted patterns compile (no invalid-regex)', () => {
-    for (const pattern of [
-      '\\v',
-      '[\\v]',
-      '[]a]',
-      '[]]',
-      '[^]a]',
-      '^*',
-      '$+',
-      '^{2,3}',
-      '\\b{2}',
-      '\\B+',
-      '\\A?',
-      '\\z{2}',
-      'a(?i)*',
-      '\\x{0000061}',
-      '\\x{00000000000000000000000000000000000000000000000000000000000000000061}',
-    ]) {
-      const result = compileOne({ name: 'name', regex: pattern })
-      expect(result.ok, pattern).toBe(true)
-    }
-  })
+
   it('rejects a non-string pattern as a contract-shape error, never a crash', () => {
     const error = firstError(compileOne(broken({ name: 'name', regex: 42 })))
     expect(error.code).toBe('invalid-contract-input')
@@ -353,29 +493,155 @@ describe('invalid-regex — RE2 dialect honesty at binding time', () => {
 })
 
 describe('invalid-contract-input — caller-bug surface (parseContract output cannot produce these)', () => {
-  it.each([
-    ['non-finite min', broken({ name: 'id', min: Number.NaN }), 'finite number'],
-    [
-      'non-finite share',
-      broken({ name: 'id', maxNullShare: Number.POSITIVE_INFINITY }),
-      'share rule',
-    ],
-    ['share out of [0,1]', broken({ name: 'id', minDistinctShare: 1.5 }), 'share rule'],
-    ['non-string declared type', broken({ name: 'id', type: 42 }), 'must be a string'],
-    [
-      'non-scalar allowed-values entry',
-      broken({ name: 'name', allowedValues: ['a', null] }),
-      'entry 1 is not a scalar',
-    ],
-    [
-      'NUL in an allowed-values entry',
-      broken({ name: 'name', allowedValues: ['a\u0000b'] }),
-      'NUL',
-    ],
-  ])('%s → typed error', (_label, column, fragment) => {
-    const error = firstError(compileOne(column))
+  const NON_TRUE_COLUMNS: readonly {
+    readonly label: string
+    readonly field: 'required' | 'unique'
+    readonly value: unknown
+  }[] = [
+    { label: 'object', field: 'required', value: { bad: true } },
+    { label: 'string', field: 'required', value: 'yes' },
+    { label: 'number', field: 'required', value: 1 },
+    { label: 'object', field: 'unique', value: { bad: true } },
+    { label: 'string', field: 'unique', value: 'yes' },
+  ]
+  const NON_TRUE_CASES = NON_TRUE_COLUMNS.map(({ label, field, value }) => ({
+    label: `rejects non-true ${field} (${label}) behind a broken cast (never compiled as a rule)`,
+    run: () => compileOne(broken({ name: 'id', [field]: value })),
+    path: `columns[0].${field}`,
+    fragments: ['must be exactly true when present'],
+  }))
+
+  const BAD_DATASETS: readonly { readonly label: string; readonly dataset: unknown }[] = [
+    { label: 'string', dataset: 'silent' },
+    { label: 'number', dataset: 42 },
+    { label: 'boolean', dataset: true },
+    { label: 'array', dataset: [1, 2] },
+    { label: 'null', dataset: null },
+  ]
+  const BAD_DATASET_CASES = BAD_DATASETS.map(({ label, dataset }) => ({
+    label: `rejects an unrecognizable dataset shape (${label}) (never silently ignored)`,
+    run: () =>
+      compileContract(
+        {
+          format: 'v1',
+          metadata: { name: 'pin', version: 1 },
+          columns: [{ name: 'id', required: true }],
+          dataset,
+        } as unknown as ContractV1,
+        BASE_SCHEMA,
+        { relation: 't1' },
+      ),
+    path: 'dataset',
+    fragments: ['must be an object with minRows/maxRows'],
+  }))
+
+  const MALFORMED_CASES: readonly {
+    readonly label: string
+    readonly run: () => ReturnType<typeof compileContract>
+    readonly path: string
+    readonly fragments: readonly string[]
+  }[] = [
+    {
+      label: 'rejects non-finite min',
+      run: () => compileOne(broken({ name: 'id', min: Number.NaN })),
+      path: 'columns[0].min',
+      fragments: ['finite number'],
+    },
+    {
+      label: 'rejects non-finite share',
+      run: () => compileOne(broken({ name: 'id', maxNullShare: Number.POSITIVE_INFINITY })),
+      path: 'columns[0].max-null-share',
+      fragments: ['share rule'],
+    },
+    {
+      label: 'rejects share out of [0,1]',
+      run: () => compileOne(broken({ name: 'id', minDistinctShare: 1.5 })),
+      path: 'columns[0].min-distinct-share',
+      fragments: ['share rule'],
+    },
+    {
+      label: 'rejects non-string declared type',
+      run: () => compileOne(broken({ name: 'id', type: 42 })),
+      path: 'columns[0].type',
+      fragments: ['must be a string'],
+    },
+    {
+      label: 'rejects non-scalar allowed-values entry',
+      run: () => compileOne(broken({ name: 'name', allowedValues: ['a', null] })),
+      path: 'columns[0].allowed-values',
+      fragments: ['entry 1 is not a scalar'],
+    },
+    {
+      label: 'rejects NUL in an allowed-values entry',
+      run: () => compileOne(broken({ name: 'name', allowedValues: ['a\u0000b'] })),
+      path: 'columns[0].allowed-values',
+      fragments: ['NUL'],
+    },
+    {
+      label: 'rejects a non-v1 format behind a broken cast',
+      run: () =>
+        compileContract({ ...contractOf([]), format: 'v2' as unknown as 'v1' }, BASE_SCHEMA, {
+          relation: 't1',
+        }),
+      path: 'format',
+      fragments: ["'v1'"],
+    },
+    ...NON_TRUE_CASES,
+    ...BAD_DATASET_CASES,
+  ]
+
+  it.each(MALFORMED_CASES)('$label → typed error', ({ run, path, fragments }) => {
+    const error = firstError(run())
     expect(error.code).toBe('invalid-contract-input')
-    expect(error.message).toContain(fragment)
+    expect(error.path).toBe(path)
+    for (const fragment of fragments) {
+      expect(error.message).toContain(fragment)
+    }
+  })
+
+  it.each([
+    {
+      label: 'column-level unknown key',
+      run: () => compileOne(broken({ name: 'id', median: 5 })),
+      path: 'columns[0].median',
+      fragments: ["'median' is not a rule key"],
+    },
+    {
+      label: 'dataset-level unknown key',
+      run: () =>
+        compileContract(
+          {
+            format: 'v1',
+            metadata: { name: 'pin', version: 1 },
+            columns: [{ name: 'id', required: true }],
+            dataset: { minRows: 1, medianRows: 5 },
+          } as ContractV1,
+          BASE_SCHEMA,
+          { relation: 't1' },
+        ),
+      path: 'dataset.medianRows',
+      fragments: ["'medianRows' is not a dataset rule key"],
+    },
+    {
+      label: 'top-level unknown key',
+      run: () =>
+        compileContract(
+          { ...contractOf([]), owner: 'someone' } as unknown as ContractV1,
+          BASE_SCHEMA,
+          {
+            relation: 't1',
+          },
+        ),
+      path: 'owner',
+      fragments: ["'owner' is not a v1 contract key"],
+    },
+  ])('rejects unknown rule keys ($label) — no silent skips', ({ run, path, fragments }) => {
+    const error = firstError(run())
+    expect(error.code).toBe('invalid-contract-input')
+    expect(error.path).toBe(path)
+    for (const fragment of fragments) {
+      expect(error.message).toContain(fragment)
+    }
   })
 
   it('rejects duplicate column rule sets (m5-0 would have rejected at parse)', () => {
@@ -393,86 +659,6 @@ describe('invalid-contract-input — caller-bug surface (parseContract output ca
     expect(error.message).toContain("duplicate column rule set for 'id'")
   })
 
-  it('rejects a non-v1 format behind a broken cast', () => {
-    const result = compileContract(
-      { ...contractOf([]), format: 'v2' as unknown as 'v1' },
-      BASE_SCHEMA,
-      { relation: 't1' },
-    )
-    const error = firstError(result)
-    expect(error.code).toBe('invalid-contract-input')
-    expect(error.path).toBe('format')
-    expect(error.message).toContain("'v1'")
-  })
-
-  it('rejects non-true required/unique behind a broken cast (never compiled as a rule)', () => {
-    for (const column of [
-      broken({ name: 'id', required: { bad: true } }),
-      broken({ name: 'id', required: 'yes' }),
-      broken({ name: 'id', required: 1 }),
-      broken({ name: 'id', unique: { bad: true } }),
-      broken({ name: 'id', unique: 'yes' }),
-    ]) {
-      const error = firstError(compileOne(column))
-      expect(error.code).toBe('invalid-contract-input')
-      expect(error.message).toContain('must be exactly true when present')
-    }
-  })
-
-  it('rejects an unrecognizable dataset shape (never silently ignored)', () => {
-    for (const dataset of ['silent', 42, true, [1, 2], null]) {
-      const result = compileContract(
-        {
-          format: 'v1',
-          metadata: { name: 'pin', version: 1 },
-          columns: [{ name: 'id', required: true }],
-          dataset,
-        } as unknown as ContractV1,
-        BASE_SCHEMA,
-        { relation: 't1' },
-      )
-      expect(result.ok).toBe(false)
-      if (result.ok) continue
-      const error = result.errors.find((e) => e.path === 'dataset')
-      expect(error?.code, String(dataset)).toBe('invalid-contract-input')
-      expect(error?.message).toContain('must be an object with minRows/maxRows')
-    }
-  })
-
-  it('rejects unknown rule keys (column-level, dataset-level, top-level) — no silent skips', () => {
-    const unknownColumnKey = firstError(compileOne(broken({ name: 'id', median: 5 })))
-    expect(unknownColumnKey.code).toBe('invalid-contract-input')
-    expect(unknownColumnKey.path).toBe('columns[0].median')
-    expect(unknownColumnKey.message).toContain("'median' is not a rule key")
-
-    const badDataset = compileContract(
-      {
-        format: 'v1',
-        metadata: { name: 'pin', version: 1 },
-        columns: [{ name: 'id', required: true }],
-        dataset: { minRows: 1, medianRows: 5 },
-      } as ContractV1,
-      BASE_SCHEMA,
-      { relation: 't1' },
-    )
-    expect(badDataset.ok).toBe(false)
-    if (!badDataset.ok) {
-      const error = badDataset.errors.find((e) => e.path === 'dataset.medianRows')
-      expect(error?.code).toBe('invalid-contract-input')
-      expect(error?.message).toContain("'medianRows' is not a dataset rule key")
-    }
-
-    const badTopLevel = compileContract(
-      { ...contractOf([]), owner: 'someone' } as unknown as ContractV1,
-      BASE_SCHEMA,
-      { relation: 't1' },
-    )
-    const topError = firstError(badTopLevel)
-    expect(topError.code).toBe('invalid-contract-input')
-    expect(topError.path).toBe('owner')
-    expect(topError.message).toContain("'owner' is not a v1 contract key")
-  })
-
   it('a known key with a false value stays an absent rule (the m5-0 normalization)', () => {
     const result = compileOne(broken({ name: 'id', required: false, unique: false }))
     expect(result.ok).toBe(true)
@@ -481,12 +667,26 @@ describe('invalid-contract-input — caller-bug surface (parseContract output ca
 })
 
 describe('invalid-options — compile options are validated before any SQL exists', () => {
-  it('rejects an empty relation name', () => {
-    const error = firstError(compileContract(contractOf([]), BASE_SCHEMA, { relation: '' }))
+  it.each([
+    {
+      label: 'an empty relation name',
+      relation: '',
+      fragments: ['non-empty string'],
+    },
+    {
+      label: 'a NUL in the relation name',
+      relation: 't\u00001',
+      fragments: ['NUL'],
+    },
+  ])('rejects $label', ({ relation, fragments }) => {
+    const error = firstError(compileContract(contractOf([]), BASE_SCHEMA, { relation }))
     expect(error.code).toBe('invalid-options')
     expect(error.path).toBe('options')
-    expect(error.message).toContain('non-empty string')
+    for (const fragment of fragments) {
+      expect(error.message).toContain(fragment)
+    }
   })
+
   it.each([0, -3, 2.5, Number.NaN])('rejects sampleLimit %s', (sampleLimit) => {
     const error = firstError(
       compileContract(contractOf([{ name: 'id', required: true }]), BASE_SCHEMA, {
@@ -497,59 +697,82 @@ describe('invalid-options — compile options are validated before any SQL exist
     expect(error.code).toBe('invalid-options')
     expect(error.message).toContain('safe integer ≥ 1')
   })
-  it('rejects a NUL in the relation name', () => {
-    const error = firstError(compileContract(contractOf([]), BASE_SCHEMA, { relation: 't\u00001' }))
-    expect(error.code).toBe('invalid-options')
-    expect(error.message).toContain('NUL')
-  })
-  it('renders hostile option values totally — the error path never throws (m5-1 review item 4)', () => {
-    // String(Object.create(null)) is a TypeError ("Cannot convert object to
-    // primitive value"); the invalid-options rendering must be total over
-    // every value a caller bug behind a cast can produce.
-    const hostile: readonly unknown[] = [
-      Object.create(null),
-      { toString: null },
-      { ugly: true },
-      Symbol('x'),
-      () => 42,
-    ]
-    for (const sampleLimit of hostile) {
+
+  const HOSTILE_OPTION_CASES: readonly {
+    readonly label: string
+    readonly options: CompileOptions
+    readonly fragment: string
+  }[] = [
+    {
+      label: 'null-prototype object as sampleLimit',
+      options: { relation: 't1', sampleLimit: Object.create(null) as number },
+      fragment: 'safe integer ≥ 1',
+    },
+    {
+      label: 'toString-less object as sampleLimit',
+      options: { relation: 't1', sampleLimit: { toString: null } as unknown as number },
+      fragment: 'safe integer ≥ 1',
+    },
+    {
+      label: 'plain object as sampleLimit',
+      options: { relation: 't1', sampleLimit: { ugly: true } as unknown as number },
+      fragment: 'safe integer ≥ 1',
+    },
+    {
+      label: 'symbol as sampleLimit',
+      options: { relation: 't1', sampleLimit: Symbol('x') as unknown as number },
+      fragment: 'safe integer ≥ 1',
+    },
+    {
+      label: 'function as sampleLimit',
+      options: { relation: 't1', sampleLimit: (() => 42) as unknown as number },
+      fragment: 'safe integer ≥ 1',
+    },
+    {
+      label: 'null-prototype object as relation',
+      options: { relation: Object.create(null) as string },
+      fragment: 'non-empty string',
+    },
+    {
+      label: 'null options',
+      options: null as unknown as CompileOptions,
+      fragment: 'non-empty string',
+    },
+    {
+      label: 'undefined options',
+      options: undefined as unknown as CompileOptions,
+      fragment: 'non-empty string',
+    },
+    {
+      label: 'numeric options',
+      options: 42 as unknown as CompileOptions,
+      fragment: 'non-empty string',
+    },
+    {
+      label: 'string options',
+      options: 't1' as unknown as CompileOptions,
+      fragment: 'non-empty string',
+    },
+  ]
+
+  it.each(HOSTILE_OPTION_CASES)(
+    'renders hostile option values totally — the error path never throws ($label)',
+    ({ options, fragment }) => {
+      // String(Object.create(null)) is a TypeError ("Cannot convert object to
+      // primitive value"); the invalid-options rendering must be total over
+      // every value a caller bug behind a cast can produce, and non-object
+      // options must degrade to typed errors too.
       let result: ReturnType<typeof compileContract> | undefined
       expect(() => {
-        result = compileContract(contractOf([{ name: 'id', required: true }]), BASE_SCHEMA, {
-          relation: 't1',
-          sampleLimit: sampleLimit as number,
-        })
+        result = compileContract(contractOf([{ name: 'id', required: true }]), BASE_SCHEMA, options)
       }).not.toThrow()
       const error = firstError(result as ReturnType<typeof compileContract>)
       expect(error.code).toBe('invalid-options')
-      expect(error.message).toContain('safe integer ≥ 1')
+      expect(error.message).toContain(fragment)
       expect(error.message.length).toBeGreaterThan(0)
-    }
-    // and the same totality for a hostile relation value
-    let relationResult: ReturnType<typeof compileContract> | undefined
-    expect(() => {
-      relationResult = compileContract(contractOf([]), BASE_SCHEMA, {
-        relation: Object.create(null) as string,
-      })
-    }).not.toThrow()
-    expect(firstError(relationResult as ReturnType<typeof compileContract>).code).toBe(
-      'invalid-options',
-    )
-  })
-  it('degrades non-object options to typed errors (totality behind a cast)', () => {
-    for (const options of [null, undefined, 42, 't1']) {
-      let result: ReturnType<typeof compileContract> | undefined
-      expect(() => {
-        result = compileContract(
-          contractOf([{ name: 'id', required: true }]),
-          BASE_SCHEMA,
-          options as unknown as { relation: string },
-        )
-      }).not.toThrow()
-      expect(firstError(result as ReturnType<typeof compileContract>).code).toBe('invalid-options')
-    }
-  })
+    },
+  )
+
   it('defaults the sample limit to the pinned K', () => {
     const result = compileContract(contractOf([{ name: 'id', required: true }]), BASE_SCHEMA, {
       relation: 't1',
@@ -560,94 +783,123 @@ describe('invalid-options — compile options are validated before any SQL exist
 })
 
 describe('invalid-options — hostile option accessors resolve once to typed errors (m5-1 re-review round 2, item 1)', () => {
-  it('a throwing relation getter degrades to typed invalid-options — never a raw exception', () => {
-    let result: ReturnType<typeof compileContract> | undefined
-    expect(() => {
-      result = compileContract(contractOf([]), BASE_SCHEMA, {
+  const THROWN_VALUES: readonly { readonly label: string; readonly value: unknown }[] = [
+    { label: 'undefined', value: undefined },
+    { label: 'null-prototype object', value: Object.create(null) },
+    { label: 'symbol', value: Symbol('x') },
+    { label: 'string', value: 'boom' },
+  ]
+  const ACCESSOR_CASES: readonly {
+    readonly label: string
+    readonly options: CompileOptions
+    readonly fragments: readonly string[]
+  }[] = [
+    {
+      label: 'a throwing relation getter degrades to typed invalid-options — never a raw exception',
+      options: {
         get relation(): string {
           throw new Error('boom')
         },
-      })
-    }).not.toThrow()
-    const error = firstError(result as ReturnType<typeof compileContract>)
-    expect(error.code).toBe('invalid-options')
-    expect(error.path).toBe('options')
-    expect(error.message).toContain("'relation'")
-    expect(error.message).toContain('threw an exception')
-  })
-
-  it('a throwing sampleLimit getter after a valid relation is typed too — never raw', () => {
-    let result: ReturnType<typeof compileContract> | undefined
-    expect(() => {
-      result = compileContract(contractOf([{ name: 'id', required: true }]), BASE_SCHEMA, {
+      },
+      fragments: ["'relation'", 'threw an exception'],
+    },
+    {
+      label: 'a throwing sampleLimit getter after a valid relation is typed too — never raw',
+      options: {
         relation: 't1',
         get sampleLimit(): number {
           throw new RangeError('nope')
         },
-      })
+      },
+      fragments: ["'sampleLimit'", 'threw an exception'],
+    },
+    ...THROWN_VALUES.map(
+      ({
+        label,
+        value,
+      }): {
+        label: string
+        options: CompileOptions
+        fragments: string[]
+      } => ({
+        label: `totality holds over what the getter throws, not just that it throws (${label})`,
+        options: {
+          get relation(): string {
+            throw value
+          },
+        },
+        fragments: ['threw an exception'],
+      }),
+    ),
+  ]
+
+  it.each(ACCESSOR_CASES)('$label', ({ options, fragments }) => {
+    let result: ReturnType<typeof compileContract> | undefined
+    expect(() => {
+      result = compileContract(contractOf([{ name: 'id', required: true }]), BASE_SCHEMA, options)
     }).not.toThrow()
     const error = firstError(result as ReturnType<typeof compileContract>)
     expect(error.code).toBe('invalid-options')
     expect(error.path).toBe('options')
-    expect(error.message).toContain("'sampleLimit'")
-    expect(error.message).toContain('threw an exception')
-  })
-
-  it('totality holds over what the getter throws, not just that it throws', () => {
-    for (const thrown of [undefined, Object.create(null), Symbol('x'), 'boom']) {
-      let result: ReturnType<typeof compileContract> | undefined
-      expect(() => {
-        result = compileContract(contractOf([]), BASE_SCHEMA, {
-          get relation(): string {
-            throw thrown
-          },
-        })
-      }).not.toThrow()
-      const error = firstError(result as ReturnType<typeof compileContract>)
-      expect(error.code).toBe('invalid-options')
-      expect(error.message).toContain('threw an exception')
+    for (const fragment of fragments) {
+      expect(error.message).toContain(fragment)
     }
   })
 
-  it('a stateful (value-changing) relation accessor is read exactly once — one consistent value validated and compiled', () => {
+  it.each([
+    {
+      label:
+        'a stateful (value-changing) relation accessor is read exactly once — one consistent value validated and compiled',
+      makeOptions: (read: () => number): CompileOptions => ({
+        get relation(): string {
+          return read() === 1 ? 't1' : 't2'
+        },
+      }),
+      field: 'relation' as const,
+      expectedValue: 't1',
+      present: '"t1"',
+      absent: '"t2"',
+      includeSummary: true,
+    },
+    {
+      label:
+        'a stateful sampleLimit accessor is likewise read exactly once (plan and LIMIT agree on the first value)',
+      makeOptions: (read: () => number): CompileOptions => ({
+        relation: 't1',
+        get sampleLimit(): number {
+          return read() === 1 ? 5 : 99
+        },
+      }),
+      field: 'sampleLimit' as const,
+      expectedValue: 5,
+      present: 'LIMIT 5',
+      absent: 'LIMIT 99',
+      includeSummary: false,
+    },
+  ])('$label', ({ makeOptions, field, expectedValue, present, absent, includeSummary }) => {
     // The documented policy for stateful accessors: a single consistent
     // read. Resolution reads the property once, in a fixed order; the
     // validated value is the value quoted into every query and the plan.
-    const reads: string[] = []
-    const result = compileContract(contractOf([{ name: 'id', required: true }]), BASE_SCHEMA, {
-      get relation(): string {
-        reads.push('read')
-        return reads.length === 1 ? 't1' : 't2'
-      },
-    })
-    expect(result.ok).toBe(true)
-    if (result.ok) {
-      expect(result.plan.relation).toBe('t1')
-      for (const rule of result.plan.rules) {
-        expect(rule.sql).toContain('"t1"')
-        expect(rule.sql).not.toContain('"t2"')
-      }
-      expect(result.plan.summarySql).toContain('"t1"')
-      expect(result.plan.summarySql).not.toContain('"t2"')
-    }
-    expect(reads).toHaveLength(1)
-  })
-
-  it('a stateful sampleLimit accessor is likewise read exactly once (plan and LIMIT agree on the first value)', () => {
     let reads = 0
-    const result = compileContract(contractOf([{ name: 'id', required: true }]), BASE_SCHEMA, {
-      relation: 't1',
-      get sampleLimit(): number {
-        reads += 1
-        return reads === 1 ? 5 : 99
-      },
-    })
+    const read = (): number => {
+      reads += 1
+      return reads
+    }
+    const result = compileContract(
+      contractOf([{ name: 'id', required: true }]),
+      BASE_SCHEMA,
+      makeOptions(read),
+    )
     expect(result.ok).toBe(true)
     if (result.ok) {
-      expect(result.plan.sampleLimit).toBe(5)
-      for (const rule of result.plan.rules) {
-        expect(rule.sql).toContain('LIMIT 5')
-        expect(rule.sql).not.toContain('LIMIT 99')
+      expect(result.plan[field]).toBe(expectedValue)
+      const texts = [
+        ...result.plan.rules.map((rule) => rule.sql),
+        ...(includeSummary ? [result.plan.summarySql] : []),
+      ]
+      for (const text of texts) {
+        expect(text).toContain(present)
+        expect(text).not.toContain(absent)
       }
     }
     expect(reads).toBe(1)
@@ -655,37 +907,47 @@ describe('invalid-options — hostile option accessors resolve once to typed err
 })
 
 describe('invalid-schema-input — the target schema is validated, not trusted', () => {
-  it('rejects duplicate column names with the entry path', () => {
-    const error = firstError(
-      compileOne({ name: 'dup', required: true }, [
+  const CASES: readonly {
+    readonly label: string
+    readonly column: ColumnRuleSet
+    readonly schema: readonly { name: string; type: string }[]
+    readonly path: string
+    readonly fragments: readonly string[]
+  }[] = [
+    {
+      label: 'duplicate column names with the entry path (input-level: no ruleId)',
+      column: { name: 'dup', required: true },
+      schema: [
         { name: 'dup', type: 'BIGINT' },
         { name: 'dup', type: 'VARCHAR' },
-      ]),
-    )
+      ],
+      path: 'schema[1]',
+      fragments: ["duplicate column name 'dup'"],
+    },
+    {
+      label: 'entries with a missing/empty type',
+      column: { name: 'x', required: true },
+      schema: [{ name: 'x', type: '' }],
+      path: 'schema[0]',
+      fragments: ['non-empty string type'],
+    },
+    {
+      label: 'NUL in a schema name or type',
+      column: { name: 'x\u0000', required: true },
+      schema: [{ name: 'x\u0000', type: 'BIGINT' }],
+      path: 'schema[0]',
+      fragments: ['NUL'],
+    },
+  ]
+
+  it.each(CASES)('rejects $label', ({ column, schema, path, fragments }) => {
+    const error = firstError(compileOne(column, schema))
     expect(error.code).toBe('invalid-schema-input')
-    expect(error.path).toBe('schema[1]')
-    expect(error.message).toContain("duplicate column name 'dup'")
-  })
-  it('rejects entries with a missing/empty type', () => {
-    const error = firstError(compileOne({ name: 'x', required: true }, [{ name: 'x', type: '' }]))
-    expect(error.code).toBe('invalid-schema-input')
-    expect(error.message).toContain('non-empty string type')
-  })
-  it('rejects NUL in a schema name or type', () => {
-    const error = firstError(
-      compileOne({ name: 'x\u0000', required: true }, [{ name: 'x\u0000', type: 'BIGINT' }]),
-    )
-    expect(error.code).toBe('invalid-schema-input')
-    expect(error.message).toContain('NUL')
-  })
-  it('input-level schema errors carry no ruleId (not attributable to one rule)', () => {
-    const error = firstError(
-      compileOne({ name: 'dup', required: true }, [
-        { name: 'dup', type: 'BIGINT' },
-        { name: 'dup', type: 'VARCHAR' },
-      ]),
-    )
+    expect(error.path).toBe(path)
     expect(error.ruleId).toBeUndefined()
+    for (const fragment of fragments) {
+      expect(error.message).toContain(fragment)
+    }
   })
 })
 
@@ -730,21 +992,30 @@ describe('collect-all-errors — every independent failure is reported, nothing 
 })
 
 describe('declared-type — mismatch is a violation, never a binding error', () => {
-  it('compiles a spelling mismatch to a reportable dataset fact with both spellings', () => {
-    const result = compileOne({ name: 'id', type: 'VARCHAR' })
+  it.each([
+    {
+      label: 'compiles a spelling mismatch to a reportable dataset fact with both spellings',
+      declaredType: 'VARCHAR',
+      where: 'WHERE TRUE',
+      expectedType: 'VARCHAR',
+      actualType: 'BIGINT',
+    },
+    {
+      label: 'a matching expectation compiles to the never-true fact',
+      declaredType: 'BIGINT',
+      where: 'WHERE FALSE',
+      expectedType: 'BIGINT',
+      actualType: 'BIGINT',
+    },
+  ])('$label', ({ declaredType, where, expectedType, actualType }) => {
+    const result = compileOne({ name: 'id', type: declaredType as ColumnRuleSet['type'] })
     expect(result.ok).toBe(true)
     if (!result.ok) return
     const [rule] = result.plan.rules
     expect(rule?.kind).toBe('declared-type')
-    expect(rule?.expectedType).toBe('VARCHAR')
-    expect(rule?.actualType).toBe('BIGINT')
-    expect(rule?.sql).toContain('WHERE TRUE')
-  })
-  it('a matching expectation compiles to the never-true fact', () => {
-    const result = compileOne({ name: 'id', type: 'BIGINT' })
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
-    expect(result.plan.rules[0]?.sql).toContain('WHERE FALSE')
+    expect(rule?.expectedType).toBe(expectedType)
+    expect(rule?.actualType).toBe(actualType)
+    expect(rule?.sql).toContain(where)
   })
 })
 
@@ -832,82 +1103,87 @@ describe('totality against hostile contract/schema accessors (AR-V3)', () => {
     }
   })
 
-  it('throwing getters in contract/schema positions degrade to typed errors, never raw throws', () => {
-    const columnWithThrowingRule = withThrowingGetter('required', { name: 'id' }) as never
-    const contractWithThrowingDataset = contractOf([{ name: 'id', required: true }])
-    withThrowingGetter('dataset', contractWithThrowingDataset)
-    const contractWithThrowingMetadataName = contractOf([{ name: 'id', required: true }])
-    withThrowingGetter('name', contractWithThrowingMetadataName.metadata)
+  const GETTER_PROBES: readonly {
+    readonly label: string
+    readonly run: () => ReturnType<typeof compileContract>
+    readonly expectedPath: string
+    readonly expectedCode: BindingErrorCode
+  }[] = [
+    {
+      label: 'contract.format',
+      run: () =>
+        compileContract(withThrowingGetter('format') as unknown as ContractV1, BASE_SCHEMA, {
+          relation: 't1',
+        }),
+      expectedPath: 'contract',
+      expectedCode: 'invalid-contract-input',
+    },
+    {
+      label: 'contract.columns',
+      run: () =>
+        compileContract(withThrowingGetter('columns') as unknown as ContractV1, BASE_SCHEMA, {
+          relation: 't1',
+        }),
+      expectedPath: 'columns',
+      expectedCode: 'invalid-contract-input',
+    },
+    {
+      label: 'contract.dataset',
+      run: () => {
+        const contract = contractOf([{ name: 'id', required: true }])
+        withThrowingGetter('dataset', contract)
+        return compileContract(contract, BASE_SCHEMA, { relation: 't1' })
+      },
+      expectedPath: 'dataset',
+      expectedCode: 'invalid-contract-input',
+    },
+    {
+      label: 'contract.metadata.name',
+      run: () => {
+        const contract = contractOf([{ name: 'id', required: true }])
+        withThrowingGetter('name', contract.metadata)
+        return compileContract(contract, BASE_SCHEMA, { relation: 't1' })
+      },
+      expectedPath: 'metadata.name',
+      expectedCode: 'invalid-contract-input',
+    },
+    {
+      label: 'columns[0].required',
+      run: () => {
+        const columnWithThrowingRule = withThrowingGetter('required', { name: 'id' }) as never
+        return compileContract(contractOf([columnWithThrowingRule]), BASE_SCHEMA, {
+          relation: 't1',
+        })
+      },
+      expectedPath: 'columns[0].required',
+      expectedCode: 'invalid-contract-input',
+    },
+    {
+      label: 'schema[0].name',
+      run: () =>
+        compileContract(
+          contractOf([{ name: 'id', required: true }]),
+          [withThrowingGetter('name') as never],
+          { relation: 't1' },
+        ),
+      expectedPath: 'schema[0]',
+      expectedCode: 'invalid-schema-input',
+    },
+  ]
 
-    const probes: ReadonlyArray<readonly [string, () => ReturnType<typeof compileContract>]> = [
-      [
-        'contract.format',
-        () =>
-          compileContract(withThrowingGetter('format') as unknown as ContractV1, BASE_SCHEMA, {
-            relation: 't1',
-          }),
-      ],
-      [
-        'contract.columns',
-        () =>
-          compileContract(withThrowingGetter('columns') as unknown as ContractV1, BASE_SCHEMA, {
-            relation: 't1',
-          }),
-      ],
-      [
-        'contract.dataset',
-        () => compileContract(contractWithThrowingDataset, BASE_SCHEMA, { relation: 't1' }),
-      ],
-      [
-        'contract.metadata.name',
-        () => compileContract(contractWithThrowingMetadataName, BASE_SCHEMA, { relation: 't1' }),
-      ],
-      [
-        'columns[0].required',
-        () =>
-          compileContract(contractOf([columnWithThrowingRule]), BASE_SCHEMA, { relation: 't1' }),
-      ],
-      [
-        'schema[0].name',
-        () =>
-          compileContract(
-            contractOf([{ name: 'id', required: true }]),
-            [withThrowingGetter('name') as never],
-            { relation: 't1' },
-          ),
-      ],
-    ]
-    for (const [label, run] of probes) {
+  it.each(GETTER_PROBES)(
+    'throwing getters in contract/schema positions degrade to typed errors — $label',
+    ({ run, expectedPath, expectedCode }) => {
       let result: ReturnType<typeof compileContract> | undefined
       expect(() => {
         result = run()
-      }, label).not.toThrow()
-      expect(result?.ok, label).toBe(false)
+      }).not.toThrow()
+      expect(result?.ok).toBe(false)
       if (result !== undefined && !result.ok) {
-        expect(result.errors.length, label).toBeGreaterThan(0)
-        expect(
-          result.errors.every((e) => typeof e.code === 'string'),
-          label,
-        ).toBe(true)
+        expect(result.errors.length).toBeGreaterThan(0)
+        const match = result.errors.find((error) => error.path === expectedPath)
+        expect(match?.code, `expected ${expectedCode} at ${expectedPath}`).toBe(expectedCode)
       }
-    }
-  })
-})
-
-describe('error codes are a closed switch-able vocabulary', () => {
-  it('every emitted code is one of the documented members', () => {
-    const codes: readonly BindingErrorCode[] = [
-      'missing-column',
-      'unknown-column-type',
-      'rule-not-applicable',
-      'invalid-regex',
-      'invalid-schema-input',
-      'invalid-options',
-      'invalid-contract-input',
-    ]
-    // exhaustiveness guard: adding a code to the union without adding it
-    // here fails to compile (the array type must accept all members).
-    const all: readonly BindingErrorCode[] = [...codes]
-    expect(all.length).toBe(7)
-  })
+    },
+  )
 })

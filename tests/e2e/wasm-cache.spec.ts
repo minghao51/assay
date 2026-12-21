@@ -172,57 +172,37 @@ function expectServedAbsoluteEhFile(log: ExtensionServeLog, basename: string): v
   }
 }
 
-test('a Parquet open is served the committed pinned extension, never the host', async ({
+test('Parquet and JSONL opens are served the committed pinned extensions, never the host', async ({
   page,
   duckdbExtensions,
 }) => {
   const requested = observeExtensionRequests(page)
+  const cases = [
+    { extension: 'parquet.duckdb_extension.wasm', fixture: PARQUET_FIXTURE, rows: '5' },
+    { extension: 'json.duckdb_extension.wasm', fixture: JSONL_FIXTURE, rows: '12' },
+  ] as const
 
-  // Opening the committed golden fixture goes through the app's real picker
-  // path and waits for `data-phase="ready"` (the extension has loaded by then).
-  await openFixture(page, PARQUET_FIXTURE, { expandSections: false })
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('5')
+  for (const { extension, fixture, rows } of cases) {
+    // Opening the committed golden fixture goes through the app's real picker
+    // path and waits for `data-phase="ready"` (the extension has loaded by
+    // then).
+    await openFixture(page, fixture, { expandSections: false })
+    await expect(page.getByTestId('grid-total-rows')).toHaveText(rows)
 
-  await expectServedFromPinned(duckdbExtensions, 'parquet.duckdb_extension.wasm', requested)
+    await expectServedFromPinned(duckdbExtensions, extension, requested)
 
-  // 6. The end-to-end bundle-selection proof (ADR 0048 / R1-A): this Chromium
-  //    validates the wasm exception-handling probe, so the engine selected the
-  //    `eh` DuckDB-WASM pair and the Parquet extension it autoloaded is the
-  //    `wasm_eh` platform build — served from the committed `.eh.pinned`
-  //    binary. A run that fell back to `mvp` would serve `/wasm_mvp/…` from
-  //    `*.pinned` and fail here.
-  const parquetServes = duckdbExtensions.served.filter(
-    (entry) => entry.basename === 'parquet.duckdb_extension.wasm',
-  )
-  expect(parquetServes.map((entry) => entry.platform)).toEqual(['wasm_eh'])
-  expect(parquetServes[0]?.url).toContain('/wasm_eh/')
+    // The end-to-end bundle-selection proof (ADR 0048 / R1-A): this Chromium
+    // validates the wasm exception-handling probe, so the engine selected the
+    // `eh` DuckDB-WASM pair and the extension it autoloaded is the `wasm_eh`
+    // platform build — served from the committed `.eh.pinned` binary.
+    const serves = duckdbExtensions.served.filter((entry) => entry.basename === extension)
+    expect(serves.map((entry) => entry.platform)).toEqual(['wasm_eh'])
+    expect(serves[0]?.url).toContain('/wasm_eh/')
 
-  // 7. …and the FILE that answered it is the committed `.eh.pinned` binary, by
-  //    literal name and literal committed size (absolute, not derived from the
-  //    fixture's platform→suffix map — see {@link WASM_EH_PINNED}).
-  expectServedAbsoluteEhFile(duckdbExtensions, 'parquet.duckdb_extension.wasm')
-})
-
-test('a JSONL open is served the committed pinned extension, never the host', async ({
-  page,
-  duckdbExtensions,
-}) => {
-  const requested = observeExtensionRequests(page)
-
-  await openFixture(page, JSONL_FIXTURE, { expandSections: false })
-  await expect(page.getByTestId('grid-total-rows')).toHaveText('12')
-
-  await expectServedFromPinned(duckdbExtensions, 'json.duckdb_extension.wasm', requested)
-
-  // The same absolute file pin as the Parquet leg: this Chromium selected the
-  // `eh` bundle, so the JSON reader's `wasm_eh` extension must be the committed
-  // `json.duckdb_extension.wasm.eh.pinned` (820,646 B).
-  const jsonServes = duckdbExtensions.served.filter(
-    (entry) => entry.basename === 'json.duckdb_extension.wasm',
-  )
-  expect(jsonServes.map((entry) => entry.platform)).toEqual(['wasm_eh'])
-  expect(jsonServes[0]?.url).toContain('/wasm_eh/')
-  expectServedAbsoluteEhFile(duckdbExtensions, 'json.duckdb_extension.wasm')
+    // …and the FILE that answered it is the committed `.eh.pinned` binary, by
+    // literal name and literal committed size.
+    expectServedAbsoluteEhFile(duckdbExtensions, extension)
+  }
 })
 
 test('a platform-less autoload path is aborted, not sent to the host', async ({

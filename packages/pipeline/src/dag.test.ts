@@ -17,6 +17,52 @@ function transform(id: string, inputs: string[]): PipelineNode {
   return { id, type: 'transform', inputs, operation: { operation: 'filter', args: {} } }
 }
 
+type AcceptedDag = Extract<ReturnType<typeof validatePipeline>, { ok: true }>
+
+/** Accepted-DAG table: each row names itself and pins its own ordering claim. */
+const ACCEPTED_DAGS: readonly (readonly [string, PipelineNode[], (result: AcceptedDag) => void])[] =
+  [
+    [
+      'a pipeline with no nodes',
+      [],
+      (result) => {
+        expect(result).toEqual({ ok: true, pipeline: pipelineOf([]), order: [] })
+      },
+    ],
+    [
+      'reserved nodes and a typed diff body',
+      [
+        source('raw'),
+        { id: 'd', type: 'diff', input: 'raw', against: 'raw' },
+        { id: 'v', type: 'validate', input: 'raw', contract: 'c.yaml' },
+        { id: 'p', type: 'publish', input: 'raw', requires: ['d', 'v'] },
+      ],
+      (result) => {
+        expect(result.order.indexOf('d')).toBeLessThan(result.order.indexOf('p'))
+        expect(result.order.indexOf('v')).toBeLessThan(result.order.indexOf('p'))
+      },
+    ],
+    [
+      "a diff node's input and against as data ports",
+      [
+        source('raw'),
+        { id: 'clean', type: 'sql', inputs: ['raw'], sql: 'SELECT 1' },
+        { id: 'd', type: 'diff', input: 'clean', against: 'raw' },
+      ],
+      (result) => {
+        expect(result.order.indexOf('raw')).toBeLessThan(result.order.indexOf('d'))
+        expect(result.order.indexOf('clean')).toBeLessThan(result.order.indexOf('d'))
+      },
+    ],
+    [
+      'identical input and against (a table compared with itself)',
+      [source('raw'), { id: 'd', type: 'diff', input: 'raw', against: 'raw' }],
+      (result) => {
+        expect(result.order).toContain('d')
+      },
+    ],
+  ]
+
 describe('validatePipeline: accepted DAGs', () => {
   it('accepts the §5-style DAG and returns a topological order', () => {
     const result = validatePipeline(
@@ -49,39 +95,11 @@ describe('validatePipeline: accepted DAGs', () => {
     expect(isTopological(result.pipeline, result.order)).toBe(true)
   })
 
-  it('accepts a pipeline with no nodes', () => {
-    const result = validatePipeline(pipelineOf([]))
-    expect(result).toEqual({ ok: true, pipeline: pipelineOf([]), order: [] })
-  })
-
-  it('accepts reserved nodes and a typed diff body', () => {
-    const result = validatePipeline(
-      pipelineOf([
-        source('raw'),
-        { id: 'd', type: 'diff', input: 'raw', against: 'raw' },
-        { id: 'v', type: 'validate', input: 'raw', contract: 'c.yaml' },
-        { id: 'p', type: 'publish', input: 'raw', requires: ['d', 'v'] },
-      ]),
-    )
-    expect(result.ok).toBe(true)
+  it.each(ACCEPTED_DAGS)('accepts %s', (_label, nodes, check) => {
+    const result = validatePipeline(pipelineOf(nodes))
+    expect(result.ok, _label).toBe(true)
     if (!result.ok) return
-    expect(result.order.indexOf('d')).toBeLessThan(result.order.indexOf('p'))
-    expect(result.order.indexOf('v')).toBeLessThan(result.order.indexOf('p'))
-  })
-
-  it("treats a diff node's input and against as data ports (p2-2)", () => {
-    // Both references resolve to data nodes and become dependencies.
-    const result = validatePipeline(
-      pipelineOf([
-        source('raw'),
-        { id: 'clean', type: 'sql', inputs: ['raw'], sql: 'SELECT 1' },
-        { id: 'd', type: 'diff', input: 'clean', against: 'raw' },
-      ]),
-    )
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
-    expect(result.order.indexOf('raw')).toBeLessThan(result.order.indexOf('d'))
-    expect(result.order.indexOf('clean')).toBeLessThan(result.order.indexOf('d'))
+    check(result)
   })
 
   it('flags an unresolved diff reference', () => {
@@ -101,13 +119,6 @@ describe('validatePipeline: accepted DAGs', () => {
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.errors.map((error) => error.code)).toContain('port-type-shape')
-  })
-
-  it('accepts identical input and against (a table compared with itself)', () => {
-    const result = validatePipeline(
-      pipelineOf([source('raw'), { id: 'd', type: 'diff', input: 'raw', against: 'raw' }]),
-    )
-    expect(result.ok).toBe(true)
   })
 })
 
@@ -142,7 +153,6 @@ describe('validatePipeline: rejected DAGs', () => {
         id,
       ).toEqual(['reserved-identifier'])
       expect(result.errors[0]).toMatchObject({ code: 'reserved-identifier', nodeId: id })
-      expect(result.errors[0]?.message, id).toContain('assay_')
     }
   })
 

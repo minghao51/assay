@@ -20,14 +20,21 @@ import type { ArrowTableLike } from './grid/provider'
  *    Schema/Editing/Export/History/Filters/Grid/Record/SQL/Profile/Pipeline use
  *    the visually-hidden h2 (their visible controls are a toggle or
  *    already-labelled section); Validation and Compare keep their visible h2.
- *    The Record heading exists only while the inspector is open, so the map is
- *    asserted after opening a record through the real row-click gesture.
- * 2. **Exactly one Undo/Redo pair** (UX-6): the history panel owns the only
- *    undo/redo buttons; the editing toolbar keeps Insert row + the pending
- *    summary. `getAllByRole` returns exactly one of each by accessible name.
+ *    The Record heading exists only while the inspector is open, so the open
+ *    and closed maps are asserted as one `it.each` over `recordOpen` — the
+ *    open row after opening a record through the real row-click gesture, the
+ *    closed row without it (the exact list equality subsumes a bare
+ *    `not.toContain('Record')`).
+ * 2. **Undo/Redo pair placement** (UX-6): the history panel owns the pair;
+ *    the editing toolbar keeps Insert row + the pending summary and no
+ *    time-travel controls. The "exactly one pair" count by accessible name is
+ *    owned at the same App level by `App.history-shortcut.test.tsx:246-253`
+ *    ("keeps exactly the single visible Undo/Redo pair (ux-3)"), so this pin
+ *    keeps only the unique placement claim.
  *
  * Mutation-observability (drilled in the task report): deleting one section's
- * h2 fails (1); reintroducing the toolbar's Undo/Redo buttons fails (2).
+ * h2 fails (1); relocating the pair into the editing toolbar while keeping
+ * `data-testid="history-undo"` fails (2).
  *
  * Environment scoping: the root vitest config routes `apps/web/src/**` into a
  * happy-dom project; the virtualizer is faked (no layout in happy-dom) so one
@@ -157,68 +164,70 @@ async function openRecord(): Promise<void> {
 }
 
 describe('ux-3 — complete heading map (UX-7)', () => {
-  it('renders h1 + one h2 per top-level section, in two-pane DOM order', async () => {
-    render(<App />)
-    await open()
-    await openManagedSections()
-    await openRecord()
+  it.each([
+    {
+      recordOpen: true,
+      expected: [
+        'Schema',
+        'Editing',
+        'History',
+        'Export',
+        'Validation',
+        'Compare',
+        'Filters',
+        'SQL',
+        'Profile',
+        'Pipeline',
+        'Grid',
+        'Record',
+      ],
+    },
+    {
+      recordOpen: false,
+      expected: [
+        'Schema',
+        'Editing',
+        'History',
+        'Export',
+        'Validation',
+        'Compare',
+        'Filters',
+        'SQL',
+        'Profile',
+        'Pipeline',
+        'Grid',
+      ],
+    },
+  ])(
+    'renders one h1 and one h2 per top-level section, in two-pane DOM order (recordOpen: $recordOpen)',
+    async ({ recordOpen, expected }) => {
+      render(<App />)
+      await open()
+      await openManagedSections()
+      if (recordOpen) await openRecord()
+      // Closed inspector contributes no h2 and nothing renders an always-on
+      // "Record" heading: the exact list equality below proves both.
+      else expect(screen.queryByTestId('record-inspector')).toBeNull()
 
-    const h1 = screen.getAllByRole('heading', { level: 1 })
-    expect(h1).toHaveLength(1)
+      const h1 = screen.getAllByRole('heading', { level: 1 })
+      expect(h1).toHaveLength(1)
 
-    const h2 = screen.getAllByRole('heading', { level: 2 })
-    expect(h2.map((heading) => heading.textContent)).toEqual([
-      'Schema',
-      'Editing',
-      'History',
-      'Export',
-      'Validation',
-      'Compare',
-      'Filters',
-      'SQL',
-      'Profile',
-      'Pipeline',
-      'Grid',
-      'Record',
-    ])
-  })
-
-  it('keeps the Record heading out of the map while no record is open', async () => {
-    render(<App />)
-    await open()
-    await openManagedSections()
-
-    expect(screen.queryByTestId('record-inspector')).toBeNull()
-    const names = screen.getAllByRole('heading', { level: 2 }).map((heading) => heading.textContent)
-    expect(names).not.toContain('Record')
-    // Every other section heading is present pre-record.
-    expect(names).toEqual([
-      'Schema',
-      'Editing',
-      'History',
-      'Export',
-      'Validation',
-      'Compare',
-      'Filters',
-      'SQL',
-      'Profile',
-      'Pipeline',
-      'Grid',
-    ])
-  })
+      const h2 = screen.getAllByRole('heading', { level: 2 })
+      expect(h2.map((heading) => heading.textContent)).toEqual(expected)
+    },
+  )
 })
 
-describe('ux-3 — single Undo/Redo pair (UX-6)', () => {
-  it('renders exactly one Undo and one Redo button in the ready frame', async () => {
+describe('ux-3 — single Undo/Redo pair placement (UX-6)', () => {
+  it('keeps the Undo/Redo pair in the history panel and out of the editing toolbar', async () => {
     render(<App />)
     await open()
     await openManagedSections()
 
-    expect(screen.getAllByRole('button', { name: /^Undo$/ })).toHaveLength(1)
-    expect(screen.getAllByRole('button', { name: /^Redo$/ })).toHaveLength(1)
-
-    // The pair lives in the history panel; the editing toolbar keeps its
-    // insert row but no time-travel controls.
+    // The "exactly one Undo and one Redo by accessible name" count is owned at
+    // the same App level by `App.history-shortcut.test.tsx:246-253`. This pin
+    // keeps the placement claim: the pair lives in the history panel; the
+    // editing toolbar keeps its insert row but no time-travel controls.
     const toolbar = screen.getByTestId('edit-toolbar')
     expect(toolbar.querySelector('[data-testid="history-undo"]')).toBeNull()
     expect(toolbar.querySelector('[data-testid="history-redo"]')).toBeNull()

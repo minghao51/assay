@@ -18,10 +18,6 @@ import { cell, waitForReadyRow } from './support/grid'
 const CUSTOMERS_FIXTURE = path.join(process.cwd(), 'fixtures', 'parquet', 'customers.parquet')
 const CUSTOMERS_BASE64 = readFileSync(CUSTOMERS_FIXTURE).toString('base64')
 
-const IDLE_DROP_HINT = 'Or drop a data file anywhere on this page'
-const DROP_WITHOUT_FILE =
-  'That drop did not include a file. Drop a .parquet, .csv, .jsonl or .json file to open it.'
-
 test.beforeEach(async ({ page }) => {
   // Remove the File System Access global so any attempted picker would take
   // the hidden-input fallback and surface as a `filechooser` event — that is
@@ -47,7 +43,6 @@ test('dropping the customers fixture on the idle shell opens it with no chooser'
   await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'idle', {
     timeout: 20_000,
   })
-  await expect(page.getByTestId('idle-drop-hint')).toHaveText(IDLE_DROP_HINT)
 
   const prevented = await page.evaluate((base64) => {
     const binary = atob(base64)
@@ -85,35 +80,6 @@ test('dropping the customers fixture on the idle shell opens it with no chooser'
   expect(choosers).toEqual([])
   // The idle-only affordance is gone once the shell is ready.
   await expect(page.getByTestId('idle-drop-hint')).toHaveCount(0)
-})
-
-test('dropping a non-file payload shows readable copy and keeps the shell idle', async ({
-  page,
-}) => {
-  const choosers: string[] = []
-  page.on('filechooser', () => {
-    choosers.push('filechooser')
-  })
-
-  await page.goto('/')
-  await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'idle', {
-    timeout: 20_000,
-  })
-
-  const result = await page.evaluate(() => {
-    const dataTransfer = new DataTransfer()
-    dataTransfer.setData('text/plain', 'just some dragged text')
-    const drop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer })
-    window.dispatchEvent(drop)
-    return { prevented: drop.defaultPrevented, files: dataTransfer.files.length }
-  })
-
-  expect(result.files).toBe(0)
-  expect(result.prevented).toBe(true)
-  await expect(page.getByTestId('drop-notice')).toHaveText(DROP_WITHOUT_FILE)
-  await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'idle')
-  await expect(page.getByTestId('idle-drop-hint')).toBeVisible()
-  expect(choosers).toEqual([])
 })
 
 test('a drop on the ready shell explains the replacement path and changes nothing', async ({

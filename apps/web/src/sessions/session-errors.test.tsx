@@ -7,6 +7,7 @@ import { baseRowId, emptyHistory } from '@assay/domain'
 import type { EngineComparisonHandle, EngineDatasetProfile } from '@assay/engine-duckdb'
 import type { GridViewportModel } from '@assay/grid'
 import type { OverlayBase, TransformationHistory } from '@assay/domain'
+import { engineErrorMessage } from '../edit/session'
 import { useDiffSession } from './useDiffSession'
 import { useEditingSession } from './useEditingSession'
 import { useValidationSession } from './useValidationSession'
@@ -111,10 +112,9 @@ beforeEach(() => {
   vi.clearAllMocks()
 })
 
-describe('UG-25 — validation session error copy', () => {
-  it('frames a failed validation run without the edit-domain wording', async () => {
-    h.validate.mockRejectedValue(MULTILINE)
-    const { result } = renderHook(() =>
+describe('UG-25 — read-only session error copy', () => {
+  function renderValidation() {
+    return renderHook(() =>
       useValidationSession({
         phase: PHASE,
         session: SESSION,
@@ -125,29 +125,8 @@ describe('UG-25 — validation session error copy', () => {
         navigateToRow: () => {},
       }),
     )
+  }
 
-    act(() => {
-      result.current.handleContractDocument(CONTRACT.contract)
-    })
-    act(() => {
-      result.current.handleValidate()
-    })
-
-    await waitFor(() => {
-      expect(result.current.validationRun.kind).toBe('failed')
-    })
-    const run = result.current.validationRun
-    if (run.kind !== 'failed') throw new Error('expected a failed validation run')
-    expect(run.message).toBe(
-      'the validation row-key query failed to execute. The previous validation view is unchanged.',
-    )
-    expect(run.message).not.toContain('edit')
-    expect(run.message).not.toMatch(/\r|\n/)
-    expect(run.message).not.toContain('LINE 1')
-  })
-})
-
-describe('UG-25 — diff session error copy', () => {
   function renderDiff() {
     return renderHook(() =>
       useDiffSession({
@@ -161,6 +140,95 @@ describe('UG-25 — diff session error copy', () => {
       }),
     )
   }
+
+  // The three failed read-only paths: each row names itself, drives the real
+  // hook over the faked engine boundary, and returns the message it published.
+  // Expected copy is derived from the shared framing helper (pinned in
+  // edit/session.test.ts), never re-typed here.
+  const ERROR_COPY_ROWS: readonly {
+    readonly name: string
+    readonly expectedView: 'validation' | 'diff'
+    readonly drive: () => Promise<string>
+  }[] = [
+    {
+      name: 'frames a failed validation run without the edit-domain wording',
+      expectedView: 'validation',
+      drive: async () => {
+        h.validate.mockRejectedValue(MULTILINE)
+        const { result } = renderValidation()
+
+        act(() => {
+          result.current.handleContractDocument(CONTRACT.contract)
+        })
+        act(() => {
+          result.current.handleValidate()
+        })
+
+        await waitFor(() => {
+          expect(result.current.validationRun.kind).toBe('failed')
+        })
+        const run = result.current.validationRun
+        if (run.kind !== 'failed') throw new Error('expected a failed validation run')
+        return run.message
+      },
+    },
+    {
+      name: 'frames a failed comparison staging without the edit-domain wording',
+      expectedView: 'diff',
+      drive: async () => {
+        h.stageComparison.mockRejectedValue(MULTILINE)
+        const { result } = renderDiff()
+
+        act(() => {
+          result.current.handleComparisonFile(new File(['id\n1\n'], 'comparison.csv'))
+        })
+
+        await waitFor(() => {
+          expect(result.current.comparisonState.kind).toBe('failed')
+        })
+        const staging = result.current.comparisonState
+        if (staging.kind !== 'failed') throw new Error('expected a failed comparison stage')
+        return staging.message
+      },
+    },
+    {
+      name: 'frames a failed row diff without the edit-domain wording',
+      expectedView: 'diff',
+      drive: async () => {
+        h.stageComparison.mockResolvedValue(COMPARISON)
+        h.profile.mockResolvedValue(PROFILE)
+        h.profileComparison.mockResolvedValue(PROFILE)
+        h.diff.mockRejectedValue(MULTILINE)
+        const { result } = renderDiff()
+
+        act(() => {
+          result.current.handleComparisonFile(new File(['id\n1\n'], 'comparison.csv'))
+        })
+        await waitFor(() => {
+          expect(result.current.comparisonState.kind).toBe('staged')
+        })
+
+        act(() => {
+          result.current.handleRunDiff(['id'], 'explicit', null)
+        })
+
+        await waitFor(() => {
+          expect(result.current.diffRun.kind).toBe('failed')
+        })
+        const run = result.current.diffRun
+        if (run.kind !== 'failed') throw new Error('expected a failed row diff')
+        return run.message
+      },
+    },
+  ]
+
+  it.each(ERROR_COPY_ROWS)('$name', async (row) => {
+    const message = await row.drive()
+    expect(message).toBe(engineErrorMessage(row.expectedView, MULTILINE))
+    expect(message).not.toContain('edit')
+    expect(message).not.toMatch(/\r|\n/)
+    expect(message).not.toContain('LINE 1')
+  })
 
   it('profiles the staged comparison through the comparison slot (no transient open)', async () => {
     // B3: the B-side profile must come from `profileComparison(comparison.id)`;
@@ -180,56 +248,6 @@ describe('UG-25 — diff session error copy', () => {
     expect(h.profileComparison).toHaveBeenCalledWith(COMPARISON.id)
     expect(h.profile).toHaveBeenCalledTimes(1) // the A-side session table only
     expect(h.open).not.toHaveBeenCalled()
-  })
-
-  it('frames a failed comparison staging without the edit-domain wording', async () => {
-    h.stageComparison.mockRejectedValue(MULTILINE)
-    const { result } = renderDiff()
-
-    act(() => {
-      result.current.handleComparisonFile(new File(['id\n1\n'], 'comparison.csv'))
-    })
-
-    await waitFor(() => {
-      expect(result.current.comparisonState.kind).toBe('failed')
-    })
-    const staging = result.current.comparisonState
-    if (staging.kind !== 'failed') throw new Error('expected a failed comparison stage')
-    expect(staging.message).toBe(
-      'the validation row-key query failed to execute. The previous comparison view is unchanged.',
-    )
-    expect(staging.message).not.toContain('edit')
-    expect(staging.message).not.toMatch(/\r|\n/)
-  })
-
-  it('frames a failed row diff without the edit-domain wording', async () => {
-    h.stageComparison.mockResolvedValue(COMPARISON)
-    h.profile.mockResolvedValue(PROFILE)
-    h.profileComparison.mockResolvedValue(PROFILE)
-    h.diff.mockRejectedValue(MULTILINE)
-    const { result } = renderDiff()
-
-    act(() => {
-      result.current.handleComparisonFile(new File(['id\n1\n'], 'comparison.csv'))
-    })
-    await waitFor(() => {
-      expect(result.current.comparisonState.kind).toBe('staged')
-    })
-
-    act(() => {
-      result.current.handleRunDiff(['id'], 'explicit', null)
-    })
-
-    await waitFor(() => {
-      expect(result.current.diffRun.kind).toBe('failed')
-    })
-    const run = result.current.diffRun
-    if (run.kind !== 'failed') throw new Error('expected a failed row diff')
-    expect(run.message).toBe(
-      'the validation row-key query failed to execute. The previous comparison view is unchanged.',
-    )
-    expect(run.message).not.toContain('edit')
-    expect(run.message).not.toMatch(/\r|\n/)
   })
 })
 
@@ -377,7 +395,34 @@ describe('R1-C — the pre-commit cell value check (useEditingSession)', () => {
     expect(result.current.overlayRef.current?.ops).toHaveLength(1)
   })
 
-  it('drops a check invalidated by a table replacement without a stale edit error', async () => {
+  // Both outcomes of a check whose table was replaced mid-flight: the staleness
+  // rule must hold for resolve and reject alike, with nothing activated,
+  // refreshed, alerted or announced. Each row names itself.
+  const REPLACEMENT_ROWS: readonly {
+    readonly name: string
+    readonly settle: (held: Deferred<{ readonly hasNonConvertibleValues: boolean }>) => void
+  }[] = [
+    {
+      name: 'drops a check invalidated by a table replacement without a stale edit error',
+      settle: (held) => {
+        held.resolve({ hasNonConvertibleValues: false })
+      },
+    },
+    {
+      // The reject-path sibling of the resolve row: a rejection that arrives
+      // after the dataset was replaced describes a table that no longer
+      // exists, so it is dropped exactly like a resolved verdict — nothing
+      // activated, nothing refreshed, and no edit error about a table that is
+      // already gone (a rejection *without* a replacement is still framed; see
+      // "frames a failing check with the existing wording").
+      name: 'drops a check that REJECTS after a table replacement, without a stale edit error',
+      settle: (held) => {
+        held.reject(new Error('Table with name assay_t1 has disappeared'))
+      },
+    },
+  ]
+
+  it.each(REPLACEMENT_ROWS)('$name', async (row) => {
     const held = deferred<{ readonly hasNonConvertibleValues: boolean }>()
     h.overlayCastCheck.mockReturnValue(held.promise)
     const session: DatasetSession = {
@@ -401,7 +446,7 @@ describe('R1-C — the pre-commit cell value check (useEditingSession)', () => {
     // the token before the reset runs).
     session.tokenRef.current = 2
     await act(async () => {
-      held.resolve({ hasNonConvertibleValues: false })
+      row.settle(held)
       await Promise.resolve()
     })
     await waitFor(() => {
@@ -409,53 +454,6 @@ describe('R1-C — the pre-commit cell value check (useEditingSession)', () => {
     })
 
     // Nothing was activated and no stale edit error was surfaced.
-    expect(result.current.history.entries).toHaveLength(0)
-    expect(result.current.overlayRef.current).toBeNull()
-    expect(refreshes()).toBe(0)
-    expect(result.current.editError).toBeNull()
-    expect(result.current.editAnnouncement).toBeNull()
-  })
-
-  it('drops a check that REJECTS after a table replacement, without a stale edit error', async () => {
-    // The reject-path sibling of the test above: the staleness rule must hold for
-    // both outcomes. A rejection that arrives after the dataset was replaced
-    // describes a table that no longer exists, so it is dropped exactly like a
-    // resolved verdict — nothing activated, nothing refreshed, and no edit error
-    // about a table that is already gone (a rejection *without* a replacement is
-    // still framed; see "frames a failing check with the existing wording").
-    const held = deferred<{ readonly hasNonConvertibleValues: boolean }>()
-    h.overlayCastCheck.mockReturnValue(held.promise)
-    const session: DatasetSession = {
-      tokenRef: { current: 1 },
-      beginSession: () => ({ token: 2, faults: [] }),
-      registerReset: () => () => {},
-    }
-    const { result, refreshes } = mountEditing(session)
-
-    act(() => {
-      result.current.handleCommitCell(baseRowId(EDIT_BASE.baseAnchor, 0), 'd', {
-        kind: 'text',
-        text: '2024-05-06',
-      })
-    })
-    await waitFor(() => {
-      expect(result.current.mutationStateRef.current).toBe(1)
-    })
-
-    // The table is replaced while the check is in flight (beginSession bumps the
-    // token before the reset runs), and the engine then rejects the doomed
-    // request because its table has disappeared.
-    session.tokenRef.current = 2
-    await act(async () => {
-      held.reject(new Error('Table with name assay_t1 has disappeared'))
-      await Promise.resolve()
-    })
-    await waitFor(() => {
-      expect(result.current.mutationStateRef.current).toBe(0)
-    })
-
-    // Nothing was activated or refreshed, and the stale rejection never reached
-    // the alert or the live region.
     expect(result.current.history.entries).toHaveLength(0)
     expect(result.current.overlayRef.current).toBeNull()
     expect(refreshes()).toBe(0)

@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import { compileRowDiffPlan } from '@assay/diff'
 import type { RowDiffPlan } from '@assay/diff'
-import { composeDiffAspectQuery, rowDiffCountExcess } from './diff-query'
+import { composeDiffAspectQuery } from './diff-query'
 import { ROW_DIFF_SAMPLE_HARD_MAX } from './diff-plan-wire'
 
 /**
@@ -161,10 +161,6 @@ describe.skipIf(!hasDuckDbCli)('row-diff execution vs DuckDB 1.5.5 (pinned CLI)'
           Array.isArray(row['assay_changed']) && (row['assay_changed'] as unknown[]).length > 0,
       ),
     ).toBe(true)
-    // The refined bound accepts it; the old `min(rowCountA, rowCountB)` bound
-    // would have rejected this legal output (9 > 3).
-    expect(rowDiffCountExcess('changed', 9, 3, 3)).toBeNull()
-    expect(9).toBeGreaterThan(Math.min(3, 3))
   })
 
   it('accepts m6-1 NULL-key grouping (2×2 group → changed 4, duplicate A ordinals)', () => {
@@ -190,8 +186,6 @@ describe.skipIf(!hasDuckDbCli)('row-diff execution vs DuckDB 1.5.5 (pinned CLI)'
     // the m6-1 changed-sample contract, not a defect.
     const ordinals = changed.map((row) => Number(row['assay_row_ordinal'])).sort((a, b) => a - b)
     expect(ordinals).toEqual([0, 0, 1, 1])
-    expect(rowDiffCountExcess('changed', 4, 2, 2)).toBeNull()
-    expect(4).toBeGreaterThan(Math.min(2, 2))
   })
 
   it('hostile dataset column names bind and execute (range/alias/reserved names)', () => {

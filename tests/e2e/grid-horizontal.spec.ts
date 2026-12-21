@@ -173,32 +173,26 @@ test('wide grid: last column is reachable by pan, keyboard, and edit', async ({ 
   await expect(page.getByTestId('grid-cell-editor')).toHaveCount(0)
   await expect(lastCell).toHaveText('delta')
   await expect(lastCell).toHaveAttribute('data-dirty', 'true')
-})
 
-test('wide grid at 900px scrolls, never clips', async ({ page }) => {
+  // Wide grid at 900px scrolls, never clips (merged from the previous
+  // viewport leg): the same fixture at the narrowest accepted frame.
   await page.setViewportSize({ width: 900, height: 900 })
-  await openFixture(page, WIDE_FIXTURE)
-  await expect(page.getByTestId('grid-header-cell')).toHaveCount(WIDE_COLUMNS)
-
-  const viewport = page.getByTestId('grid-viewport')
   const { scrollWidth, clientWidth } = await viewport.evaluate((el) => ({
     scrollWidth: el.scrollWidth,
     clientWidth: el.clientWidth,
   }))
   expect(scrollWidth).toBeGreaterThan(clientWidth)
 
-  // A real wheel pans to the end; the last header is then fully visible.
   await panToFarRight(page)
   await expect.poll(() => viewport.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0)
-  await expectWithinBox(headerCell(page, LAST_COLUMN), viewport)
-  await expectWithinBox(cell(page, 0, LAST_COLUMN_INDEX), viewport)
+  await expectWithinBox(lastHeader, viewport)
+  await expectWithinBox(lastCell, viewport)
 
-  // (b) uxc-5 pin: opening any fixture starts an overlay session, so the
-  // trailing row-actions track (`+ 5rem`) is present. The body row must carry
-  // the deterministic track floor (`calc(20 * 9rem + 5rem)`): its own track box
+  // uxc-5 pin: opening any fixture starts an overlay session, so the trailing
+  // row-actions track (`+ 5rem`) is present. The body row must carry the
+  // deterministic track floor (`calc(20 * 9rem + 5rem)`): its own track box
   // has to cover the trailing action cell, not let the grid tracks overflow a
-  // 100%-wide row. Losing the body-row `minWidth` leaves the action cell (and
-  // the row chrome behind it) hanging outside the row — this assertion fails.
+  // 100%-wide row.
   await expect(page.getByTestId('grid-actions-header')).toBeVisible()
   const bodyRow = row(page, 0)
   const rowActions = bodyRow.getByTestId('grid-row-actions')

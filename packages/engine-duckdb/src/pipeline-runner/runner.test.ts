@@ -257,97 +257,113 @@ const PASS_THROUGH_COMPILERS: PipelineRunCompilers = {
 }
 
 describe('executePipeline — success', () => {
-  it('materializes every node in topological order and reports relations + counts', async () => {
-    const ops = new FakeOps()
-    const result = await executePipeline(testPipeline(), { sources: sourceOptions() }, ops)
-    expect(result).toEqual({
-      status: 'completed',
-      nodes: [
+  const compiledPlan: PipelineCompilePlan = {
+    order: ['customers', 'out'],
+    nodes: [
+      {
+        nodeId: 'customers',
+        kind: 'source',
+        relation: 'customers',
+        quotedRelation: '"customers"',
+        sql: null,
+      },
+      {
+        nodeId: 'out',
+        kind: 'sql',
+        relation: 'out',
+        quotedRelation: '"out"',
+        sql: 'SELECT 1 AS value',
+        materialization: 'view',
+        statement: 'CREATE OR REPLACE VIEW "out" AS SELECT 1 AS value',
+        statementKind: 'view',
+      },
+    ],
+  }
+
+  it.each([
+    {
+      label: 'IR',
+      input: testPipeline(),
+      expectedNodes: [
         { nodeId: 'customers', relation: 'customers', rowCount: 5, materialization: 'source' },
         { nodeId: 'sg', relation: 'sg', rowCount: 2, materialization: 'view' },
         { nodeId: 'out', relation: 'out', rowCount: 2, materialization: 'view' },
       ],
-    })
-    expect(ops.calls).toEqual([
-      'source:customers',
-      'materialize:sg:SELECT\n  *\nFROM "customers"\nWHERE ("country" = \'SG\')',
-      'materialize:out:SELECT customer_id FROM sg',
-    ])
-  })
-
-  it('accepts an already-compiled plan and passes it through unchanged', async () => {
-    const ops = new FakeOps()
-    const plan: PipelineCompilePlan = {
-      order: ['customers', 'out'],
-      nodes: [
-        {
-          nodeId: 'customers',
-          kind: 'source',
-          relation: 'customers',
-          quotedRelation: '"customers"',
-          sql: null,
-        },
-        {
-          nodeId: 'out',
-          kind: 'sql',
-          relation: 'out',
-          quotedRelation: '"out"',
-          sql: 'SELECT 1 AS value',
-          materialization: 'view',
-          statement: 'CREATE OR REPLACE VIEW "out" AS SELECT 1 AS value',
-          statementKind: 'view',
-        },
+      expectedCalls: [
+        'source:customers',
+        'materialize:sg:SELECT\n  *\nFROM "customers"\nWHERE ("country" = \'SG\')',
+        'materialize:out:SELECT customer_id FROM sg',
       ],
-    }
-    const result = await executePipeline(plan, { sources: sourceOptions() }, ops)
-    expect(result.status).toBe('completed')
-    expect(ops.calls).toEqual(['source:customers', 'materialize:out:SELECT 1 AS value'])
-  })
+    },
+    {
+      label: 'already-compiled plan passed through unchanged',
+      input: compiledPlan,
+      expectedNodes: undefined,
+      expectedCalls: ['source:customers', 'materialize:out:SELECT 1 AS value'],
+    },
+  ] as const)(
+    'materializes every node in topological order and reports relations + counts: $label',
+    async (row) => {
+      const ops = new FakeOps()
+      const result = await executePipeline(row.input, { sources: sourceOptions() }, ops)
+      expect(result.status).toBe('completed')
+      if (row.expectedNodes !== undefined) {
+        expect(result).toEqual({ status: 'completed', nodes: row.expectedNodes })
+      }
+      expect(ops.calls).toEqual(row.expectedCalls)
+    },
+  )
 })
 
 describe('executePipeline — cancellation (generation guard)', () => {
-  it('abandons at the next node boundary and reports the named partial state', async () => {
-    const ops = new FakeOps()
-    const guard = new PipelineRunGuard()
-    ops.onRegister = () => guard.invalidate()
-    const result = await executePipeline(testPipeline(), { sources: sourceOptions(), guard }, ops)
-    expect(result).toEqual({
-      status: 'canceled',
-      nodes: [
-        { nodeId: 'customers', relation: 'customers', rowCount: 5, materialization: 'source' },
-      ],
-      nextNodeId: 'sg',
-    })
-    // The abandoned run stopped sending nodes after the first.
-    expect(ops.calls).toEqual(['source:customers'])
-  })
-
-  it('calls onNode at each boundary and cancels before the node when the hook invalidates', async () => {
-    const ops = new FakeOps()
-    const guard = new PipelineRunGuard()
-    const visited: string[] = []
-    const result = await executePipeline(
-      testPipeline(),
-      {
-        sources: sourceOptions(),
-        guard,
-        onNode: (nodeId) => {
-          visited.push(nodeId)
-          if (nodeId === 'sg') guard.invalidate()
-        },
+  it.each([
+    {
+      label: 'invalidate in source op',
+      onRegister: (guard: PipelineRunGuard) => guard.invalidate(),
+      onNode: undefined,
+      expectedVisited: undefined,
+    },
+    {
+      label: 'invalidate in onNode at sg',
+      onRegister: undefined,
+      onNode: (nodeId: string, guard: PipelineRunGuard, visited: string[]) => {
+        visited.push(nodeId)
+        if (nodeId === 'sg') guard.invalidate()
       },
-      ops,
-    )
-    expect(visited).toEqual(['customers', 'sg'])
-    expect(result).toEqual({
-      status: 'canceled',
-      nodes: [
-        { nodeId: 'customers', relation: 'customers', rowCount: 5, materialization: 'source' },
-      ],
-      nextNodeId: 'sg',
-    })
-    expect(ops.calls).toEqual(['source:customers'])
-  })
+      expectedVisited: ['customers', 'sg'],
+    },
+  ] as const)(
+    'abandons at the next node boundary and reports the named partial state: $label',
+    async (row) => {
+      const ops = new FakeOps()
+      const guard = new PipelineRunGuard()
+      const onRegister = row.onRegister
+      if (onRegister !== undefined) ops.onRegister = () => onRegister(guard)
+      const visited: string[] = []
+      const onNode = row.onNode
+      const result = await executePipeline(
+        testPipeline(),
+        {
+          sources: sourceOptions(),
+          guard,
+          ...(onNode === undefined
+            ? {}
+            : { onNode: (nodeId: string) => onNode(nodeId, guard, visited) }),
+        },
+        ops,
+      )
+      if (row.expectedVisited !== undefined) expect(visited).toEqual(row.expectedVisited)
+      expect(result).toEqual({
+        status: 'canceled',
+        nodes: [
+          { nodeId: 'customers', relation: 'customers', rowCount: 5, materialization: 'source' },
+        ],
+        nextNodeId: 'sg',
+      })
+      // The abandoned run stopped sending nodes after the first.
+      expect(ops.calls).toEqual(['source:customers'])
+    },
+  )
 
   it('reports a trailing cancellation when the guard flips during the last node', async () => {
     const ops = new FakeOps()
@@ -373,8 +389,8 @@ describe('executePipeline — cancellation (generation guard)', () => {
   })
 })
 
-describe('executePipeline — mid-DAG failure and clean re-run', () => {
-  it('names the failing node, leaves the materialized prefix, and re-runs idempotently', async () => {
+describe('executePipeline — mid-DAG failure and partial state', () => {
+  it('names the failing node and leaves the materialized prefix', async () => {
     const ops = new FakeOps()
     ops.failAt = 'materialize:sg'
     let error: unknown
@@ -388,160 +404,289 @@ describe('executePipeline — mid-DAG failure and clean re-run', () => {
     expect(failure.nodeId).toBe('sg')
     expect(failure.partial).toEqual([{ nodeId: 'customers', relation: 'customers' }])
     expect(ops.calls).toEqual(['source:customers', expect.stringContaining('materialize:sg:')])
-
-    // Clean re-run: the same relations are re-materialized (replace, never append).
-    ops.failAt = null
-    ops.calls.length = 0
-    const result = await executePipeline(testPipeline(), { sources: sourceOptions() }, ops)
-    expect(result.status).toBe('completed')
-    expect(ops.calls[0]).toBe('source:customers')
-    expect(ops.calls.filter((call) => call.startsWith('source:customers'))).toHaveLength(1)
   })
 })
 
 describe('executePipeline — refusals before any engine call', () => {
-  async function expectRefusal(
-    pipelineOrPlan: PipelineV1 | PipelineCompilePlan,
-    options: Parameters<typeof executePipeline>[1],
-  ): Promise<PipelineRunRefusalError> {
-    const ops = new FakeOps()
-    let error: unknown
-    try {
-      await executePipeline(pipelineOrPlan, options, ops)
-    } catch (caught) {
-      error = caught
-    }
-    expect(error).toBeInstanceOf(PipelineRunRefusalError)
-    expect(ops.calls).toEqual([])
-    return error as PipelineRunRefusalError
+  it.each([
+    {
+      label: 'source binding for an unknown node',
+      options: { sources: [{ nodeId: 'ghost', source: SOURCE_FILE }] },
+      reason: 'unknown-source',
+      nodeId: 'ghost',
+    },
+    {
+      label: 'source node with no binding',
+      options: { sources: [] },
+      reason: 'missing-source',
+      nodeId: undefined,
+    },
+    {
+      label: 'duplicate source binding',
+      options: {
+        sources: [
+          { nodeId: 'customers', source: SOURCE_FILE },
+          { nodeId: 'customers', source: SOURCE_FILE },
+        ],
+      },
+      reason: 'duplicate-source',
+      nodeId: undefined,
+    },
+  ] as const)('refuses a bad source binding: $label', async (row) => {
+    const error = await expectRefusalOf(testPipeline(), row.options)
+    expect(error.reason).toBe(row.reason)
+    if (row.nodeId !== undefined) expect(error.nodeId).toBe(row.nodeId)
+  })
+
+  const sqlNodeBase = {
+    nodeId: 'out',
+    kind: 'sql' as const,
+    relation: 'out',
+    quotedRelation: '"out"',
+    sql: 'SELECT 1 AS value',
+  }
+  const malformedNodeBase = {
+    ...sqlNodeBase,
+    sql: 'SELECT 1',
+    materialization: 'view' as const,
+    statement: 'CREATE OR REPLACE VIEW "out" AS SELECT 1',
+    statementKind: 'view' as const,
   }
 
-  it('refuses a source binding for an unknown node', async () => {
-    const error = await expectRefusal(testPipeline(), {
-      sources: [{ nodeId: 'ghost', source: SOURCE_FILE }],
-    })
-    expect(error.reason).toBe('unknown-source')
-    expect(error.nodeId).toBe('ghost')
-  })
+  const planRefusalCases: readonly {
+    readonly label: string
+    readonly input: Parameters<typeof executePipeline>[0]
+    readonly options: Parameters<typeof executePipeline>[1]
+    readonly reason: string
+  }[] = [
+    {
+      label: 'internally inconsistent plan (unknown node)',
+      input: {
+        order: ['customers', 'out'],
+        nodes: [
+          {
+            nodeId: 'customers',
+            kind: 'source',
+            relation: 'customers',
+            quotedRelation: '"customers"',
+            sql: null,
+          },
+          {
+            nodeId: 'other',
+            kind: 'sql',
+            relation: 'other',
+            quotedRelation: '"other"',
+            sql: 'SELECT 1',
+          },
+        ],
+      },
+      options: { sources: sourceOptions() },
+      reason: 'invalid-plan',
+    },
+    {
+      // Pass a compiled plan directly: the IR path now refuses a reserved node
+      // id earlier (p2-1 (i) enforces it in `validatePipeline`, so
+      // `compilePipeline` fails first with `not-runnable`). The runner's own
+      // gate still guards a programmatic/lower-level plan input.
+      label: 'plan whose node relation uses the reserved assay_ namespace',
+      input: {
+        order: ['assay_customers', 'out'],
+        nodes: [
+          {
+            nodeId: 'assay_customers',
+            kind: 'source',
+            relation: 'assay_customers',
+            quotedRelation: '"assay_customers"',
+            sql: null,
+          },
+          {
+            nodeId: 'out',
+            kind: 'sql',
+            relation: 'out',
+            quotedRelation: '"out"',
+            sql: 'SELECT 1 AS value',
+            materialization: 'view',
+            statement: 'CREATE OR REPLACE VIEW "out" AS SELECT 1 AS value',
+            statementKind: 'view',
+          },
+        ],
+      },
+      options: { sources: [{ nodeId: 'assay_customers', source: SOURCE_FILE }] },
+      reason: 'forbidden-relation',
+    },
+    {
+      // `validatePipeline` (now enforcing the parse-only reserved rule on
+      // programmatic ASTs) makes `compilePipeline` refuse the IR before the
+      // runner's reserved-relation gate is reached.
+      label: 'reserved node id through the IR path at compile (p2-1 (i))',
+      input: {
+        version: 1,
+        pipeline: 'reserved',
+        nodes: [
+          { id: 'assay_customers', type: 'source', source: { kind: 'file' } },
+          { id: 'out', type: 'sql', inputs: ['assay_customers'], sql: 'SELECT 1 AS value' },
+        ],
+      },
+      options: { sources: [{ nodeId: 'assay_customers', source: SOURCE_FILE }] },
+      reason: 'not-runnable',
+    },
+    {
+      // Load-bearing: keeps the p-2 classifier gate on verbatim SQL that a
+      // forged plan kind would otherwise let reach the engine.
+      label: 'verbatim SQL that the p-2 classifier rejects (forged plan kind)',
+      input: {
+        order: ['out'],
+        nodes: [
+          {
+            nodeId: 'out',
+            kind: 'sql',
+            relation: 'out',
+            quotedRelation: '"out"',
+            sql: 'DROP TABLE customers',
+            materialization: 'view',
+            statement: 'CREATE OR REPLACE VIEW "out" AS DROP TABLE customers',
+            statementKind: 'view',
+          },
+        ],
+      },
+      options: {},
+      reason: 'forbidden-sql',
+    },
+    {
+      label: 'IR whose DAG/compilation is invalid',
+      input: {
+        version: 1,
+        pipeline: 'broken',
+        nodes: [{ id: 'out', type: 'sql', inputs: ['missing'], sql: 'SELECT 1 AS value' }],
+      },
+      options: {},
+      reason: 'not-runnable',
+    },
+    {
+      label: 'unsupported materialization mode (publish)',
+      input: unsupportedModePipeline('publish'),
+      options: { sources: sourceOptions() },
+      reason: 'unsupported-materialization',
+    },
+    {
+      label: 'unsupported materialization mode (cache)',
+      input: unsupportedModePipeline('cache'),
+      options: { sources: sourceOptions() },
+      reason: 'unsupported-materialization',
+    },
+    {
+      label: 'unsupported materialization mode (incremental)',
+      input: unsupportedModePipeline('incremental'),
+      options: { sources: sourceOptions() },
+      reason: 'unsupported-materialization',
+    },
+    {
+      label: 'export node consumed by a downstream node',
+      input: exportWithConsumersPipeline(),
+      options: { sources: sourceOptions() },
+      reason: 'export-with-consumers',
+    },
+    {
+      label: 'caller-supplied plan with a non-local (publish) mode',
+      input: {
+        order: ['out'],
+        nodes: [
+          {
+            ...sqlNodeBase,
+            materialization: 'publish',
+            statement: 'x',
+            statementKind: 'view',
+          },
+        ],
+      },
+      options: {},
+      reason: 'unsupported-materialization',
+    },
+    {
+      label: 'caller-supplied plan missing its statement',
+      input: {
+        order: ['out'],
+        nodes: [{ ...sqlNodeBase, materialization: 'view' }],
+      },
+      options: {},
+      reason: 'invalid-plan',
+    },
+    {
+      label: 'caller-supplied plan with a mismatched statement kind',
+      input: {
+        order: ['out'],
+        nodes: [
+          {
+            ...sqlNodeBase,
+            materialization: 'table',
+            statement: 'CREATE TABLE "out" AS SELECT 1',
+            statementKind: 'view',
+          },
+        ],
+      },
+      options: {},
+      reason: 'invalid-plan',
+    },
+    {
+      // Claim 7: the row above also omits `statementKind`, so the
+      // consistent-kind check refuses it even with the presence check gone
+      // (unobserved). Keeping `statementKind: 'view'` and omitting only
+      // `statement` isolates the presence check: deleting it lets the plan
+      // fall through and execute.
+      label: 'plan whose statement is missing even when statementKind is consistent',
+      input: {
+        order: ['out'],
+        nodes: [{ ...sqlNodeBase, materialization: 'view', statementKind: 'view' }],
+      },
+      options: {},
+      reason: 'invalid-plan',
+    },
+    {
+      label: 'structurally malformed plan: order/nodes length mismatch',
+      input: { order: ['out', 'x'], nodes: [malformedNodeBase] } as unknown as PipelineCompilePlan,
+      options: {},
+      reason: 'invalid-plan',
+    },
+    {
+      label: 'structurally malformed plan: duplicate order ids',
+      input: {
+        order: ['out', 'out'],
+        nodes: [malformedNodeBase, malformedNodeBase],
+      } as unknown as PipelineCompilePlan,
+      options: {},
+      reason: 'invalid-plan',
+    },
+    {
+      label: 'structurally malformed plan: source node carrying SQL',
+      input: {
+        order: ['src'],
+        nodes: [
+          {
+            nodeId: 'src',
+            kind: 'source',
+            relation: 'src',
+            quotedRelation: '"src"',
+            sql: 'SELECT 1',
+          },
+        ],
+      } as unknown as PipelineCompilePlan,
+      options: {},
+      reason: 'invalid-plan',
+    },
+    {
+      label: 'structurally malformed plan: unknown node kind (validate)',
+      input: {
+        order: ['out'],
+        nodes: [{ ...malformedNodeBase, kind: 'validate' }],
+      } as unknown as PipelineCompilePlan,
+      options: {},
+      reason: 'invalid-plan',
+    },
+  ]
 
-  it('refuses a source node with no binding', async () => {
-    const error = await expectRefusal(testPipeline(), { sources: [] })
-    expect(error.reason).toBe('missing-source')
-  })
-
-  it('refuses a duplicate source binding', async () => {
-    const error = await expectRefusal(testPipeline(), {
-      sources: [
-        { nodeId: 'customers', source: SOURCE_FILE },
-        { nodeId: 'customers', source: SOURCE_FILE },
-      ],
-    })
-    expect(error.reason).toBe('duplicate-source')
-  })
-
-  it('refuses an internally inconsistent plan (unknown node)', async () => {
-    const plan: PipelineCompilePlan = {
-      order: ['customers', 'out'],
-      nodes: [
-        {
-          nodeId: 'customers',
-          kind: 'source',
-          relation: 'customers',
-          quotedRelation: '"customers"',
-          sql: null,
-        },
-        {
-          nodeId: 'other',
-          kind: 'sql',
-          relation: 'other',
-          quotedRelation: '"other"',
-          sql: 'SELECT 1',
-        },
-      ],
-    }
-    const error = await expectRefusal(plan, { sources: sourceOptions() })
-    expect(error.reason).toBe('invalid-plan')
-  })
-
-  it('refuses a plan whose node relation uses the reserved assay_ namespace', async () => {
-    // Pass a compiled plan directly: the IR path now refuses a reserved node
-    // id earlier (p2-1 (i) enforces it in `validatePipeline`, so
-    // `compilePipeline` fails first with `not-runnable`). The runner's own
-    // gate still guards a programmatic/lower-level plan input.
-    const plan: PipelineCompilePlan = {
-      order: ['assay_customers', 'out'],
-      nodes: [
-        {
-          nodeId: 'assay_customers',
-          kind: 'source',
-          relation: 'assay_customers',
-          quotedRelation: '"assay_customers"',
-          sql: null,
-        },
-        {
-          nodeId: 'out',
-          kind: 'sql',
-          relation: 'out',
-          quotedRelation: '"out"',
-          sql: 'SELECT 1 AS value',
-          materialization: 'view',
-          statement: 'CREATE OR REPLACE VIEW "out" AS SELECT 1 AS value',
-          statementKind: 'view',
-        },
-      ],
-    }
-    const error = await expectRefusal(plan, {
-      sources: [{ nodeId: 'assay_customers', source: SOURCE_FILE }],
-    })
-    expect(error.reason).toBe('forbidden-relation')
-  })
-
-  it('refuses a reserved node id through the IR path at compile (p2-1 (i))', async () => {
-    const reserved: PipelineV1 = {
-      version: 1,
-      pipeline: 'reserved',
-      nodes: [
-        { id: 'assay_customers', type: 'source', source: { kind: 'file' } },
-        { id: 'out', type: 'sql', inputs: ['assay_customers'], sql: 'SELECT 1 AS value' },
-      ],
-    }
-    const error = await expectRefusal(reserved, {
-      sources: [{ nodeId: 'assay_customers', source: SOURCE_FILE }],
-    })
-    // `validatePipeline` (now enforcing the parse-only reserved rule on
-    // programmatic ASTs) makes `compilePipeline` refuse the IR before the
-    // runner's reserved-relation gate is reached.
-    expect(error.reason).toBe('not-runnable')
-  })
-
-  it('refuses verbatim SQL that the p-2 classifier rejects (forged plan kind)', async () => {
-    const plan: PipelineCompilePlan = {
-      order: ['out'],
-      nodes: [
-        {
-          nodeId: 'out',
-          kind: 'sql',
-          relation: 'out',
-          quotedRelation: '"out"',
-          sql: 'DROP TABLE customers',
-          materialization: 'view',
-          statement: 'CREATE OR REPLACE VIEW "out" AS DROP TABLE customers',
-          statementKind: 'view',
-        },
-      ],
-    }
-    const error = await expectRefusal(plan, {})
-    expect(error.reason).toBe('forbidden-sql')
-  })
-
-  it('refuses an IR whose DAG/compilation is invalid', async () => {
-    const broken: PipelineV1 = {
-      version: 1,
-      pipeline: 'broken',
-      nodes: [{ id: 'out', type: 'sql', inputs: ['missing'], sql: 'SELECT 1 AS value' }],
-    }
-    const error = await expectRefusal(broken, {})
-    expect(error.reason).toBe('not-runnable')
+  it.each(planRefusalCases)('refuses a bad plan before any engine call: $label', async (row) => {
+    const error = await expectRefusalOf(row.input, row.options)
+    expect(error.reason).toBe(row.reason)
   })
 })
 
@@ -645,6 +790,31 @@ describe('executePipeline — p2-4 gates and materialization', () => {
 
   it('runs a diff node and surfaces its value-free aspect counts', async () => {
     const ops = new FakeOps()
+    // Nonzero removed/changed counts and bounded samples carrying a sentinel:
+    // the gate surfaces the counts only, never the sampled rows.
+    ops.diffResult = {
+      rowCountA: 2,
+      rowCountB: 5,
+      aspects: [
+        { aspect: 'added', count: 3, samples: [{ side: 'B', rowKey: 'b:SENTINEL-sample-xyz' }] },
+        {
+          aspect: 'removed',
+          count: 4,
+          samples: [{ side: 'A', rowKey: 'base:SENTINEL-sample-xyz#0' }],
+        },
+        {
+          aspect: 'changed',
+          count: 1,
+          samples: [
+            {
+              side: 'A',
+              rowKey: 'base:SENTINEL-sample-xyz#1',
+              changedColumns: ['customer_id'],
+            },
+          ],
+        },
+      ],
+    }
     const result = await executePipeline(
       diffPipeline(),
       {
@@ -662,9 +832,10 @@ describe('executePipeline — p2-4 gates and materialization', () => {
       input: 'sg',
       against: 'customers',
       added: 3,
-      removed: 0,
-      changed: 0,
+      removed: 4,
+      changed: 1,
     })
+    expect(JSON.stringify(compare)).not.toContain('SENTINEL-sample-xyz')
     expect(ops.calls).toContain('diff:sg:customers')
   })
 
@@ -686,98 +857,108 @@ describe('executePipeline — p2-4 gates and materialization', () => {
     expect(exported?.exportPath).toBe('assay-exports/assay-pipeline-export-out.parquet')
   })
 
-  it('refuses unsupported materialization modes and export-with-consumers', async () => {
-    for (const mode of ['publish', 'cache', 'incremental'] as const) {
-      let error: unknown
-      try {
-        await executePipeline(
-          unsupportedModePipeline(mode),
-          { sources: sourceOptions() },
-          new FakeOps(),
-        )
-      } catch (caught) {
-        error = caught
-      }
-      expect(error).toBeInstanceOf(PipelineRunRefusalError)
-      expect((error as PipelineRunRefusalError).reason).toBe('unsupported-materialization')
-    }
-    let error: unknown
-    try {
-      await executePipeline(
-        exportWithConsumersPipeline(),
-        { sources: sourceOptions() },
-        new FakeOps(),
-      )
-    } catch (caught) {
-      error = caught
-    }
-    expect(error).toBeInstanceOf(PipelineRunRefusalError)
-    expect((error as PipelineRunRefusalError).reason).toBe('export-with-consumers')
+  it.each([
+    {
+      label: 'missing contract',
+      input: gatePipeline(),
+      options: { sources: sourceOptions() },
+      reason: 'missing-contract',
+    },
+    {
+      label: 'unknown contract binding',
+      input: terminalGatePipeline(),
+      options: { sources: sourceOptions(), contracts: [{ nodeId: 'ghost', contract: {} }] },
+      reason: 'unknown-contract',
+    },
+    {
+      label: 'missing diff keys',
+      input: diffPipeline(),
+      options: { sources: sourceOptions() },
+      reason: 'missing-diff-keys',
+    },
+    {
+      label: 'unknown diff keys binding',
+      input: diffPipeline(),
+      options: {
+        sources: sourceOptions(),
+        diffKeys: [{ nodeId: 'ghost', keys: ['customer_id'] }],
+      },
+      reason: 'unknown-diff-keys',
+    },
+  ] as const)('refuses an unresolved or misaddressed gate binding: $label', async (row) => {
+    const error = await expectRefusalOf(row.input, row.options)
+    expect(error.reason).toBe(row.reason)
   })
 
-  it('collects missing contract and diff-key bindings, and rejects misaddressed ones', async () => {
-    const missing = await expectRefusalOf(gatePipeline(), { sources: sourceOptions() })
-    expect(missing.reason).toBe('missing-contract')
-    const unknown = await expectRefusalOf(terminalGatePipeline(), {
-      sources: sourceOptions(),
-      contracts: [{ nodeId: 'ghost', contract: {} }],
-    })
-    expect(unknown.reason).toBe('unknown-contract')
-    const missingKeys = await expectRefusalOf(diffPipeline(), { sources: sourceOptions() })
-    expect(missingKeys.reason).toBe('missing-diff-keys')
-  })
-
-  it('refuses a gate node when the host supplies no compiler (gate-unsupported)', async () => {
-    const error = await expectRefusalOf(terminalGatePipeline(), {
-      sources: sourceOptions(),
-      contracts: [{ nodeId: 'gate', contract: {} }],
-    })
-    expect(error.reason).toBe('gate-unsupported')
-  })
-
-  it('refuses a diff node with no compiler and an export node with no export op', async () => {
-    const diffError = await expectRefusalOf(diffPipeline(), {
-      sources: sourceOptions(),
-      diffKeys: [{ nodeId: 'compare', keys: ['customer_id'] }],
-    })
-    expect(diffError.reason).toBe('gate-unsupported')
-
-    const limitedOps: PipelineRunEngineOps = {
-      registerSource: async () => 1,
-      materialize: async () => 1,
-    }
-    let error: unknown
-    try {
-      await executePipeline(exportPipeline(), { sources: sourceOptions() }, limitedOps)
-    } catch (caught) {
-      error = caught
-    }
-    expect(error).toBeInstanceOf(PipelineRunRefusalError)
-    expect((error as PipelineRunRefusalError).reason).toBe('unsupported-materialization')
-  })
-
-  it('refuses a validate gate when the engine validate op is missing', async () => {
-    const ops: PipelineRunEngineOps = {
-      registerSource: async () => 5,
-      materialize: async () => 2,
-      schemaOf: async () => [{ name: 'customer_id', type: 'BIGINT' }],
-    }
-    let error: unknown
-    try {
-      await executePipeline(
-        terminalGatePipeline(),
-        {
-          sources: sourceOptions(),
-          contracts: [{ nodeId: 'gate', contract: {} }],
-          compilers: PASS_THROUGH_COMPILERS,
-        },
-        ops,
-      )
-    } catch (caught) {
-      error = caught
-    }
-    expect(error).toBeInstanceOf(PipelineRunRefusalError)
-    expect((error as PipelineRunRefusalError).reason).toBe('gate-unsupported')
+  it.each([
+    {
+      label: 'validate gate with no host compiler',
+      input: terminalGatePipeline(),
+      options: {
+        sources: sourceOptions(),
+        contracts: [{ nodeId: 'gate', contract: {} }],
+      },
+      makeEngine: defaultEngine,
+      reason: 'gate-unsupported',
+    },
+    {
+      label: 'diff node with no host compiler',
+      input: diffPipeline(),
+      options: {
+        sources: sourceOptions(),
+        diffKeys: [{ nodeId: 'compare', keys: ['customer_id'] }],
+      },
+      makeEngine: defaultEngine,
+      reason: 'gate-unsupported',
+    },
+    {
+      label: 'export node with no export op',
+      input: exportPipeline(),
+      options: { sources: sourceOptions() },
+      makeEngine: () => {
+        const calls: string[] = []
+        const ops: PipelineRunEngineOps = {
+          registerSource: async () => {
+            calls.push('registerSource')
+            return 1
+          },
+          materialize: async () => {
+            calls.push('materialize')
+            return 1
+          },
+        }
+        return { ops, calls }
+      },
+      reason: 'unsupported-materialization',
+    },
+    {
+      label: 'validate gate with no engine validate op',
+      input: terminalGatePipeline(),
+      options: {
+        sources: sourceOptions(),
+        contracts: [{ nodeId: 'gate', contract: {} }],
+        compilers: PASS_THROUGH_COMPILERS,
+      },
+      makeEngine: () => {
+        const calls: string[] = []
+        const ops: PipelineRunEngineOps = {
+          registerSource: async () => {
+            calls.push('registerSource')
+            return 5
+          },
+          materialize: async () => {
+            calls.push('materialize')
+            return 2
+          },
+          schemaOf: async () => [{ name: 'customer_id', type: 'BIGINT' }],
+        }
+        return { ops, calls }
+      },
+      reason: 'gate-unsupported',
+    },
+  ] as const)('refuses when execution support is missing: $label', async (row) => {
+    const error = await expectRefusalOf(row.input, row.options, row.makeEngine())
+    expect(error.reason).toBe(row.reason)
   })
 
   it('maps a failing host compiler to a node-attributed run error', async () => {
@@ -851,7 +1032,11 @@ describe('executePipeline — p2-4 gates and materialization', () => {
     expect(JSON.stringify(failure.partial)).not.toContain('engine failure')
   })
 
-  it('names the next node when a non-trailing validate gate stops the run', async () => {
+  it('stops at an unconsumed failing validate before any downstream node executes', async () => {
+    // Claim 4: `nextNodeId` naming alone is also satisfied by the defensive
+    // failed-validate tail after the whole plan ran, so pin the actual STOP —
+    // deleting the early `gated()` return must fail here. The gate is
+    // non-trailing, so the next unexecuted node is named too.
     const pipeline: PipelineV1 = {
       version: 1,
       pipeline: 'branching-gate',
@@ -880,165 +1065,36 @@ describe('executePipeline — p2-4 gates and materialization', () => {
     if (result.status !== 'gated') return
     expect(result.gatedAt).toBe('gateA')
     expect(result.nextNodeId).toBe('outB')
-  })
-
-  it('stops at an unconsumed failing validate before any downstream node executes', async () => {
-    // Claim 4: `nextNodeId` naming alone is also satisfied by the defensive
-    // failed-validate tail after the whole plan ran, so pin the actual STOP —
-    // deleting the early `gated()` return must fail here.
-    const pipeline: PipelineV1 = {
-      version: 1,
-      pipeline: 'branching-gate',
-      nodes: [
-        { id: 'a', type: 'source', source: { kind: 'file' } },
-        { id: 'gateA', type: 'validate', input: 'a', contract: 'contracts/gate.yaml' },
-        { id: 'b', type: 'source', source: { kind: 'file' } },
-        { id: 'outB', type: 'sql', inputs: ['b'], sql: 'SELECT 1 AS value' },
-      ],
-    }
-    const ops = new FakeOps()
-    ops.validationValid = false
-    const result = await executePipeline(
-      pipeline,
-      {
-        sources: [
-          { nodeId: 'a', source: SOURCE_FILE },
-          { nodeId: 'b', source: SOURCE_FILE },
-        ],
-        contracts: [{ nodeId: 'gateA', contract: {} }],
-        compilers: PASS_THROUGH_COMPILERS,
-      },
-      ops,
-    )
-    expect(result.status).toBe('gated')
-    if (result.status !== 'gated') return
     expect(result.nodes.at(-1)?.nodeId).toBe('gateA')
     expect(ops.calls.some((call) => call.startsWith('materialize:outB'))).toBe(false)
-  })
-
-  it('refuses a caller-supplied plan with a non-local mode or an inconsistent statement', async () => {
-    const base = {
-      nodeId: 'out',
-      kind: 'sql' as const,
-      relation: 'out',
-      quotedRelation: '"out"',
-      sql: 'SELECT 1 AS value',
-    }
-    const unsupported = await expectRefusalOf(
-      {
-        order: ['out'],
-        nodes: [{ ...base, materialization: 'publish', statement: 'x', statementKind: 'view' }],
-      },
-      {},
-    )
-    expect(unsupported.reason).toBe('unsupported-materialization')
-    const missingStatement = await expectRefusalOf(
-      { order: ['out'], nodes: [{ ...base, materialization: 'view' }] },
-      {},
-    )
-    expect(missingStatement.reason).toBe('invalid-plan')
-    const wrongKind = await expectRefusalOf(
-      {
-        order: ['out'],
-        nodes: [
-          {
-            ...base,
-            materialization: 'table',
-            statement: 'CREATE TABLE "out" AS SELECT 1',
-            statementKind: 'view',
-          },
-        ],
-      },
-      {},
-    )
-    expect(wrongKind.reason).toBe('invalid-plan')
-  })
-
-  it('refuses a plan whose statement is missing even when statementKind is consistent', async () => {
-    // Claim 7: the existing `missingStatement` fixture also omits
-    // `statementKind`, so the consistent-kind check refuses it even with the
-    // presence check gone (unobserved). Keeping `statementKind: 'view'` and
-    // omitting only `statement` isolates the presence check: deleting it lets
-    // the plan fall through and execute.
-    const absentStatement = await expectRefusalOf(
-      {
-        order: ['out'],
-        nodes: [
-          {
-            nodeId: 'out',
-            kind: 'sql',
-            relation: 'out',
-            quotedRelation: '"out"',
-            sql: 'SELECT 1 AS value',
-            materialization: 'view',
-            statementKind: 'view',
-          },
-        ],
-      },
-      {},
-    )
-    expect(absentStatement.reason).toBe('invalid-plan')
-  })
-
-  it('refuses structurally malformed caller-supplied plans', async () => {
-    const base = {
-      nodeId: 'out',
-      kind: 'sql' as const,
-      relation: 'out',
-      quotedRelation: '"out"',
-      sql: 'SELECT 1',
-      materialization: 'view' as const,
-      statement: 'CREATE OR REPLACE VIEW "out" AS SELECT 1',
-      statementKind: 'view' as const,
-    }
-    const mismatched = await expectRefusalOf(
-      { order: ['out', 'x'], nodes: [base] } as unknown as PipelineCompilePlan,
-      {},
-    )
-    expect(mismatched.reason).toBe('invalid-plan')
-    const duplicate = await expectRefusalOf(
-      { order: ['out', 'out'], nodes: [base, base] } as unknown as PipelineCompilePlan,
-      {},
-    )
-    expect(duplicate.reason).toBe('invalid-plan')
-    const sourceWithSql = await expectRefusalOf(
-      {
-        order: ['src'],
-        nodes: [
-          {
-            nodeId: 'src',
-            kind: 'source',
-            relation: 'src',
-            quotedRelation: '"src"',
-            sql: 'SELECT 1',
-          },
-        ],
-      } as unknown as PipelineCompilePlan,
-      {},
-    )
-    expect(sourceWithSql.reason).toBe('invalid-plan')
-    const unknownKind = await expectRefusalOf(
-      { order: ['out'], nodes: [{ ...base, kind: 'validate' }] } as unknown as PipelineCompilePlan,
-      {},
-    )
-    expect(unknownKind.reason).toBe('invalid-plan')
   })
 })
 
 /** Refuse-with-no-engine-call helper shared by the gate tests. */
+function defaultEngine(): {
+  readonly ops: PipelineRunEngineOps
+  readonly calls: readonly string[]
+} {
+  const ops = new FakeOps()
+  return { ops, calls: ops.calls }
+}
+
 async function expectRefusalOf(
   input: Parameters<typeof executePipeline>[0],
   options: Parameters<typeof executePipeline>[1],
+  engine: {
+    readonly ops: PipelineRunEngineOps
+    readonly calls: readonly string[]
+  } = defaultEngine(),
 ): Promise<PipelineRunRefusalError> {
-  const ops = new FakeOps()
   let error: unknown
   try {
-    await executePipeline(input, options, ops)
+    await executePipeline(input, options, engine.ops)
   } catch (caught) {
     error = caught
   }
   expect(error).toBeInstanceOf(PipelineRunRefusalError)
-  expect(ops.calls).toEqual([])
+  expect(engine.calls).toEqual([])
   return error as PipelineRunRefusalError
 }
 

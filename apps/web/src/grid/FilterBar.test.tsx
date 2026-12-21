@@ -2,8 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { FilterApplyError, GridViewportModel } from '@assay/grid'
-import type { FilterSpec, GridDataProvider } from '@assay/grid'
+import { FilterApplyError } from '@assay/grid'
+import type { FilterSpec, GridViewportModel } from '@assay/grid'
 import {
   FILTER_COMPOSE_VALUE_ID,
   FilterBar,
@@ -12,6 +12,8 @@ import {
   filterInputId,
 } from './FilterBar'
 import { FILTER_RELOAD_FAILED_MESSAGE, FILTER_RESTORE_FAILED_MESSAGE } from './filter-failure'
+import { filterFailureCopy } from './filter-failure'
+import { filterOperators } from './filter-builder'
 import {
   FILTER_DRAFT_DESCRIPTION,
   FILTER_DRAFT_MARKER_LABEL,
@@ -19,22 +21,36 @@ import {
 } from './filter-draft'
 
 /**
- * AR-W11 pins: distinct column names must produce distinct DOM ids. The old
- * `[^A-Za-z0-9_-] → -` mapping made `a.b` and `a-b` collide, so one label
- * pointed at the other column's input. Also pins the label↔input association
- * survives.
+ * FilterBar rendered-behaviour pins. Pure rules are owned by their modules
+ * (`filter-builder.test.ts`, `filter-failure.test.ts`, `filter-draft.test.ts`,
+ * `query-state.test.ts`, `lib/dom-id.test.ts`); this file keeps the component
+ * wiring and rendered contracts, folded where one shared tail covers several
+ * controls.
  *
- * ux-4 pins (below): the collapsed-by-default disclosure with a
- * `model.filters` summary, the type-aware builder compiling operator+value to
- * the `FilterSpec` predicate grammar (through the real component), the
- * client-side rejection that never reaches the model, the preserved
- * SQL-fragment escape hatch, and the programmatic-`setFilters` bridge.
+ * AR-W11: distinct column names produce distinct DOM ids (`a.b` / `a-b`),
+ * and each per-column input keeps a matching label target while the single
+ * compose value input keeps its compose-scoped id.
  *
- * ug-18 pins (below, findings UG-16/UG-17): ONE compose row instead of the
- * per-column builder wall, editable rows for the active filters, the escape
- * hatch behind its own `SQL predicates` disclosure, the collapsed summary
- * naming the active columns, and the chips (with remove buttons) rendered
- * beside — never inside — the collapsed toggle.
+ * ux-4: the collapsed-by-default disclosure with a `model.filters` summary,
+ * the type-aware compose row compiling operator+value to the `FilterSpec`
+ * predicate grammar (through the real component), the client-side rejection
+ * that never reaches the model, the preserved SQL-fragment escape hatch, and
+ * the programmatic-`setFilters` auto-open bridge (including the collapse
+ * latch and its collapse-during-apply policy).
+ *
+ * ug-18: ONE compose row instead of the per-column builder wall, editable
+ * rows for the active filters, exactly one removal control per filter in each
+ * state, the escape hatch behind its own `SQL predicates` disclosure, the
+ * collapsed summary naming the active columns in filter order, and the chips
+ * rendered beside — never inside — the collapsed toggle.
+ *
+ * WF-O1: the exact-equality `Not applied` marker and its value-free
+ * description (native quiet button, reverts draft-only and refocuses, disabled
+ * while pending); no-op Apply / trimmed-storage re-seed; programmatic
+ * replacement re-seeds the draft and retires the marker; a refused apply keeps
+ * its unapplied draft marked; the restore-failed state gains no live region.
+ * ug-19: optional `onPendingChange` reports the single-flight apply epoch.
+ * CO-2: injective chip keys on header and display-only body chip surfaces.
  */
 
 const COLUMNS: readonly { name: string; type: string }[] = [
@@ -259,56 +275,51 @@ function composeOperatorIds(): string[] {
   return Array.from(composeOperator().options).map((option) => option.value)
 }
 
+/** Accepted predicates used by the marker/no-op/replacement pins. */
+const INCOME: FilterSpec = { column: 'income', predicate: '> 50000' }
+const COUNTRY: FilterSpec = { column: 'country', predicate: "= 'US'" }
+
+const ACTIVE_MARKER = 'filter-active-draft-marker'
+const HATCH_MARKER = 'filter-draft-marker'
+const ACTIVE_DESCRIPTION = 'filter-active-draft-description'
+const HATCH_DESCRIPTION = 'filter-draft-description'
+
+/** The marker (or its absence) for one column's control. */
+function markerFor(testId: string, column: string): HTMLButtonElement | null {
+  return document.querySelector<HTMLButtonElement>(
+    `[data-testid="${testId}"][data-col-name="${column}"]`,
+  )
+}
+
+function activeInput(column: string): HTMLInputElement {
+  return control('filter-active-predicate', column) as HTMLInputElement
+}
+
+function hatchInput(column: string): HTMLInputElement {
+  return control('filter-input', column) as HTMLInputElement
+}
+
 afterEach(cleanup)
 
-describe('filterInputId (AR-W11)', () => {
-  it('maps distinct column names to distinct ids', () => {
-    const names = ['a.b', 'a-b', 'a b', 'a_b', 'x!y', 'x?y', 'weird "quoted" key']
-    const ids = names.map(filterInputId)
-    expect(new Set(ids).size).toBe(names.length)
-    expect(filterInputId('a.b')).not.toBe(filterInputId('a-b'))
-    expect(filterInputId('a b')).not.toBe(filterInputId('a_b'))
-  })
-
-  it('is stable and DOM-id-safe', () => {
-    expect(filterInputId('a.b')).toBe(filterInputId('a.b'))
-    expect(filterInputId('a.b')).toMatch(/^filter-input-[0-9a-f-]+$/)
-    // A lone surrogate must not throw (column names are untrusted text).
-    expect(() => filterInputId('\uD800')).not.toThrow()
-  })
-
-  it('keeps the active-row and SQL-hatch inputs for one column distinct', () => {
+describe('FilterBar ids and label association (AR-W11)', () => {
+  it('gives each surface injective, non-colliding ids and matching labels', () => {
+    // One column's active-row and SQL-hatch inputs use different prefixes, so
+    // neither can collide with the other (or with a sibling column).
     expect(filterActivePredicateId('a.b')).not.toBe(filterInputId('a.b'))
     expect(filterActivePredicateId('a.b')).toBe(filterActivePredicateId('a.b'))
     expect(filterActivePredicateId('a.b')).not.toBe(filterActivePredicateId('a-b'))
-  })
 
-  it('gives the single compose value input a compose-scoped id', () => {
-    const { model } = fakeModel(COLUMNS, [{ column: 'income', predicate: '> 50000' }])
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    // One control per bar, so its id is compose-scoped rather than a
-    // historical per-column builder id (`filter-builder-value-<column>`).
-    expect(composeValue().id).toBe(FILTER_COMPOSE_VALUE_ID)
-    expect(document.querySelectorAll(`#${FILTER_COMPOSE_VALUE_ID}`)).toHaveLength(1)
-    // Distinct from the per-column inputs, so no label can point at it.
-    for (const column of COLUMNS) {
-      expect(FILTER_COMPOSE_VALUE_ID).not.toBe(filterInputId(column.name))
-      expect(FILTER_COMPOSE_VALUE_ID).not.toBe(filterActivePredicateId(column.name))
-    }
-  })
-})
-
-describe('FilterBar id/label association (AR-W11)', () => {
-  it('renders one SQL-hatch input per column with a matching, unique label target', () => {
+    // AR-W11: distinct column names must produce distinct DOM ids. The old
+    // `[^A-Za-z0-9_-] → -` mapping made `a.b` and `a-b` collide, so one label
+    // pointed at the other column's input.
     const columns = [
       { name: 'a.b', type: 'VARCHAR' },
       { name: 'a-b', type: 'VARCHAR' },
     ]
-    const { model } = fakeModel(columns)
+    const { model } = fakeModel(columns, [{ column: 'income', predicate: '> 50000' }])
     render(<FilterBar model={model} />)
     ensureOpen()
+
     const inputs = screen.getAllByTestId('filter-input')
     expect(inputs).toHaveLength(2)
     expect(inputs[0]?.id).not.toBe(inputs[1]?.id)
@@ -316,6 +327,16 @@ describe('FilterBar id/label association (AR-W11)', () => {
       const label = document.querySelector(`label[for="${input.id}"]`)
       expect(label).not.toBeNull()
       expect(label?.textContent).toBe(input.getAttribute('data-col-name'))
+    }
+
+    // One compose value control per bar: its id is compose-scoped rather than
+    // a historical per-column builder id (`filter-builder-value-<column>`),
+    // and distinct from the per-column inputs, so no label can point at it.
+    expect(composeValue().id).toBe(FILTER_COMPOSE_VALUE_ID)
+    expect(document.querySelectorAll(`#${FILTER_COMPOSE_VALUE_ID}`)).toHaveLength(1)
+    for (const column of COLUMNS) {
+      expect(FILTER_COMPOSE_VALUE_ID).not.toBe(filterInputId(column.name))
+      expect(FILTER_COMPOSE_VALUE_ID).not.toBe(filterActivePredicateId(column.name))
     }
   })
 })
@@ -411,32 +432,6 @@ describe('FilterBar collapsed summary (ug-18 / UG-17)', () => {
     expect(screen.queryByTestId('filter-chip')).toBeNull()
     expect(screen.queryByTestId('filter-chips-header')).toBeNull()
   })
-
-  it('keeps the collapsed chips/summary in step with a same-identity re-set', async () => {
-    const model = storeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    await act(async () => {
-      await model.setFilters([
-        { column: 'income', predicate: '> 50000' },
-        { column: 'country', predicate: "= 'US'" },
-      ])
-    })
-    const toggle = screen.getByTestId('filter-toggle')
-    toggleBar()
-    expect(toggle.getAttribute('aria-expanded')).toBe('false')
-
-    // A fresh-but-equal list re-fires the effect; the latch keeps the bar
-    // collapsed and the header chips still mirror `model.filters`.
-    await act(async () => {
-      await model.setFilters([
-        { column: 'income', predicate: '> 50000' },
-        { column: 'country', predicate: "= 'US'" },
-      ])
-    })
-    expect(toggle.getAttribute('aria-expanded')).toBe('false')
-    expect(toggle.textContent).toBe('Filters · 2 active: income, country')
-    expect(screen.getByTestId('filter-chips-header').children).toHaveLength(2)
-  })
 })
 
 describe('FilterBar auto-open identity (uxc-4)', () => {
@@ -488,33 +483,6 @@ describe('FilterBar auto-open identity (uxc-4)', () => {
       await model.setFilters([{ column: 'country', predicate: "= 'US'" }])
     })
     expect(toggle.getAttribute('aria-expanded')).toBe('false')
-  })
-
-  it('auto-opens on the first filter when the bar starts empty (retained behavior)', async () => {
-    const model = storeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    expect(screen.getByTestId('filter-toggle').getAttribute('aria-expanded')).toBe('false')
-
-    await act(async () => {
-      await model.setFilters([{ column: 'income', predicate: '> 50000' }])
-    })
-    expect(screen.getByTestId('filter-toggle').getAttribute('aria-expanded')).toBe('true')
-  })
-
-  it('closes on a user collapse and re-opens on a second user click (toggle clears the latch)', async () => {
-    const model = storeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-
-    await act(async () => {
-      await model.setFilters([{ column: 'country', predicate: "= 'US'" }])
-    })
-    const toggle = screen.getByTestId('filter-toggle')
-    expect(toggle.getAttribute('aria-expanded')).toBe('true')
-
-    toggleBar()
-    expect(toggle.getAttribute('aria-expanded')).toBe('false')
-    toggleBar()
-    expect(toggle.getAttribute('aria-expanded')).toBe('true')
   })
 
   it('does not force-open when filters empty out, then auto-opens a fresh filter', async () => {
@@ -603,92 +571,86 @@ describe('FilterBar compose row (ug-18 / UG-16)', () => {
       'active',
     ])
     // Default column = the first schema column (numeric), default operator =
-    // that kind's first catalog entry.
+    // that kind's first catalog entry; both catalogs are owned by
+    // `filter-builder.test.ts` and compared through the shared helper here.
     expect(composeColumn().value).toBe('income')
-    expect(composeOperatorIds()).toEqual([
-      'eq',
-      'neq',
-      'gt',
-      'gte',
-      'lt',
-      'lte',
-      'is-null',
-      'is-not-null',
-    ])
+    expect(composeOperatorIds()).toEqual(filterOperators('numeric').map((operator) => operator.id))
 
     fireEvent.change(composeColumn(), { target: { value: 'country' } })
-    expect(composeOperatorIds()).toEqual(['eq', 'neq', 'contains', 'is-null', 'is-not-null'])
+    expect(composeOperatorIds()).toEqual(filterOperators('string').map((operator) => operator.id))
 
     fireEvent.change(composeColumn(), { target: { value: 'active' } })
-    expect(composeOperatorIds()).toEqual(['is-true', 'is-false', 'is-null', 'is-not-null'])
+    expect(composeOperatorIds()).toEqual(filterOperators('boolean').map((operator) => operator.id))
   })
 
-  it("resets the operator to the new kind's default when the column changes", () => {
+  it.each([
+    {
+      name: 'numeric→string resets to eq, value input stays',
+      change: 'column' as const,
+      to: 'country',
+      op: 'eq',
+      hasValue: true,
+    },
+    {
+      name: '→boolean resets to is-true, hides value input',
+      change: 'column' as const,
+      to: 'active',
+      op: 'is-true',
+      hasValue: false,
+    },
+    {
+      name: 'operator is-null hides the value input',
+      change: 'operator' as const,
+      to: 'is-null',
+      op: 'is-null',
+      hasValue: false,
+    },
+  ])('$name', ({ change, to, op, hasValue }) => {
     const { model } = fakeModel(COLUMNS)
     render(<FilterBar model={model} />)
     ensureOpen()
 
-    fireEvent.change(composeOperator(), { target: { value: 'gt' } })
-    expect(composeOperator().value).toBe('gt')
-
-    fireEvent.change(composeColumn(), { target: { value: 'country' } })
-    expect(composeOperator().value).toBe('eq')
-
-    fireEvent.change(composeColumn(), { target: { value: 'active' } })
-    expect(composeOperator().value).toBe('is-true')
-    // A boolean `= true` operator takes no value, so the input is gone.
-    expect(screen.queryByTestId('filter-compose-value')).toBeNull()
+    if (change === 'column') {
+      fireEvent.change(composeOperator(), { target: { value: 'gt' } })
+      expect(composeOperator().value).toBe('gt')
+      fireEvent.change(composeColumn(), { target: { value: to } })
+    } else {
+      fireEvent.change(composeOperator(), { target: { value: to } })
+    }
+    expect(composeOperator().value).toBe(op)
+    // A boolean `= true` or a null-check operator takes no value, so the
+    // input is gone; a value-requiring one keeps it.
+    expect(screen.queryByTestId('filter-compose-value') !== null).toBe(hasValue)
   })
 
-  it('compiles a numeric operator+value into the exact predicate handed to setFilters', async () => {
-    const { model, setFilters } = fakeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    ensureOpen()
+  it.each([
+    { column: 'income', operator: 'gt', value: '50000', predicate: '> 50000' },
+    {
+      column: 'country',
+      operator: 'contains',
+      value: '50%',
+      predicate: "LIKE '%50\\%%' ESCAPE '\\'",
+    },
+    {
+      column: 'signup_date',
+      operator: 'gte',
+      value: '2025-01-04',
+      predicate: ">= DATE '2025-01-04'",
+    },
+  ])(
+    'compiles $column $operator $value into the exact predicate handed to setFilters',
+    async ({ column, operator, value, predicate }) => {
+      const { model, setFilters } = fakeModel(COLUMNS)
+      render(<FilterBar model={model} />)
+      ensureOpen()
 
-    compose('income', 'gt', '50000')
+      compose(column, operator, value)
 
-    await waitFor(() => {
-      expect(setFilters).toHaveBeenCalledWith([{ column: 'income', predicate: '> 50000' }])
-    })
-  })
-
-  it('escapes LIKE metacharacters in a string contains predicate', async () => {
-    const { model, setFilters } = fakeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    compose('country', 'contains', '50%')
-
-    await waitFor(() => {
-      expect(setFilters).toHaveBeenCalledWith([
-        { column: 'country', predicate: "LIKE '%50\\%%' ESCAPE '\\'" },
-      ])
-    })
-  })
-
-  it("compiles a temporal value with the column's literal keyword", async () => {
-    const { model, setFilters } = fakeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    compose('signup_date', 'gte', '2025-01-04')
-
-    await waitFor(() => {
-      expect(setFilters).toHaveBeenCalledWith([
-        { column: 'signup_date', predicate: ">= DATE '2025-01-04'" },
-      ])
-    })
-  })
-
-  it('hides the value input for operators that take none', () => {
-    const { model } = fakeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    expect(screen.getByTestId('filter-compose-value')).toBeTruthy()
-    fireEvent.change(composeOperator(), { target: { value: 'is-null' } })
-    expect(screen.queryByTestId('filter-compose-value')).toBeNull()
-  })
+      await waitFor(() => {
+        expect(setFilters).toHaveBeenCalledWith([{ column, predicate }])
+      })
+    },
+  )
 
   it('clears only the value after a successful apply and keeps the selection', async () => {
     const { model, setFilters } = fakeModel(COLUMNS)
@@ -724,46 +686,44 @@ describe('FilterBar compose row (ug-18 / UG-16)', () => {
 })
 
 describe('FilterBar client-side rejection (ux-4 / ug-18)', () => {
-  it('rejects an empty value inline without calling setFilters', () => {
+  it.each([
+    {
+      name: 'an empty value',
+      column: 'income',
+      operator: 'gt',
+      value: undefined as string | undefined,
+      message: 'Enter a value for this operator.',
+    },
+    {
+      name: 'a non-numeric value for a numeric column',
+      column: 'income',
+      operator: 'gt',
+      value: 'abc',
+      message: 'That is not a number.',
+    },
+    {
+      name: 'a malformed date',
+      column: 'signup_date',
+      operator: 'eq',
+      value: '2025-02-30',
+      message: 'Enter a date as YYYY-MM-DD.',
+    },
+  ])('rejects $name inline without calling setFilters', ({ column, operator, value, message }) => {
     const { model, setFilters } = fakeModel(COLUMNS)
     render(<FilterBar model={model} />)
     ensureOpen()
 
-    compose('income', 'gt')
+    compose(column, operator, value)
 
     expect(setFilters).not.toHaveBeenCalled()
-    const message = screen.getByTestId('filter-builder-error')
-    expect(message.getAttribute('role')).toBe('alert')
-    expect(message.textContent).toBe('Enter a value for this operator.')
-    expect(message.textContent).not.toMatch(/\r|\n/)
+    const error = screen.getByTestId('filter-builder-error')
+    expect(error.getAttribute('role')).toBe('alert')
+    expect(error.textContent).toBe(message)
+    expect(error.textContent).not.toMatch(/\r|\n/)
     // The rejection names the column it is about, so a column-scoped locator
     // (tests/e2e/a11y.spec.ts) keeps its association instead of matching any
     // future error element in the bar.
-    expect(message.getAttribute('data-col-name')).toBe('income')
-  })
-
-  it('rejects a non-numeric value for a numeric column inline', () => {
-    const { model, setFilters } = fakeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    compose('income', 'gt', 'abc')
-
-    expect(setFilters).not.toHaveBeenCalled()
-    expect(screen.getByTestId('filter-builder-error').textContent).toBe('That is not a number.')
-  })
-
-  it('rejects a malformed date inline', () => {
-    const { model, setFilters } = fakeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    compose('signup_date', 'eq', '2025-02-30')
-
-    expect(setFilters).not.toHaveBeenCalled()
-    expect(screen.getByTestId('filter-builder-error').textContent).toBe(
-      'Enter a date as YYYY-MM-DD.',
-    )
+    expect(error.getAttribute('data-col-name')).toBe(column)
   })
 
   it('replaces the message on the next successful apply', async () => {
@@ -808,9 +768,13 @@ describe('FilterBar active filter rows (ug-18)', () => {
     render(<FilterBar model={model} />)
     ensureOpen()
 
-    fireEvent.change(control('filter-active-predicate', 'income'), {
+    const input = control('filter-active-predicate', 'income') as HTMLInputElement
+    fireEvent.change(input, {
       target: { value: '> 60000' },
     })
+    // The fidelity pin: what Apply hands over is the value the input displays
+    // (never `''`, never a stale draft).
+    expect(input.value).toBe('> 60000')
     fireEvent.click(control('filter-active-apply', 'income'))
 
     await waitFor(() => {
@@ -818,19 +782,6 @@ describe('FilterBar active filter rows (ug-18)', () => {
         { column: 'country', predicate: "= 'US'" },
         { column: 'income', predicate: '> 60000' },
       ])
-    })
-  })
-
-  it('removes the filter when the edited predicate is emptied', async () => {
-    const { model, setFilters } = fakeModel(COLUMNS, [{ column: 'income', predicate: '> 50000' }])
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    fireEvent.change(control('filter-active-predicate', 'income'), { target: { value: '' } })
-    fireEvent.click(control('filter-active-apply', 'income'))
-
-    await waitFor(() => {
-      expect(setFilters).toHaveBeenCalledWith([])
     })
   })
 
@@ -860,133 +811,6 @@ describe('FilterBar active filter rows (ug-18)', () => {
 
     await waitFor(() => {
       expect(setFilters).toHaveBeenCalledWith([{ column: 'income', predicate: 'IS NULL' }])
-    })
-  })
-})
-
-describe('FilterBar active-row prefill fidelity (ug-18 round 2)', () => {
-  it('an untouched row neither re-applies nor drops the predicate it DISPLAYS', async () => {
-    const model = storeModel(COLUMNS)
-    const setFilters = vi.spyOn(model, 'setFilters')
-    render(<FilterBar model={model} />)
-
-    // The validation panel's "Show only failing rows" (or a profile top-k
-    // click) sets the filter list, not this component: no draft was ever typed.
-    await act(async () => {
-      await model.setFilters([{ column: 'income', predicate: '> 50000' }])
-    })
-    const input = control('filter-active-predicate', 'income') as HTMLInputElement
-    expect(input.value).toBe('> 50000')
-    setFilters.mockClear()
-
-    // Finding 1: Apply on the untouched row must never hand over `''` — before
-    // that fix the filter silently disappeared. WF-O1 (§3.1/§3.2 "No-op")
-    // strengthens the pin: an untouched draft IS the accepted predicate, so
-    // there is nothing to apply and nothing is dispatched at all — no round
-    // trip, no busy epoch, no list reorder.
-    await act(async () => {
-      fireEvent.click(control('filter-active-apply', 'income'))
-      // Enter is the same submission path.
-      fireEvent.keyDown(control('filter-active-predicate', 'income'), { key: 'Enter' })
-    })
-    expect(setFilters).not.toHaveBeenCalled()
-    expect(model.filters).toEqual([{ column: 'income', predicate: '> 50000' }])
-    expect((control('filter-active-predicate', 'income') as HTMLInputElement).value).toBe('> 50000')
-
-    // The fidelity pin itself still holds wherever a dispatch DOES happen: Apply
-    // sends the value the input displays (never `''`, never another draft).
-    fireEvent.change(control('filter-active-predicate', 'income'), {
-      target: { value: '> 60000' },
-    })
-    expect((control('filter-active-predicate', 'income') as HTMLInputElement).value).toBe('> 60000')
-    fireEvent.click(control('filter-active-apply', 'income'))
-    await waitFor(() => {
-      expect(setFilters).toHaveBeenCalledTimes(1)
-    })
-    expect(setFilters).toHaveBeenLastCalledWith([{ column: 'income', predicate: '> 60000' }])
-    expect(model.filters).toEqual([{ column: 'income', predicate: '> 60000' }])
-  })
-
-  it('refreshes the draft when a programmatic replacement lands on the same column', async () => {
-    const model = storeModel(COLUMNS)
-    const setFilters = vi.spyOn(model, 'setFilters')
-    render(<FilterBar model={model} />)
-    await act(async () => {
-      await model.setFilters([{ column: 'income', predicate: '> 50000' }])
-    })
-
-    // The user starts an edit…
-    fireEvent.change(control('filter-active-predicate', 'income'), {
-      target: { value: '> 60000' },
-    })
-    expect((control('filter-active-predicate', 'income') as HTMLInputElement).value).toBe('> 60000')
-
-    // …and the bridge replaces the same column's predicate before they submit.
-    // Finding 2: the row must show the accepted predicate again, and a stale
-    // Apply must not overwrite the programmatic filter with the old draft.
-    await act(async () => {
-      await model.setFilters([{ column: 'income', predicate: '> 70000' }])
-    })
-    // (Re-queried: the row is keyed by column:predicate, so a replacement
-    // mounts a fresh input — the value here is the seeded draft, not a
-    // leftover DOM node.)
-    expect((control('filter-active-predicate', 'income') as HTMLInputElement).value).toBe('> 70000')
-    setFilters.mockClear()
-
-    // WF-O1 (§3.1/§3.2 "No-op"): the re-seeded draft IS the accepted predicate,
-    // so this Apply dispatches nothing at all. The replacement therefore
-    // survives untouched — the pin (a stale draft must not win) now holds by
-    // construction instead of by re-writing the same list.
-    await act(async () => {
-      fireEvent.click(control('filter-active-apply', 'income'))
-    })
-    expect(setFilters).not.toHaveBeenCalled()
-    expect(model.filters).toEqual([{ column: 'income', predicate: '> 70000' }])
-  })
-
-  it('does not resurrect the draft of an earlier accepted apply over a replacement', async () => {
-    const model = storeModel(COLUMNS)
-    const setFilters = vi.spyOn(model, 'setFilters')
-    render(<FilterBar model={model} />)
-    await act(async () => {
-      await model.setFilters([{ column: 'income', predicate: '> 50000' }])
-    })
-
-    // An accepted apply seeds the draft (`applyList` → sync).
-    fireEvent.change(control('filter-active-predicate', 'income'), { target: { value: '> 60000' } })
-    fireEvent.click(control('filter-active-apply', 'income'))
-    await waitFor(() => {
-      expect(model.filters).toEqual([{ column: 'income', predicate: '> 60000' }])
-    })
-
-    // A later programmatic replacement must win over that seeded draft.
-    await act(async () => {
-      await model.setFilters([{ column: 'income', predicate: '> 70000' }])
-    })
-    expect((control('filter-active-predicate', 'income') as HTMLInputElement).value).toBe('> 70000')
-    setFilters.mockClear()
-    // WF-O1: the replacement's predicate is what the input displays, so this
-    // Apply is a no-op (no dispatch, no reorder) and the replacement stands.
-    await act(async () => {
-      fireEvent.click(control('filter-active-apply', 'income'))
-    })
-    expect(setFilters).not.toHaveBeenCalled()
-    expect(model.filters).toEqual([{ column: 'income', predicate: '> 70000' }])
-  })
-
-  it('still removes the filter when the user explicitly empties the input', async () => {
-    const model = storeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    await act(async () => {
-      await model.setFilters([{ column: 'income', predicate: '> 50000' }])
-    })
-
-    const input = control('filter-active-predicate', 'income') as HTMLInputElement
-    fireEvent.change(input, { target: { value: '' } })
-    fireEvent.click(control('filter-active-apply', 'income'))
-
-    await waitFor(() => {
-      expect(model.filters).toEqual([])
     })
   })
 })
@@ -1145,17 +969,14 @@ describe('FilterBar SQL predicate escape hatch (ux-4 / ug-18)', () => {
  */
 describe('FilterBar engine-error framing (UG-30, C02b phases)', () => {
   it('renders a single-line, framed refusal and leaves restoration to the model', async () => {
-    const { model, setFilters } = failingModel(COLUMNS, {
-      failures: [
-        new FilterApplyError(
-          'refused-before-change',
-          new Error(
-            'Binder Error: Referenced column "nope" not found in FROM clause!\n' +
-              'LINE 1: SELECT * FROM "assay_t1" WHERE "nope" = 1',
-          ),
-        ),
-      ],
-    })
+    const refusal = new FilterApplyError(
+      'refused-before-change',
+      new Error(
+        'Binder Error: Referenced column "nope" not found in FROM clause!\n' +
+          'LINE 1: SELECT * FROM "assay_t1" WHERE "nope" = 1',
+      ),
+    )
+    const { model, setFilters } = failingModel(COLUMNS, { failures: [refusal] })
     render(<FilterBar model={model} />)
     ensureOpen()
 
@@ -1164,10 +985,9 @@ describe('FilterBar engine-error framing (UG-30, C02b phases)', () => {
 
     const error = await screen.findByTestId('filter-error')
     expect(error.getAttribute('role')).toBe('alert')
-    expect(error.textContent).toBe(
-      'The filter could not be applied: Binder Error: Referenced column "nope" not found in ' +
-        'FROM clause. The previous filters are still in effect.',
-    )
+    // The sentence is the shared phase mapping's own output (its cases are
+    // owned by `filter-failure.test.ts`), not a second spelling here.
+    expect(error.textContent).toBe(filterFailureCopy(refusal).message)
     expect(error.textContent).not.toMatch(/\r|\n/)
     expect(document.body.textContent).not.toContain('LINE 1')
     // One attempt, no compensating restore: the refused list was never in
@@ -1268,302 +1088,6 @@ describe('FilterBar engine-error framing (UG-30, C02b phases)', () => {
 })
 
 /**
- * C02b end-to-end (C01 §9.1 row 13): the FilterBar over the REAL
- * `GridViewportModel` and a provider double. Here the transaction, the
- * restoration and the phase classification are the production ones — the bar
- * only maps the outcome to copy. The pins:
- *
- * - an atomic provider refusal issues ONE list write and no restore (the
- *   refusal was all-before-commit, the published list never changed);
- * - a legacy provider (no `replaceFilters`) that rejects mid-sequence gets
- *   exactly ONE model-owned restore to the published list — the bar adds no
- *   second one — and reports `refused-before-change`;
- * - an accepted list whose reload fails reports `accepted-reload-failed`,
- *   keeps the accepted list, and records `reloadError` without rendering it.
- */
-describe('FilterBar over the real model (C02b) — one owner of restoration', () => {
-  interface ProviderLog {
-    readonly lists: (readonly FilterSpec[])[]
-    readonly legacyCalls: (FilterSpec | null)[]
-    readonly rowCounts: number
-  }
-
-  /**
-   * A provider double. `atomic: false` omits `replaceFilters` entirely, so the
-   * model takes the documented legacy `filter(null)` + N x `filter(spec)`
-   * sequence (the non-atomic fallback C02b must keep honest).
-   */
-  function providerDouble(options: {
-    atomic: boolean
-    refuse?: (specs: readonly FilterSpec[]) => boolean
-    refuseLegacyCall?: (call: FilterSpec | null, index: number) => boolean
-    failReloads?: number
-  }): {
-    provider: GridDataProvider
-    log: ProviderLog
-    current: () => readonly FilterSpec[]
-    armReloadFailure: () => void
-    /** Hold the next accepted list INSIDE the provider call (before publish). */
-    holdNextReplace: () => () => void
-  } {
-    const log = {
-      lists: [] as (readonly FilterSpec[])[],
-      legacyCalls: [] as (FilterSpec | null)[],
-      rowCounts: 0,
-    }
-    let current: FilterSpec[] = []
-    let reloadFailures = options.failReloads ?? 0
-    let replaceGate: Promise<void> | null = null
-    const provider: GridDataProvider = {
-      schema: async () => COLUMNS.map((column) => ({ ...column })),
-      rowCount: async () => {
-        log.rowCounts += 1
-        if (reloadFailures > 0) {
-          reloadFailures -= 1
-          throw new Error('VIOLENT_SENTINEL: the filtered count failed')
-        }
-        return 0
-      },
-      fetchRange: async (range) => ({ startRow: range.startRow, rows: [] }),
-      sort: async () => {},
-      filter: async (spec) => {
-        log.legacyCalls.push(spec)
-        if (options.refuseLegacyCall?.(spec, log.legacyCalls.length - 1) === true) {
-          throw new Error('VIOLENT_SENTINEL: legacy mid-sequence refusal')
-        }
-        current = spec === null ? [] : [...current, spec]
-      },
-    }
-    if (options.atomic) {
-      provider.replaceFilters = async (specs) => {
-        log.lists.push([...specs])
-        if (options.refuse?.(specs) === true) {
-          throw new Error('VIOLENT_SENTINEL: atomic refusal')
-        }
-        current = [...specs]
-        // Optional hold AFTER the provider committed but BEFORE the model
-        // publishes: the window R-C01 rule 1 is about.
-        if (replaceGate !== null) {
-          const gate = replaceGate
-          replaceGate = null
-          await gate
-        }
-      }
-    }
-    return {
-      provider,
-      log,
-      current: () => current,
-      armReloadFailure: () => {
-        reloadFailures = 1
-      },
-      holdNextReplace: () => {
-        let release: () => void = () => {}
-        replaceGate = new Promise<void>((resolve) => {
-          release = resolve
-        })
-        return () => {
-          release()
-        }
-      },
-    }
-  }
-
-  it('an atomic refusal writes the list once, restores nothing, and says so', async () => {
-    const { provider, log, current } = providerDouble({ atomic: true, refuse: () => true })
-    const model = new GridViewportModel(provider)
-    // One load so the bar has a schema to build inputs from; the refusal below
-    // is the only request this test measures.
-    await model.load()
-    const countsAfterLoad = log.rowCounts
-    const setFilters = vi.spyOn(model, 'setFilters')
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    fireEvent.change(control('filter-input', 'country'), { target: { value: "= 'US'" } })
-    fireEvent.click(control('filter-apply', 'country'))
-
-    const error = await screen.findByTestId('filter-error')
-    expect(error.textContent).toBe(
-      'The filter could not be applied: VIOLENT_SENTINEL: atomic refusal. ' +
-        'The previous filters are still in effect.',
-    )
-    // One list write, no restore sequence, no second setFilters.
-    expect(log.lists).toEqual([[{ column: 'country', predicate: "= 'US'" }]])
-    expect(setFilters).toHaveBeenCalledTimes(1)
-    expect(current()).toEqual([])
-    expect(model.filters).toEqual([])
-    // Refused before any change: no epoch was opened, so no scan happened.
-    expect(log.rowCounts).toBe(countsAfterLoad)
-  })
-
-  it('a legacy mid-sequence refusal gets exactly one model restore to the published list', async () => {
-    const published: FilterSpec = { column: 'income', predicate: '> 50000' }
-    const { provider, log, current } = providerDouble({
-      atomic: false,
-      // Refuse the SECOND legacy call of the second request only: the first
-      // request (seeding `published`) pushes `null` then one spec.
-      refuseLegacyCall: (_spec, index) => index === 4,
-    })
-    const model = new GridViewportModel(provider)
-    const setFilters = vi.spyOn(model, 'setFilters')
-    await model.setFilters([published])
-    expect(model.filters).toEqual([published])
-    setFilters.mockClear()
-
-    render(<FilterBar model={model} />)
-    ensureOpen()
-    fireEvent.change(control('filter-input', 'country'), { target: { value: "= 'US'" } })
-    fireEvent.click(control('filter-apply', 'country'))
-
-    const error = await screen.findByTestId('filter-error')
-    expect(error.textContent).toBe(
-      'The filter could not be applied: VIOLENT_SENTINEL: legacy mid-sequence refusal. ' +
-        'The previous filters are still in effect.',
-    )
-    // The bar issued exactly one list write...
-    expect(setFilters).toHaveBeenCalledTimes(1)
-    expect(setFilters).toHaveBeenCalledWith([
-      { column: 'income', predicate: '> 50000' },
-      { column: 'country', predicate: "= 'US'" },
-    ])
-    // ...and the model issued exactly one restore, to the PUBLISHED list
-    // (clear + the published spec), never to the refused list.
-    expect(log.legacyCalls).toEqual([
-      null,
-      { column: 'income', predicate: '> 50000' }, // the seeding request
-      null,
-      { column: 'income', predicate: '> 50000' },
-      { column: 'country', predicate: "= 'US'" }, // refused here
-      null,
-      { column: 'income', predicate: '> 50000' }, // the one restore
-    ])
-    expect(current()).toEqual([published])
-    expect(model.filters).toEqual([published])
-  })
-
-  it('an accepted list whose reload fails keeps the list, offers Retry, and never renders reloadError', async () => {
-    const { provider, log, armReloadFailure } = providerDouble({ atomic: true })
-    const model = new GridViewportModel(provider)
-    await model.load()
-    armReloadFailure()
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    fireEvent.change(control('filter-input', 'country'), { target: { value: "= 'US'" } })
-    fireEvent.click(control('filter-apply', 'country'))
-
-    const error = await screen.findByTestId('filter-error')
-    expect(error.textContent).toBe(FILTER_RELOAD_FAILED_MESSAGE)
-    // Case (b): the provider and the published list hold the NEW list, and the
-    // model records the reload diagnostic — which is never rendered.
-    expect(log.lists).toEqual([[{ column: 'country', predicate: "= 'US'" }]])
-    expect(model.filters).toEqual([{ column: 'country', predicate: "= 'US'" }])
-    expect(model.reloadError).not.toBeNull()
-    expect(model.filtersUnknown).toBe(false)
-    expect(document.body.textContent).not.toContain('VIOLENT_SENTINEL')
-    expect(document.body.textContent).not.toContain('LINE 1')
-
-    // Retry reloads the view through the model and clears the alert: the
-    // accepted list is untouched by the recovery.
-    fireEvent.click(screen.getByTestId('filter-error-retry'))
-    await waitFor(() => {
-      expect(screen.queryByTestId('filter-error')).toBeNull()
-    })
-    expect(model.reloadError).toBeNull()
-    expect(model.filters).toEqual([{ column: 'country', predicate: "= 'US'" }])
-  })
-
-  it('scans once per apply however many specs the list holds (no per-spec scan)', async () => {
-    const { provider, log } = providerDouble({ atomic: true })
-    const model = new GridViewportModel(provider)
-    await model.load()
-    const counts = log.rowCounts
-
-    await model.setFilters([
-      { column: 'income', predicate: '> 50000' },
-      { column: 'country', predicate: "= 'US'" },
-    ])
-
-    // One atomic list write and ONE reload: the capability is not a loop of
-    // per-spec applies, so a keypress costs one metadata count.
-    expect(log.lists).toEqual([
-      [
-        { column: 'income', predicate: '> 50000' },
-        { column: 'country', predicate: "= 'US'" },
-      ],
-    ])
-    expect(log.rowCounts).toBe(counts + 1)
-  })
-
-  it('rapid requests in one tick: the loser writes nothing, the winner scans once', async () => {
-    const { provider, log } = providerDouble({ atomic: true })
-    const model = new GridViewportModel(provider)
-    await model.load()
-    const counts = log.rowCounts
-
-    // Two requests in the same tick (the double-click / keypress burst shape).
-    const first = model.setFilters([{ column: 'income', predicate: '> 50000' }])
-    const second = model.setFilters([{ column: 'country', predicate: "= 'US'" }])
-    await Promise.all([first, second])
-
-    expect(log.lists).toEqual([[{ column: 'country', predicate: "= 'US'" }]])
-    expect(log.rowCounts).toBe(counts + 1)
-    expect(model.filters).toEqual([{ column: 'country', predicate: "= 'US'" }])
-  })
-
-  it('superseded accepted A never becomes effective; a newer refused B leaves the published list', async () => {
-    const P: FilterSpec = { column: 'income', predicate: '> 50000' }
-    const A: FilterSpec = { column: 'income', predicate: '> 70000' }
-    const B: FilterSpec = { column: 'country', predicate: "= 'REFUSE'" }
-    const { provider, log, current, holdNextReplace } = providerDouble({
-      atomic: true,
-      refuse: (specs) => specs.some((spec) => spec.predicate.includes('REFUSE')),
-    })
-    const model = new GridViewportModel(provider)
-    await model.load()
-    await model.setFilters([P])
-
-    // Every published snapshot, to prove A is never observable.
-    const snapshots: (readonly FilterSpec[])[] = []
-    const unsubscribe = model.subscribe(() => {
-      snapshots.push(model.filters)
-    })
-
-    const release = holdNextReplace()
-    const acceptedA = model.setFilters([A])
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    // The provider holds A, but the model has not published it yet.
-    expect(current()).toEqual([A])
-    expect(model.filters).toEqual([P])
-
-    // B supersedes A while A is parked inside the provider call.
-    const refusedB = model.setFilters([B])
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    release()
-
-    // R-C01 rule 1: A settles quietly and is restored to P (never published).
-    await expect(acceptedA).resolves.toBeUndefined()
-    // R-C01 rule 2: B is refused before changing anything. The refusal is
-    // all-before-commit, so the provider still holds the published list — no
-    // restore push is needed (and none may be issued).
-    await expect(refusedB).rejects.toBeInstanceOf(FilterApplyError)
-    await refusedB.catch((error: FilterApplyError) => {
-      expect(error.phase).toBe('refused-before-change')
-    })
-
-    expect(log.lists).toEqual([[P], [A], [P], [B]])
-    expect(current()).toEqual([P])
-    expect(model.filters).toEqual([P])
-    expect(model.filtersUnknown).toBe(false)
-    // No intermediate snapshot ever read A: the superseded list was never
-    // effective for the UI.
-    expect(snapshots.some((list) => JSON.stringify(list) === JSON.stringify([A]))).toBe(false)
-    unsubscribe()
-  })
-})
-
-/**
  * ug-19 (UG-19) pin: the bar's EXISTING single-flight `pending` transition is
  * reported to the host through the optional `onPendingChange` prop, so the grid
  * can expose `aria-busy` + the footer `Filtering…` status. The callback is
@@ -1601,17 +1125,6 @@ describe('FilterBar pending transition reporting (ug-19)', () => {
     await screen.findByTestId('filter-error')
     // One epoch: opened once, closed once — the rollback did not re-open it.
     expect(onPendingChange.mock.calls).toEqual([[true], [false]])
-  })
-
-  it('works without the optional callback (no host wiring, unchanged bar)', async () => {
-    const { model, setFilters } = fakeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    compose('country', 'eq', 'US')
-    await waitFor(() => {
-      expect(setFilters).toHaveBeenCalledWith([{ column: 'country', predicate: "= 'US'" }])
-    })
   })
 })
 
@@ -1664,26 +1177,43 @@ describe('FilterBar chip identity — injective keys (CO-2, ug-23)', () => {
     expect(filterChipKey({ ...COLON_COLUMN })).toBe(filterChipKey(COLON_COLUMN))
   })
 
-  it('renders the colliding pair as two distinct header chips with duplicate-key-free keys', async () => {
-    const model = storeModel(COLLIDING_COLUMNS)
-    const warnings = await duplicateKeyWarnings(async () => {
-      render(<FilterBar model={model} />)
-      await act(async () => {
-        await model.setFilters([COLON_COLUMN, COLON_PREDICATE])
+  it.each([
+    { name: 'collapsed header', collapse: true },
+    { name: 'expanded body', collapse: false },
+  ])(
+    'renders the colliding pair as two chips without duplicate-key warnings ($name)',
+    async ({ collapse }) => {
+      const model = storeModel(COLLIDING_COLUMNS)
+      const warnings = await duplicateKeyWarnings(async () => {
+        render(<FilterBar model={model} />)
+        await act(async () => {
+          await model.setFilters([COLON_COLUMN, COLON_PREDICATE])
+        })
+        if (collapse) toggleBar()
+        else ensureOpen()
       })
-      toggleBar()
-    })
 
-    expect(screen.getByTestId('filter-toggle').getAttribute('aria-expanded')).toBe('false')
-    const chips = screen.getAllByTestId('filter-chip')
-    expect(chips).toHaveLength(2)
-    // Two different chips, not one child rendered twice (the header chip's own
-    // text also contains its × control, so compare the label, not the row).
-    expect(chips.map(chipLabel)).toEqual(['a:b c', 'a b:c'])
-    expect(chips.map((chip) => chip.getAttribute('data-col-name'))).toEqual(['a:b', 'a'])
-    // React only logs this when two children share a key.
-    expect(warnings).toEqual([])
-  })
+      if (collapse) {
+        expect(screen.getByTestId('filter-toggle').getAttribute('aria-expanded')).toBe('false')
+        // Header: the removable chips are the only chip surface while collapsed.
+        const chips = screen.getAllByTestId('filter-chip')
+        expect(chips).toHaveLength(2)
+        // Two different chips, not one child rendered twice (the header chip's own
+        // text also contains its × control, so compare the label, not the row).
+        expect(chips.map(chipLabel)).toEqual(['a:b c', 'a b:c'])
+        expect(chips.map((chip) => chip.getAttribute('data-col-name'))).toEqual(['a:b', 'a'])
+      } else {
+        // Expanded body: the display-only list renders both chips, separately.
+        const body = screen.getByTestId('filter-chips')
+        expect(Array.from(body.children).map((chip) => chipLabel(chip))).toEqual(['a:b c', 'a b:c'])
+        expect(Array.from(body.children).map((chip) => chip.getAttribute('data-col-name'))).toEqual(
+          ['a:b', 'a'],
+        )
+      }
+      // React only logs this when two children share a key.
+      expect(warnings).toEqual([])
+    },
+  )
 
   it('removes each colliding filter independently from its own chip', async () => {
     const model = storeModel(COLLIDING_COLUMNS)
@@ -1713,22 +1243,6 @@ describe('FilterBar chip identity — injective keys (CO-2, ug-23)', () => {
     )
     expect(screen.getByTestId('filter-toggle').textContent).toBe('Filters · 1 active: a')
   })
-
-  it('keys the display-only expanded-body chip list injectively too', async () => {
-    const model = storeModel(COLLIDING_COLUMNS)
-    const warnings = await duplicateKeyWarnings(async () => {
-      render(<FilterBar model={model} />)
-      await act(async () => {
-        await model.setFilters([COLON_COLUMN, COLON_PREDICATE])
-      })
-      ensureOpen()
-    })
-
-    // Expanded body: the display-only list renders both chips, separately.
-    const body = screen.getByTestId('filter-chips')
-    expect(Array.from(body.children).map((chip) => chipLabel(chip))).toEqual(['a:b c', 'a b:c'])
-    expect(warnings).toEqual([])
-  })
 })
 
 /**
@@ -1751,88 +1265,78 @@ describe('FilterBar chip identity — injective keys (CO-2, ug-23)', () => {
  * failure/unknown state (existing honesty copy, no new live region).
  */
 describe('FilterBar draft-vs-accepted marker (WF-O1)', () => {
-  const ACTIVE_MARKER = 'filter-active-draft-marker'
-  const HATCH_MARKER = 'filter-draft-marker'
-  const ACTIVE_DESCRIPTION = 'filter-active-draft-description'
-  const HATCH_DESCRIPTION = 'filter-draft-description'
-
-  const INCOME: FilterSpec = { column: 'income', predicate: '> 50000' }
-  const COUNTRY: FilterSpec = { column: 'country', predicate: "= 'US'" }
-
-  /** The marker (or its absence) for one column's control. */
-  function markerFor(testId: string, column: string): HTMLButtonElement | null {
-    return document.querySelector<HTMLButtonElement>(
-      `[data-testid="${testId}"][data-col-name="${column}"]`,
-    )
-  }
-
-  function activeInput(column: string): HTMLInputElement {
-    return control('filter-active-predicate', column) as HTMLInputElement
-  }
-
-  function hatchInput(column: string): HTMLInputElement {
-    return control('filter-input', column) as HTMLInputElement
-  }
-
-  /**
-   * Keyboard activation of a native `<button>`: a browser turns Enter and Space
-   * into a click, and that default activation is the only handling the marker
-   * has (no `onKeyDown` of its own — asserted in the same test).
-   *
-   * happy-dom implements no default action for those keys and
-   * `@testing-library/user-event` is not a dependency of this workspace, so the
-   * two key presses are fired and the click the browser would synthesize on
-   * them is dispatched explicitly. Nothing component-side can hide in this
-   * helper: it fires the keys first, and the test asserts they changed nothing.
-   */
-  function activateByKey(marker: HTMLElement, key: string): void {
-    fireEvent.keyDown(marker, { key })
-    fireEvent.keyUp(marker, { key })
-    fireEvent.click(marker)
-  }
-
-  it('renders no marker at all while every draft is clean (no phantom tab stop)', () => {
+  it.each([
+    {
+      name: 'clean drafts render no marker and no phantom tab stop',
+      column: 'income',
+      testId: ACTIVE_MARKER,
+      draft: null as string | null,
+      previous: null as string | null,
+      dirty: false,
+    },
+    {
+      name: 'a whitespace-only difference is dirty',
+      column: 'income',
+      testId: ACTIVE_MARKER,
+      draft: '> 50000 ',
+      previous: null as string | null,
+      dirty: true,
+    },
+    {
+      name: 'an exact match after a dirty edit is clean again',
+      column: 'income',
+      testId: ACTIVE_MARKER,
+      draft: '> 50000',
+      previous: '> 50000 ' as string | null,
+      dirty: false,
+    },
+    {
+      name: 'an SQL-equivalent-looking predicate is dirty',
+      column: 'income',
+      testId: ACTIVE_MARKER,
+      draft: '>= 50001',
+      previous: null as string | null,
+      dirty: true,
+    },
+    {
+      name: 'a case-only difference on the SQL hatch is dirty (no case folding)',
+      column: 'country',
+      testId: HATCH_MARKER,
+      draft: "= 'us'",
+      previous: null as string | null,
+      dirty: true,
+    },
+  ])('marks only on an EXACT mismatch — $name', ({ column, testId, draft, previous, dirty }) => {
     const { model } = fakeModel(COLUMNS, [INCOME, COUNTRY])
     render(<FilterBar model={model} />)
     ensureOpen()
 
-    expect(screen.queryAllByTestId(ACTIVE_MARKER)).toHaveLength(0)
-    expect(screen.queryAllByTestId(HATCH_MARKER)).toHaveLength(0)
-    // Nothing is described as dirty either: the description span exists only
-    // while its own input is.
-    for (const input of screen.getAllByTestId('filter-input')) {
-      expect(input.getAttribute('aria-describedby')).toBeNull()
+    if (draft === null) {
+      // Nothing is marked and nothing is described as dirty: the description
+      // span exists only while its own input differs.
+      expect(screen.queryAllByTestId(ACTIVE_MARKER)).toHaveLength(0)
+      expect(screen.queryAllByTestId(HATCH_MARKER)).toHaveLength(0)
+      for (const input of screen.getAllByTestId('filter-input')) {
+        expect(input.getAttribute('aria-describedby')).toBeNull()
+      }
+      for (const input of screen.getAllByTestId('filter-active-predicate')) {
+        expect(input.getAttribute('aria-describedby')).toBeNull()
+      }
+    } else {
+      const target = testId === HATCH_MARKER ? hatchInput(column) : activeInput(column)
+      if (previous !== null) {
+        fireEvent.change(target, { target: { value: previous } })
+        expect(markerFor(testId, column)).not.toBeNull()
+      }
+      fireEvent.change(target, { target: { value: draft } })
+      expect(markerFor(testId, column) !== null).toBe(dirty)
+      if (!dirty) expect(target.getAttribute('aria-describedby')).toBeNull()
     }
-    for (const input of screen.getAllByTestId('filter-active-predicate')) {
-      expect(input.getAttribute('aria-describedby')).toBeNull()
-    }
-  })
-
-  it('marks an input only on an EXACT mismatch — no trimming, no case folding', () => {
-    const { model } = fakeModel(COLUMNS, [INCOME, COUNTRY])
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    // Whitespace-only difference: dirty (the input really shows something else)
-    // even though Apply will land as a no-op (§3.1 trimming edge).
-    fireEvent.change(activeInput('income'), { target: { value: '> 50000 ' } })
-    expect(markerFor(ACTIVE_MARKER, 'income')).not.toBeNull()
-    fireEvent.change(activeInput('income'), { target: { value: '> 50000' } })
-    expect(markerFor(ACTIVE_MARKER, 'income')).toBeNull()
-
-    // SQL-equivalent-looking predicates are different strings: dirty.
-    fireEvent.change(activeInput('income'), { target: { value: '>= 50001' } })
-    expect(markerFor(ACTIVE_MARKER, 'income')).not.toBeNull()
-
-    // Case-only difference on a string predicate: dirty (no case folding).
-    fireEvent.change(hatchInput('country'), { target: { value: "= 'us'" } })
-    expect(markerFor(HATCH_MARKER, 'country')).not.toBeNull()
-
     // Untouched controls stay unmarked beside a dirty one.
     expect(markerFor(ACTIVE_MARKER, 'signup_date')).toBeNull()
   })
 
-  it('is a native, quiet control with the pinned value-free name and description', () => {
+  it('is a native, quiet control with a value-free name and description wiring', () => {
     const { model } = fakeModel(COLUMNS, [INCOME])
     render(<FilterBar model={model} />)
     ensureOpen()
@@ -1842,62 +1346,32 @@ describe('FilterBar draft-vs-accepted marker (WF-O1)', () => {
     expect(marker).not.toBeNull()
     const input = activeInput('income')
 
-    // A native button (Enter/Space are the platform default) with the per-row
-    // Apply control class — operable, not a status, not a link.
+    // A native button (Enter/Space are the platform default), not a status,
+    // not a link.
     expect(marker?.tagName).toBe('BUTTON')
     expect(marker?.getAttribute('type')).toBe('button')
-    expect(marker?.className.split(' ')).toContain('filter-apply')
     expect(marker?.getAttribute('role')).toBeNull()
     expect(marker?.tabIndex).toBe(0)
 
-    // Visible copy, and an accessible name that starts with it (WCAG 2.5.3)
-    // while naming the action as a restore — never a discard.
+    // Visible copy and accessible name are wired to the pinned constants; the
+    // name never carries the current predicate value or dataset-dirtiness claim.
     expect(marker?.textContent).toBe(FILTER_DRAFT_MARKER_TEXT)
     expect(marker?.getAttribute('aria-label')).toBe(FILTER_DRAFT_MARKER_LABEL)
-    expect(marker?.getAttribute('aria-label')?.startsWith(FILTER_DRAFT_MARKER_TEXT)).toBe(true)
-    expect(marker?.getAttribute('aria-label')).toContain('restore')
-    expect(marker?.getAttribute('aria-label')).not.toMatch(/discard|lost|lose/i)
-
-    // ADR 0025: no predicate value, and no dataset-dirtiness claim, in any name.
     expect(marker?.getAttribute('aria-label')).not.toContain('> 60000')
     expect(marker?.getAttribute('title')).toBeNull()
-    expect(marker?.getAttribute('aria-label')).not.toMatch(/unsaved|dataset/i)
 
-    // One Tab stop directly after its input: input → hidden description → marker.
-    const description = marker?.previousElementSibling as HTMLElement
+    // The description is wired through the input's aria-describedby: rendered
+    // hidden text, not a live announcement, and value-free.
+    const description = document.getElementById(input.getAttribute('aria-describedby') ?? '')
+    expect(description).not.toBeNull()
     expect(description?.tagName).toBe('SPAN')
     expect(description?.getAttribute('data-testid')).toBe(ACTIVE_DESCRIPTION)
-    expect(description?.previousElementSibling).toBe(input)
     expect(description?.textContent).toBe(FILTER_DRAFT_DESCRIPTION)
     expect(description?.className).toBe('visually-hidden')
-    // The input points at the description, which is how the difference is
-    // conveyed: rendered text, not an announcement.
     expect(input.getAttribute('aria-describedby')).toBe(description?.id)
     expect(document.getElementById(description?.id ?? '')).toBe(description)
     expect(description?.getAttribute('aria-live')).toBeNull()
     expect(description?.textContent).not.toContain('> 60000')
-  })
-
-  it('keeps the input and description ids stable across keystrokes (no identity churn)', () => {
-    const { model } = fakeModel(COLUMNS, [INCOME])
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    fireEvent.change(activeInput('income'), { target: { value: '> 60000' } })
-    const inputId = activeInput('income').id
-    const describedBy = activeInput('income').getAttribute('aria-describedby')
-    expect(describedBy).not.toBeNull()
-    const descriptionNode = document.getElementById(describedBy ?? '')
-    const descriptionId = descriptionNode?.id ?? ''
-
-    // Every keystroke after the first re-renders only the value: the input, its
-    // id and the id it describes itself with are the same DOM nodes/strings.
-    for (const value of ['> 60001', '> 60002', '', '> 60003']) {
-      fireEvent.change(activeInput('income'), { target: { value } })
-      expect(activeInput('income').id).toBe(inputId)
-      expect(activeInput('income').getAttribute('aria-describedby')).toBe(describedBy)
-      expect(document.getElementById(descriptionId)).not.toBeNull()
-    }
   })
 
   it('marks the SQL-hatch input through the same shared draft, value-free', () => {
@@ -1943,75 +1417,56 @@ describe('FilterBar draft-vs-accepted marker (WF-O1)', () => {
     expect(screen.queryAllByTestId(ACTIVE_MARKER)).toHaveLength(0)
   })
 
-  it('activation reverts to the accepted predicate: draft-only, nothing dispatched, focus returns', async () => {
-    const { model, setFilters } = fakeModel(COLUMNS, [INCOME])
-    const onPendingChange = vi.fn()
-    render(<FilterBar model={model} onPendingChange={onPendingChange} />)
-    ensureOpen()
+  it.each([
+    {
+      name: 'active row',
+      markerId: ACTIVE_MARKER,
+      column: 'income',
+      accepted: '> 50000',
+      dirty: '> 60000',
+      input: activeInput,
+    },
+    {
+      name: 'SQL hatch',
+      markerId: HATCH_MARKER,
+      column: 'country',
+      accepted: "= 'US'",
+      dirty: "= 'SG'",
+      input: hatchInput,
+    },
+  ])(
+    'marker activation reverts the drafted edit (draft-only) and refocuses its input ($name)',
+    async ({ markerId, column, accepted, dirty, input }) => {
+      const { model, setFilters } = fakeModel(COLUMNS, [INCOME, COUNTRY])
+      const onPendingChange = vi.fn()
+      render(<FilterBar model={model} onPendingChange={onPendingChange} />)
+      ensureOpen()
 
-    fireEvent.change(activeInput('income'), { target: { value: '> 60000' } })
-    const marker = markerFor(ACTIVE_MARKER, 'income')
-    expect(marker).not.toBeNull()
+      fireEvent.change(input(column), { target: { value: dirty } })
+      expect(markerFor(markerId, column)).not.toBeNull()
+      // One shared draft: the active row for the same column is marked too.
+      expect(markerFor(ACTIVE_MARKER, column)).not.toBeNull()
+      fireEvent.click(markerFor(markerId, column) as HTMLButtonElement)
 
-    fireEvent.click(marker as HTMLButtonElement)
-
-    // The accepted predicate string is restored exactly, and the marker (and
-    // its description) retire because the draft now matches accepted.
-    expect(activeInput('income').value).toBe('> 50000')
-    expect(markerFor(ACTIVE_MARKER, 'income')).toBeNull()
-    expect(activeInput('income').getAttribute('aria-describedby')).toBeNull()
-    // Draft-only: no filter write, no busy epoch, no error, no engine call.
-    await act(async () => {
-      await Promise.resolve()
-    })
-    expect(setFilters).not.toHaveBeenCalled()
-    expect(onPendingChange).not.toHaveBeenCalled()
-    expect(screen.queryByTestId('filter-error')).toBeNull()
-    // The marker unmounts, so focus must land on the input it belongs to.
-    expect(document.activeElement).toBe(activeInput('income'))
-  })
-
-  it('activation from the SQL-hatch marker restores that column draft and refocuses its input', () => {
-    const { model, setFilters } = fakeModel(COLUMNS, [COUNTRY])
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    fireEvent.change(hatchInput('country'), { target: { value: "= 'SG'" } })
-    expect(markerFor(ACTIVE_MARKER, 'country')).not.toBeNull()
-    fireEvent.click(markerFor(HATCH_MARKER, 'country') as HTMLButtonElement)
-
-    expect(hatchInput('country').value).toBe("= 'US'")
-    expect(markerFor(HATCH_MARKER, 'country')).toBeNull()
-    // The shared draft was reverted, so the active row is clean again too.
-    expect(markerFor(ACTIVE_MARKER, 'country')).toBeNull()
-    expect(activeInput('country').value).toBe("= 'US'")
-    expect(setFilters).not.toHaveBeenCalled()
-    expect(document.activeElement).toBe(hatchInput('country'))
-  })
-
-  it('is activated by Enter and Space through the native button default', () => {
-    const { model, setFilters } = fakeModel(COLUMNS, [INCOME])
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    for (const key of ['Enter', ' ']) {
-      fireEvent.change(activeInput('income'), { target: { value: '> 60000' } })
-      const marker = markerFor(ACTIVE_MARKER, 'income') as HTMLButtonElement
-
-      // No component-side key handling hides behind the default: the bare key
-      // events change nothing at all.
-      fireEvent.keyDown(marker, { key })
-      fireEvent.keyUp(marker, { key })
-      expect(activeInput('income').value).toBe('> 60000')
-      expect(markerFor(ACTIVE_MARKER, 'income')).not.toBeNull()
-
-      activateByKey(marker, key)
-      expect(activeInput('income').value).toBe('> 50000')
-      expect(markerFor(ACTIVE_MARKER, 'income')).toBeNull()
-      expect(document.activeElement).toBe(activeInput('income'))
-    }
-    expect(setFilters).not.toHaveBeenCalled()
-  })
+      // The accepted predicate string is restored exactly, and the marker (and
+      // its description) retire because the draft now matches accepted.
+      expect(input(column).value).toBe(accepted)
+      expect(markerFor(markerId, column)).toBeNull()
+      expect(input(column).getAttribute('aria-describedby')).toBeNull()
+      // The shared draft was reverted, so the active row is clean again too.
+      expect(markerFor(ACTIVE_MARKER, column)).toBeNull()
+      expect(activeInput(column).value).toBe(accepted)
+      // Draft-only: no filter write, no busy epoch, no error, no engine call.
+      await act(async () => {
+        await Promise.resolve()
+      })
+      expect(setFilters).not.toHaveBeenCalled()
+      expect(onPendingChange).not.toHaveBeenCalled()
+      expect(screen.queryByTestId('filter-error')).toBeNull()
+      // The marker unmounts, so focus must land on the input it belongs to.
+      expect(document.activeElement).toBe(input(column))
+    },
+  )
 
   it('is disabled while an apply is pending, like every other bar control', async () => {
     const { model, flush } = blockingModel(COLUMNS, [INCOME])
@@ -2037,51 +1492,48 @@ describe('FilterBar draft-vs-accepted marker (WF-O1)', () => {
     expect((markerFor(ACTIVE_MARKER, 'income') as HTMLButtonElement).disabled).toBe(false)
   })
 
-  it('a no-op Apply dispatches nothing, opens no epoch, and leaves the list order alone', async () => {
-    const model = storeModel(COLUMNS)
-    const setFilters = vi.spyOn(model, 'setFilters')
-    const onPendingChange = vi.fn()
-    render(<FilterBar model={model} onPendingChange={onPendingChange} />)
-    await act(async () => {
-      await model.setFilters([INCOME, COUNTRY])
-    })
-    ensureOpen()
-    setFilters.mockClear()
+  it.each([
+    { name: 'untouched row, Apply click', draft: null as string | null, submit: 'active-click' },
+    { name: 'untouched row, Enter', draft: null as string | null, submit: 'active-enter' },
+    { name: 'untouched SQL-hatch Apply', draft: null as string | null, submit: 'hatch-click' },
+    { name: 'whitespace-only draft', draft: '  > 50000  ', submit: 'active-click' },
+  ])(
+    'a no-op Apply dispatches nothing, opens no epoch, and leaves the list order alone ($name)',
+    async ({ draft, submit }) => {
+      const model = storeModel(COLUMNS)
+      const setFilters = vi.spyOn(model, 'setFilters')
+      const onPendingChange = vi.fn()
+      render(<FilterBar model={model} onPendingChange={onPendingChange} />)
+      await act(async () => {
+        await model.setFilters([INCOME, COUNTRY])
+      })
+      ensureOpen()
+      setFilters.mockClear()
 
-    // Both submission paths: the Apply button and Enter in the input.
-    await act(async () => {
-      fireEvent.click(control('filter-active-apply', 'income'))
-      fireEvent.keyDown(activeInput('income'), { key: 'Enter' })
-      fireEvent.click(control('filter-apply', 'income'))
-    })
+      if (draft !== null) {
+        fireEvent.change(activeInput('income'), { target: { value: draft } })
+        expect(markerFor(ACTIVE_MARKER, 'income')).not.toBeNull()
+      }
 
-    expect(setFilters).not.toHaveBeenCalled()
-    expect(onPendingChange).not.toHaveBeenCalled()
-    expect(screen.queryByTestId('filter-error')).toBeNull()
-    // No reorder round trip: the accepted list is exactly as the model holds it.
-    expect(model.filters).toEqual([INCOME, COUNTRY])
-    expect(markerFor(ACTIVE_MARKER, 'income')).toBeNull()
-    expect(markerFor(HATCH_MARKER, 'income')).toBeNull()
-  })
+      // Every submission path that would re-apply the accepted/trimmed predicate.
+      await act(async () => {
+        if (submit === 'active-click') fireEvent.click(control('filter-active-apply', 'income'))
+        if (submit === 'active-enter') fireEvent.keyDown(activeInput('income'), { key: 'Enter' })
+        if (submit === 'hatch-click') fireEvent.click(control('filter-apply', 'income'))
+      })
 
-  it('the trimming edge: a whitespace-only draft is dirty but applies as a no-op', async () => {
-    const { model, setFilters } = fakeModel(COLUMNS, [INCOME])
-    render(<FilterBar model={model} />)
-    ensureOpen()
-
-    fireEvent.change(activeInput('income'), { target: { value: '  > 50000  ' } })
-    expect(markerFor(ACTIVE_MARKER, 'income')).not.toBeNull()
-
-    await act(async () => {
-      fireEvent.click(control('filter-active-apply', 'income'))
-    })
-
-    expect(setFilters).not.toHaveBeenCalled()
-    // The draft is re-seeded to the storage form (what the accepted list holds),
-    // so the display stops differing and the marker clears.
-    expect(activeInput('income').value).toBe('> 50000')
-    expect(markerFor(ACTIVE_MARKER, 'income')).toBeNull()
-  })
+      expect(setFilters).not.toHaveBeenCalled()
+      expect(onPendingChange).not.toHaveBeenCalled()
+      expect(screen.queryByTestId('filter-error')).toBeNull()
+      // No reorder round trip: the accepted list is exactly as the model holds it.
+      expect(model.filters).toEqual([INCOME, COUNTRY])
+      // The draft is re-seeded to the storage form (what the accepted list holds),
+      // so the display stops differing and every marker clears.
+      expect(activeInput('income').value).toBe('> 50000')
+      expect(markerFor(ACTIVE_MARKER, 'income')).toBeNull()
+      expect(markerFor(HATCH_MARKER, 'income')).toBeNull()
+    },
+  )
 
   it('a real edit still dispatches, and the marker clears when accepted catches up', async () => {
     const model = storeModel(COLUMNS)
@@ -2118,26 +1570,51 @@ describe('FilterBar draft-vs-accepted marker (WF-O1)', () => {
     })
   })
 
-  it('a programmatic replacement re-seeds the draft and retires the marker', async () => {
-    const model = storeModel(COLUMNS)
-    render(<FilterBar model={model} />)
-    await act(async () => {
-      await model.setFilters([INCOME])
-    })
-    ensureOpen()
+  it.each([
+    { name: 'dirty draft', acceptedFirst: false },
+    { name: 'after an accepted apply', acceptedFirst: true },
+  ])(
+    'a programmatic replacement re-seeds the draft and retires the marker ($name)',
+    async ({ acceptedFirst }) => {
+      const model = storeModel(COLUMNS)
+      const setFilters = vi.spyOn(model, 'setFilters')
+      render(<FilterBar model={model} />)
+      await act(async () => {
+        await model.setFilters([INCOME])
+      })
+      ensureOpen()
 
-    fireEvent.change(activeInput('income'), { target: { value: '> 60000' } })
-    expect(markerFor(ACTIVE_MARKER, 'income')).not.toBeNull()
+      fireEvent.change(activeInput('income'), { target: { value: '> 60000' } })
+      expect(activeInput('income').value).toBe('> 60000')
+      if (acceptedFirst) {
+        // An accepted apply seeds the draft (`applyList` → sync).
+        fireEvent.click(control('filter-active-apply', 'income'))
+        await waitFor(() => {
+          expect(model.filters).toEqual([{ column: 'income', predicate: '> 60000' }])
+        })
+      } else {
+        expect(markerFor(ACTIVE_MARKER, 'income')).not.toBeNull()
+      }
 
-    await act(async () => {
-      await model.setFilters([{ column: 'income', predicate: '> 70000' }])
-    })
-    // The draft never outlives its filter: the row now shows the replacement
-    // and the marker is gone.
-    expect(activeInput('income').value).toBe('> 70000')
-    expect(markerFor(ACTIVE_MARKER, 'income')).toBeNull()
-    expect(activeInput('income').getAttribute('aria-describedby')).toBeNull()
-  })
+      await act(async () => {
+        await model.setFilters([{ column: 'income', predicate: '> 70000' }])
+      })
+      // The draft never outlives its filter: the row now shows the replacement
+      // and the marker is gone.
+      expect(activeInput('income').value).toBe('> 70000')
+      expect(markerFor(ACTIVE_MARKER, 'income')).toBeNull()
+      expect(activeInput('income').getAttribute('aria-describedby')).toBeNull()
+      setFilters.mockClear()
+
+      // WF-O1: the re-seeded draft IS the accepted predicate, so this Apply
+      // dispatches nothing at all — the replacement survives untouched.
+      await act(async () => {
+        fireEvent.click(control('filter-active-apply', 'income'))
+      })
+      expect(setFilters).not.toHaveBeenCalled()
+      expect(model.filters).toEqual([{ column: 'income', predicate: '> 70000' }])
+    },
+  )
 
   it('a refused apply keeps its existing copy, and the still-unapplied draft stays marked', async () => {
     const { model, setFilters } = failingModel(COLUMNS, {

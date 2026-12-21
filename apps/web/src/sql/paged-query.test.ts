@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest'
-import { viewNameForTableId } from '@assay/engine-duckdb'
 import {
   SQL_PAGE_SIZE,
   composePageQuery,
@@ -12,52 +11,70 @@ import {
   summarizePage,
   unionMemberType,
 } from './paged-query'
-import type { ArrowFieldLike, ArrowTypeLike, QueryBatchLike } from './paged-query'
+import type {
+  ArrowFieldLike,
+  ArrowTypeLike,
+  PageSummary,
+  QueryBatchLike,
+  SqlPageSpec,
+} from './paged-query'
 import { formatCell } from '../grid/format'
 import { parseDuckDbType } from '../schema/parseType'
 import type { DuckDbType } from '../schema/parseType'
 
 describe('stripTrailingStatementTerminator', () => {
-  it('leaves statements without a trailing terminator untouched', () => {
-    expect(stripTrailingStatementTerminator('SELECT 1')).toBe('SELECT 1')
-    expect(stripTrailingStatementTerminator('')).toBe('')
-  })
+  const rows: readonly (readonly [input: string, expected: string])[] = [
+    // Statements without a trailing terminator are left alone.
+    ['SELECT 1', 'SELECT 1'],
+    ['', ''],
+    // Only the trailing run of semicolons/whitespace is stripped.
+    ['SELECT 1;', 'SELECT 1'],
+    ['SELECT 1 ;  \n\t', 'SELECT 1'],
+    ['SELECT 1;\n;\t', 'SELECT 1'],
+    // Only trailing characters are touched, so a `;` inside a literal survives.
+    ["SELECT ';'", "SELECT ';'"], // ends with the quote
+    ["SELECT ';' ;", "SELECT ';'"], // real terminator
+    // Whitespace-only input reduces to the empty string.
+    ['  \n\t; ', ''],
+  ]
 
-  it('strips one trailing semicolon and any trailing whitespace', () => {
-    expect(stripTrailingStatementTerminator('SELECT 1;')).toBe('SELECT 1')
-    expect(stripTrailingStatementTerminator('SELECT 1 ;  \n\t')).toBe('SELECT 1')
-    expect(stripTrailingStatementTerminator('SELECT 1;\n;\t')).toBe('SELECT 1')
-  })
-
-  it('preserves semicolons inside string literals (only trailing ones are terminators)', () => {
-    expect(stripTrailingStatementTerminator("SELECT ';'")).toBe("SELECT ';'") // ends with the quote
-    expect(stripTrailingStatementTerminator("SELECT ';' ;")).toBe("SELECT ';'") // real terminator
-  })
-
-  it('reduces whitespace-only input to the empty string', () => {
-    expect(stripTrailingStatementTerminator('  \n\t; ')).toBe('')
-  })
+  it.each(rows)(
+    'strips only the trailing run of whitespace and semicolons: %s',
+    (input, expected) => {
+      expect(stripTrailingStatementTerminator(input)).toBe(expected)
+    },
+  )
 })
 
 describe('composePageQuery — web-side LIMIT/OFFSET wrap (the engine has no wire-level paging)', () => {
-  it('wraps the statement in the composer-owned outer LIMIT/OFFSET', () => {
-    expect(composePageQuery('SELECT 1', { limit: 50, offset: 0 })).toEqual({
-      ok: true,
+  const wrapRows: readonly {
+    readonly name: string
+    readonly userSql: string
+    readonly page: SqlPageSpec
+    readonly sql: string
+  }[] = [
+    {
+      name: 'wraps the statement in the composer-owned outer LIMIT/OFFSET',
+      userSql: 'SELECT 1',
+      page: { limit: 50, offset: 0 },
       sql: 'SELECT * FROM (SELECT 1) AS _assay_page LIMIT 50 OFFSET 0',
-    })
-  })
+    },
+    {
+      name: 'carries the offset math into the wrap',
+      userSql: 'SELECT * FROM "t1"',
+      page: { limit: 50, offset: 150 },
+      sql: 'SELECT * FROM (SELECT * FROM "t1") AS _assay_page LIMIT 50 OFFSET 150',
+    },
+    {
+      name: 'strips the trailing terminator before wrapping',
+      userSql: 'SELECT 1;\n',
+      page: { limit: 50, offset: 0 },
+      sql: 'SELECT * FROM (SELECT 1) AS _assay_page LIMIT 50 OFFSET 0',
+    },
+  ]
 
-  it('carries the offset math into the wrap', () => {
-    const composed = composePageQuery('SELECT * FROM "t1"', { limit: 50, offset: 150 })
-    expect(composed.ok).toBe(true)
-    if (composed.ok) expect(composed.sql).toContain('LIMIT 50 OFFSET 150')
-  })
-
-  it('strips the trailing terminator before wrapping', () => {
-    const composed = composePageQuery('SELECT 1;\n', { limit: 50, offset: 0 })
-    expect(composed.ok).toBe(true)
-    if (composed.ok)
-      expect(composed.sql).toBe('SELECT * FROM (SELECT 1) AS _assay_page LIMIT 50 OFFSET 0')
+  it.each(wrapRows)('$name', ({ userSql, page, sql }) => {
+    expect(composePageQuery(userSql, page)).toEqual({ ok: true, sql })
   })
 
   it('composes multi-statement strings mechanically — the engine rejects them at run time', () => {
@@ -76,66 +93,104 @@ describe('composePageQuery — web-side LIMIT/OFFSET wrap (the engine has no wir
     expect(composePageQuery('  ;\n ', { limit: 50, offset: 0 }).ok).toBe(false)
   })
 
-  it('rejects malformed page specs (defensive — specs are composer-owned)', () => {
-    expect(composePageQuery('SELECT 1', { limit: 0, offset: 0 }).ok).toBe(false)
-    expect(composePageQuery('SELECT 1', { limit: -1, offset: 0 }).ok).toBe(false)
-    expect(composePageQuery('SELECT 1', { limit: 1.5, offset: 0 }).ok).toBe(false)
-    expect(composePageQuery('SELECT 1', { limit: 50, offset: -1 }).ok).toBe(false)
-    expect(composePageQuery('SELECT 1', { limit: 50, offset: Number.NaN }).ok).toBe(false)
-  })
+  const malformedRows: readonly {
+    readonly name: string
+    readonly page: SqlPageSpec
+    readonly reason: string
+  }[] = [
+    {
+      name: 'limit 0',
+      page: { limit: 0, offset: 0 },
+      reason: 'page size must be a positive integer (got 0)',
+    },
+    {
+      name: 'limit -1',
+      page: { limit: -1, offset: 0 },
+      reason: 'page size must be a positive integer (got -1)',
+    },
+    {
+      name: 'limit 1.5',
+      page: { limit: 1.5, offset: 0 },
+      reason: 'page size must be a positive integer (got 1.5)',
+    },
+    {
+      name: 'offset -1',
+      page: { limit: 50, offset: -1 },
+      reason: 'page offset must be a non-negative integer (got -1)',
+    },
+    {
+      name: 'offset NaN',
+      page: { limit: 50, offset: Number.NaN },
+      reason: 'page offset must be a non-negative integer (got NaN)',
+    },
+  ]
+
+  it.each(malformedRows)(
+    'rejects a malformed page spec ($name) with the exact reason the pane shows',
+    ({ page, reason }) => {
+      // Defensive: specs are composer-owned, but the pane renders the reason
+      // verbatim, so the exact wording is part of the contract.
+      expect(composePageQuery('SELECT 1', page)).toEqual({ ok: false, reason })
+    },
+  )
 })
 
 describe('summarizePage — paging math', () => {
-  it('first full page: no previous, not final', () => {
-    expect(summarizePage(0, 50, 50)).toEqual({
-      hasPrev: false,
-      isEmpty: false,
-      isFinalPage: false,
-      label: 'rows 1–50',
-    })
-  })
+  const rows: readonly {
+    readonly offset: number
+    readonly pageSize: number
+    readonly rowsInPage: number
+    readonly expected: PageSummary
+  }[] = [
+    {
+      offset: 0,
+      pageSize: 50,
+      rowsInPage: 50,
+      expected: { hasPrev: false, isEmpty: false, isFinalPage: false, label: 'rows 1–50' },
+    },
+    {
+      offset: 50,
+      pageSize: 50,
+      rowsInPage: 50,
+      expected: { hasPrev: true, isEmpty: false, isFinalPage: false, label: 'rows 51–100' },
+    },
+    {
+      // Fewer rows than the page size marks the final page (exhausted result set).
+      offset: 50,
+      pageSize: 50,
+      rowsInPage: 10,
+      expected: { hasPrev: true, isEmpty: false, isFinalPage: true, label: 'rows 51–60' },
+    },
+    {
+      // An empty page (e.g. one step past a page-aligned end) is the final page.
+      offset: 1000,
+      pageSize: 50,
+      rowsInPage: 0,
+      expected: { hasPrev: true, isEmpty: true, isFinalPage: true, label: 'no rows' },
+    },
+    {
+      // A non-50 page size: "full page" must mean full for THIS page size, and
+      // "has previous" must be `offset > 0`, not a page-size comparison.
+      offset: 10,
+      pageSize: 25,
+      rowsInPage: 25,
+      expected: { hasPrev: true, isEmpty: false, isFinalPage: false, label: 'rows 11–35' },
+    },
+    {
+      // A short page at a nonzero offset that is smaller than the page size.
+      offset: 25,
+      pageSize: 25,
+      rowsInPage: 3,
+      expected: { hasPrev: true, isEmpty: false, isFinalPage: true, label: 'rows 26–28' },
+    },
+  ]
 
-  it('a later full page: has previous', () => {
-    expect(summarizePage(50, 50, 50)).toEqual({
-      hasPrev: true,
-      isEmpty: false,
-      isFinalPage: false,
-      label: 'rows 51–100',
-    })
-  })
-
-  it('fewer rows than the page size marks the final page (exhausted result set)', () => {
-    expect(summarizePage(50, 50, 10)).toEqual({
-      hasPrev: true,
-      isEmpty: false,
-      isFinalPage: true,
-      label: 'rows 51–60',
-    })
-  })
-
-  it('an empty page (e.g. one step past a page-aligned end) is the final page with no rows', () => {
-    expect(summarizePage(1000, 50, 0)).toEqual({
-      hasPrev: true,
-      isEmpty: true,
-      isFinalPage: true,
-      label: 'no rows',
-    })
-  })
-})
-
-describe('viewNameForTableId — the engine export the SQL pane addresses views with', () => {
-  it('derives the assay_tN view names the pane and the sql-editor e2e pin', () => {
-    // Re-pointed pin (m3-0): SqlPanel consumes the engine export directly,
-    // and this suite imports the same `viewNameForTableId` symbol from
-    // `@assay/engine-duckdb`, so the web-used symbol IS the engine export —
-    // there is no local mirror left to drift. What stays pinned is the
-    // derivation itself: raw SQL must address the engine's `assay_tN` views
-    // (the sql-editor e2e asserts that name verbatim); if the engine ever
-    // renames its views, this fails loudly — the app must never silently
-    // rewrite user SQL instead.
-    expect(viewNameForTableId('t1')).toBe('assay_t1')
-    expect(viewNameForTableId('t42')).toBe('assay_t42')
-  })
+  it.each(rows)(
+    'summarizePage($offset, $pageSize, $rowsInPage) → $expected.label',
+    ({ offset, pageSize, rowsInPage, expected }) => {
+      expect(summarizePage(offset, pageSize, rowsInPage)).toEqual(expected)
+    },
+  )
 })
 
 describe('resultColumnNames — positional, total header names from the Arrow schema', () => {
@@ -148,14 +203,23 @@ describe('resultColumnNames — positional, total header names from the Arrow sc
     }
   }
 
-  it('uses the schema field names in order', () => {
-    expect(resultColumnNames(fakeBatch(2, ['id', 'label']))).toEqual(['id', 'label'])
-  })
+  const rows: readonly {
+    readonly numCols: number
+    readonly fields: readonly string[]
+    readonly expected: readonly string[]
+  }[] = [
+    { numCols: 2, fields: ['id', 'label'], expected: ['id', 'label'] },
+    // Empty and missing field names fall back to positional names (never throws).
+    { numCols: 3, fields: ['id', ''], expected: ['id', 'column_2', 'column_3'] },
+    { numCols: 1, fields: [], expected: ['column_1'] },
+  ]
 
-  it('falls back to positional names for empty/missing fields (never throws)', () => {
-    expect(resultColumnNames(fakeBatch(3, ['id', '']))).toEqual(['id', 'column_2', 'column_3'])
-    expect(resultColumnNames(fakeBatch(1, []))).toEqual(['column_1'])
-  })
+  it.each(rows)(
+    'names $numCols column(s) from the schema fields $fields',
+    ({ numCols, fields, expected }) => {
+      expect(resultColumnNames(fakeBatch(numCols, fields))).toEqual(expected)
+    },
+  )
 })
 
 describe('SQL_PAGE_SIZE', () => {
@@ -198,6 +262,10 @@ const arrow = {
     scale,
   }),
   fixedSizeBinary: (stride: number): ArrowTypeLike => ({ typeId: 15, stride }),
+  fixedSizeList: (element: ArrowTypeLike): ArrowTypeLike => ({
+    typeId: 16,
+    children: [{ name: 'item', type: element }],
+  }),
   struct: (children: readonly ArrowFieldLike[]): ArrowTypeLike => ({ typeId: 13, children }),
   list: (element: ArrowTypeLike): ArrowTypeLike => ({
     typeId: 12,
@@ -223,43 +291,122 @@ const arrow = {
 }
 
 describe('resultColumnTypes — measured Arrow→DuckDB crosswalk (R-5)', () => {
-  it('maps the temporal families to the labels the scalar contract classifies', () => {
-    const batch = batchOf([
-      { name: 'd', type: arrow.date() },
-      { name: 'ts', type: arrow.timestamp(2) },
-      { name: 'ts_s', type: arrow.timestamp(0) },
-      { name: 'ts_ms', type: arrow.timestamp(1) },
-      { name: 'ts_ns', type: arrow.timestamp(3) },
-      { name: 'tz', type: arrow.timestamp(2, 'UTC') },
-      { name: 'tm', type: arrow.time() },
-    ])
-    expect(resultColumnTypes(batch)).toEqual([
-      parseDuckDbType('DATE'),
-      parseDuckDbType('TIMESTAMP'),
-      parseDuckDbType('TIMESTAMP_S'),
-      parseDuckDbType('TIMESTAMP_MS'),
-      parseDuckDbType('TIMESTAMP_NS'),
-      parseDuckDbType('TIMESTAMP WITH TIME ZONE'),
-      parseDuckDbType('TIME'),
-    ])
-  })
-
-  it('maps decimal / HUGEINT / UHUGEINT payload shapes without guessing', () => {
-    const batch = batchOf([
-      { name: 'dec', type: arrow.decimal(10, 2) },
+  const rows: readonly {
+    readonly name: string
+    readonly type: ArrowTypeLike
+    readonly expected: DuckDbType | null
+  }[] = [
+    { name: 'date → DATE', type: arrow.date(), expected: parseDuckDbType('DATE') },
+    {
+      name: 'timestamp(µs) → TIMESTAMP',
+      type: arrow.timestamp(2),
+      expected: parseDuckDbType('TIMESTAMP'),
+    },
+    {
+      name: 'timestamp(s) → TIMESTAMP_S',
+      type: arrow.timestamp(0),
+      expected: parseDuckDbType('TIMESTAMP_S'),
+    },
+    {
+      name: 'timestamp(ms) → TIMESTAMP_MS',
+      type: arrow.timestamp(1),
+      expected: parseDuckDbType('TIMESTAMP_MS'),
+    },
+    {
+      name: 'timestamp(ns) → TIMESTAMP_NS',
+      type: arrow.timestamp(3),
+      expected: parseDuckDbType('TIMESTAMP_NS'),
+    },
+    {
+      name: 'timestamp(µs, UTC) → TIMESTAMP WITH TIME ZONE',
+      type: arrow.timestamp(2, 'UTC'),
+      expected: parseDuckDbType('TIMESTAMP WITH TIME ZONE'),
+    },
+    {
+      // An empty Arrow `timezone` means "no timezone" (not "zoned at UTC"):
+      // dropping the `!== ''` half of `timestampLabel`'s check would label an
+      // unzoned timestamp WITH TIME ZONE and render a bogus UTC instant.
+      name: "timestamp(µs, timezone '') → TIMESTAMP (empty timezone is unzoned)",
+      type: arrow.timestamp(2, ''),
+      expected: parseDuckDbType('TIMESTAMP'),
+    },
+    { name: 'time(µs) → TIME', type: arrow.time(2), expected: parseDuckDbType('TIME') },
+    {
+      name: 'decimal(10,2) → DECIMAL(10,2)',
+      type: arrow.decimal(10, 2),
+      expected: parseDuckDbType('DECIMAL(10,2)'),
+    },
+    {
       // HUGEINT arrives as Decimal[38e0].
-      { name: 'huge', type: arrow.decimal(38, 0) },
+      name: 'decimal(38,0) → DECIMAL(38,0) (HUGEINT)',
+      type: arrow.decimal(38, 0),
+      expected: parseDuckDbType('DECIMAL(38,0)'),
+    },
+    {
+      // Not a shape DuckDB can produce: emitting `DECIMAL(10.5,2)` would hand
+      // the parser a fabricated precision rendered as if measured.
+      name: 'decimal(10.5,2) → null (fractional precision is not a DuckDB type)',
+      type: arrow.decimal(10.5, 2),
+      expected: null,
+    },
+    {
+      // Same guard, the zero end: DuckDB's precision floor is 1.
+      name: 'decimal(0,0) → null (precision below DuckDB’s bound)',
+      type: arrow.decimal(0, 0),
+      expected: null,
+    },
+    {
+      // FixedSizeList is `listLabel`'s other arm: the label is the element's.
+      name: 'fixedSizeList(timestamp(µs)) → TIMESTAMP[]',
+      type: arrow.fixedSizeList(arrow.timestamp(2)),
+      expected: parseDuckDbType('TIMESTAMP[]'),
+    },
+    {
       // UHUGEINT arrives as FixedSizeBinary(16).
-      { name: 'uhuge', type: arrow.fixedSizeBinary(16) },
+      name: 'fixedSizeBinary(16) → UHUGEINT',
+      type: arrow.fixedSizeBinary(16),
+      expected: parseDuckDbType('UHUGEINT'),
+    },
+    {
       // A different fixed size is not UHUGEINT: unmapped, so raw.
-      { name: 'bytes', type: arrow.fixedSizeBinary(8) },
-    ])
-    expect(resultColumnTypes(batch)).toEqual([
-      parseDuckDbType('DECIMAL(10,2)'),
-      parseDuckDbType('DECIMAL(38,0)'),
-      parseDuckDbType('UHUGEINT'),
-      null,
-    ])
+      name: 'fixedSizeBinary(8) → null (not UHUGEINT)',
+      type: arrow.fixedSizeBinary(8),
+      expected: null,
+    },
+    {
+      // The probe measured µs UTC only, and `timestamp(µs, UTC)` above is that
+      // row: a zoned timestamp in any other unit is unmapped rather than
+      // guessed (review finding 2026-11-29), because the scalar renderer would
+      // otherwise show a plausible but wrong instant.
+      name: 'timestamp(s, UTC) → null (zoned but never measured ⇒ unmapped rather than guessed)',
+      type: arrow.timestamp(0, 'UTC'),
+      expected: null,
+    },
+    {
+      name: 'timestamp(ns, UTC) → null (zoned but never measured ⇒ unmapped rather than guessed)',
+      type: arrow.timestamp(3, 'UTC'),
+      expected: null,
+    },
+  ]
+
+  it.each(rows)(
+    'Arrow type → DuckDB label, or null when the shape was never measured: $name',
+    ({ type, expected }) => {
+      expect(resultColumnTypes(batchOf([{ name: 'c', type }]))[0]).toEqual(expected)
+    },
+  )
+
+  it('stops recursing past MAX_ARROW_TYPE_DEPTH instead of overflowing', () => {
+    // The mapping is TOTAL: `duckDbLabelForArrowType` gives up beyond
+    // MAX_ARROW_TYPE_DEPTH (8) rather than unwinding an arbitrarily deep type
+    // tree. Built by folding `list` so the 12 levels are not hand-written;
+    // deleting the `depth > MAX_ARROW_TYPE_DEPTH` disjunct makes this label
+    // come back as a 12-deep `TIMESTAMP[]…[]` instead of null.
+    const tooDeep = Array.from({ length: 12 }).reduce<ArrowTypeLike>(
+      (element) => arrow.list(element),
+      arrow.timestamp(2),
+    )
+    expect(resultColumnTypes(batchOf([{ name: 'deep', type: tooDeep }]))).toEqual([null])
   })
 
   it('never invents a MAP key type: an unmapped key makes the whole map raw', () => {
@@ -281,21 +428,6 @@ describe('resultColumnTypes — measured Arrow→DuckDB crosswalk (R-5)', () => 
     const [guessed, known] = resultColumnTypes(batch)
     expect(guessed, 'an unmapped key must not be invented').toBeNull()
     expect(known).not.toBeNull()
-  })
-
-  it('leaves a zoned timestamp unmapped unless it is the measured microsecond shape', () => {
-    // The probe measured µs UTC only. Any other zoned unit is unmapped rather
-    // than labelled from a unit we never observed (review finding 2026-11-29).
-    const batch = batchOf([
-      { name: 'tz_us', type: arrow.timestamp(2, 'UTC') },
-      { name: 'tz_s', type: arrow.timestamp(0, 'UTC') },
-      { name: 'tz_ns', type: arrow.timestamp(3, 'UTC') },
-    ])
-    expect(resultColumnTypes(batch)).toEqual([
-      parseDuckDbType('TIMESTAMP WITH TIME ZONE'),
-      null,
-      null,
-    ])
   })
 
   it('refuses a decimal label outside DuckDB bounds instead of emitting it', () => {
@@ -416,44 +548,42 @@ describe('resultColumnTypes — measured Arrow→DuckDB crosswalk (R-5)', () => 
     expect(resultColumnTypes(batchOf([{ name: 's', type: hostileType }]))).toEqual([null])
   })
 
-  it('types a computed expression, an alias and an unnamed function result identically to a base column', () => {
-    // Probe record §3: these are indistinguishable at the schema level, so the
-    // field type alone drives the render — no name/positional guessing.
-    const batch = batchOf([
-      { name: 't', type: arrow.timestamp(2) },
-      { name: 'renamed', type: arrow.timestamp(2) },
-      { name: 'shifted', type: arrow.timestamp(2) },
-      { name: "date_trunc('day', t)", type: arrow.date() },
-    ])
-    const types = resultColumnTypes(batch)
-    const values = [1709214312123.456, 1709214312123.456, 1709214312123.456, 1709164800000]
+  it('the field type decides, never the column name', () => {
+    // Probe record §3: a computed expression, an alias and an unnamed function
+    // result are indistinguishable at the schema level, so the field type alone
+    // drives the render — no name/positional guessing.
     expect(
-      values.map((value, index) => formatCell(value, undefined, types[index] ?? null)),
+      resultColumnTypes(
+        batchOf([
+          { name: 't', type: arrow.timestamp(2) },
+          { name: 'renamed', type: arrow.timestamp(2) },
+          { name: 'shifted', type: arrow.timestamp(2) },
+          { name: "date_trunc('day', t)", type: arrow.date() },
+          // The negative: a name that LOOKS temporal never supplies a type —
+          // dropping the declared type is the only effect a name can have.
+          { name: 'created_at', type: arrow.utf8() },
+        ]),
+      ),
     ).toEqual([
-      '2024-02-29T13:45:12.123456Z',
-      '2024-02-29T13:45:12.123456Z',
-      '2024-02-29T13:45:12.123456Z',
-      '2024-02-29',
+      parseDuckDbType('TIMESTAMP'),
+      parseDuckDbType('TIMESTAMP'),
+      parseDuckDbType('TIMESTAMP'),
+      parseDuckDbType('DATE'),
+      null,
     ])
-  })
-
-  it('keeps TIMESTAMP_NS raw and an untyped result raw (the honest limits)', () => {
+    // The honest limits: a TIMESTAMP_NS field is labelled (so its precision is
+    // never claimed) and an untyped field has no declared type — and the pair
+    // (declared type from `resultColumnTypes` → raw render) holds for both.
     const types = resultColumnTypes(
       batchOf([
         { name: 'ns', type: arrow.timestamp(3) },
         { name: 'unmapped', type: arrow.utf8() },
       ]),
     )
+    expect(types[0]).toEqual(parseDuckDbType('TIMESTAMP_NS'))
+    expect(types[1]).toBeNull()
     expect(formatCell(1709214312123.4568, undefined, types[0] ?? null)).toBe('1709214312123.4568')
     expect(formatCell(1709214312123.4568, undefined, types[1] ?? null)).toBe('1709214312123.4568')
-  })
-
-  it('parses once per field, not per cell: the same parsed object is reused by every cell', () => {
-    // `parseDuckDbType` memoizes by label (q-1), so two batches with equal field
-    // types yield the SAME parsed object — the pane can hold it for the page.
-    const first = resultColumnTypes(batchOf([{ name: 'ts', type: arrow.timestamp(2) }]))[0]
-    const second = resultColumnTypes(batchOf([{ name: 'shifted', type: arrow.timestamp(2) }]))[0]
-    expect(first).toBe(second)
   })
 })
 
@@ -475,6 +605,24 @@ describe('resultColumnTypes — measured Arrow→DuckDB crosswalk (R-5)', () => 
 // That narrowing is the only evidence a union value can be decoded from, so a
 // two-plus-member union stays raw: picking a member from the payload's shape
 // would be the guess §3.3/§5.4 forbid.
+
+/** One synthetic single-member union row: its member, payload and scalar rule. */
+interface UnionMemberRow {
+  readonly name: string
+  readonly member: ArrowFieldLike
+  readonly value: unknown
+  /** The scalar DuckDB type the member must render by — the parity target. */
+  readonly scalar: string
+  /** The union label the declared member produces (resolved for DISPLAY only). */
+  readonly unionLabel: string
+  /** A verbatim render this row pins, where the decode itself is the point. */
+  readonly rendersAs?: string
+  /** Text the nested preview must contain (a decoded leaf, quoted — §4.5 framing). */
+  readonly renderContains?: string
+  /** The scalar rule leaves this payload raw — its precision is never claimed. */
+  readonly raw?: true
+}
+
 describe('union member types — SYNTHETIC Arrow union shapes (R-5 §7.5)', () => {
   /** The member + display type of a one-field synthetic Arrow union result. */
   function syntheticUnion(members: readonly ArrowFieldLike[]): {
@@ -485,85 +633,107 @@ describe('union member types — SYNTHETIC Arrow union shapes (R-5 §7.5)', () =
     return { union: union ?? null, display: resultDisplayType(union ?? null) }
   }
 
-  it('synthetic: decodes a single-member union value by its member type, exactly like a scalar cell', () => {
-    // The measured engine shape: a DATE member narrowed to `UNION("a" DATE)`.
-    const { union, display } = syntheticUnion([{ name: 'a', type: arrow.date() }])
-    // The label stays the truthful union label — the member is resolved for
-    // DISPLAY only, so the union fact is never lost (§5.4's no-invention rule).
-    expect(union).toEqual(parseDuckDbType('UNION("a" DATE)'))
-    expect(unionMemberType(union)).toEqual(parseDuckDbType('DATE'))
-    expect(display).toEqual(parseDuckDbType('DATE'))
-    const value = 1709164800000 // the DATE payload the probe measured
-    expect(formatCell(value, undefined, display)).toBe('2024-02-29')
-    // Parity is with the scalar rule, not a second implementation.
-    expect(formatCell(value, undefined, display)).toBe(
-      formatCell(value, undefined, parseDuckDbType('DATE')),
-    )
-  })
+  const unscaledDecimal = new Uint8Array(16)
+  unscaledDecimal[0] = 125 // 125 unscaled ⇒ 1.25
 
-  it('synthetic: decodes every temporal member family at the delivered precision', () => {
-    const cases: readonly {
-      readonly member: ArrowFieldLike
-      readonly value: unknown
-      readonly scalar: string
-    }[] = [
-      {
-        member: { name: 'ts', type: arrow.timestamp(2) },
-        value: 1709214312123.456,
-        scalar: 'TIMESTAMP',
-      },
-      {
-        member: { name: 'ts_s', type: arrow.timestamp(0) },
-        value: 1709214312000,
-        scalar: 'TIMESTAMP_S',
-      },
-      {
-        member: { name: 'ts_ms', type: arrow.timestamp(1) },
-        value: 1709214312123,
-        scalar: 'TIMESTAMP_MS',
-      },
-      {
-        member: { name: 'tz', type: arrow.timestamp(2, 'UTC') },
-        value: 1709214312123.456,
-        scalar: 'TIMESTAMP WITH TIME ZONE',
-      },
-      { member: { name: 'tm', type: arrow.time() }, value: 49512123456n, scalar: 'TIME' },
-    ]
-    for (const { member, value, scalar } of cases) {
-      const { display } = syntheticUnion([member])
-      const expected = formatCell(value, undefined, parseDuckDbType(scalar))
-      expect(expected, `${scalar} must render its display text`).not.toBe(String(value))
-      expect(formatCell(value, undefined, display)).toBe(expected)
-    }
-  })
+  const memberRows: readonly UnionMemberRow[] = [
+    {
+      // The measured engine shape: a DATE member narrowed to `UNION("a" DATE)`.
+      name: 'DATE',
+      member: { name: 'a', type: arrow.date() },
+      value: 1709164800000, // the DATE payload the probe measured
+      scalar: 'DATE',
+      unionLabel: 'UNION("a" DATE)',
+      rendersAs: '2024-02-29',
+    },
+    {
+      name: 'TIMESTAMP at the delivered µs',
+      member: { name: 'ts', type: arrow.timestamp(2) },
+      value: 1709214312123.456,
+      scalar: 'TIMESTAMP',
+      unionLabel: 'UNION("ts" TIMESTAMP)',
+    },
+    {
+      name: 'TIMESTAMP_S',
+      member: { name: 'ts_s', type: arrow.timestamp(0) },
+      value: 1709214312000,
+      scalar: 'TIMESTAMP_S',
+      unionLabel: 'UNION("ts_s" TIMESTAMP_S)',
+    },
+    {
+      name: 'TIMESTAMP_MS',
+      member: { name: 'ts_ms', type: arrow.timestamp(1) },
+      value: 1709214312123,
+      scalar: 'TIMESTAMP_MS',
+      unionLabel: 'UNION("ts_ms" TIMESTAMP_MS)',
+    },
+    {
+      name: 'TIMESTAMP WITH TIME ZONE',
+      member: { name: 'tz', type: arrow.timestamp(2, 'UTC') },
+      value: 1709214312123.456,
+      scalar: 'TIMESTAMP WITH TIME ZONE',
+      unionLabel: 'UNION("tz" TIMESTAMP WITH TIME ZONE)',
+    },
+    {
+      name: 'TIME',
+      member: { name: 'tm', type: arrow.time() },
+      value: 49512123456n,
+      scalar: 'TIME',
+      unionLabel: 'UNION("tm" TIME)',
+    },
+    {
+      // DECIMAL(10,2) arrives as a 16-byte little-endian unscaled payload.
+      name: 'DECIMAL(10,2)',
+      member: { name: 'dec', type: arrow.decimal(10, 2) },
+      value: unscaledDecimal,
+      scalar: 'DECIMAL(10,2)',
+      unionLabel: 'UNION("dec" DECIMAL(10,2))',
+      rendersAs: '1.25',
+    },
+    {
+      // A STRUCT member keeps the member type as the column type, so its own
+      // child types decode inside the nested preview (§3.1 child ownership).
+      name: 'STRUCT("at" TIMESTAMP)',
+      member: { name: 's', type: arrow.struct([{ name: 'at', type: arrow.timestamp(2) }]) },
+      value: { at: 1709214312123.456 },
+      scalar: 'STRUCT("at" TIMESTAMP)',
+      unionLabel: 'UNION("s" STRUCT("at" TIMESTAMP))',
+      // The preview quotes a decoded string leaf (§4.5 framing).
+      renderContains: '"2024-02-29T13:45:12.123456Z"',
+    },
+    {
+      // A TIMESTAMP_NS member keeps the raw payload: its precision is never
+      // claimed by the union path either.
+      name: 'TIMESTAMP_NS (raw)',
+      member: { name: 'ns', type: arrow.timestamp(3) },
+      value: 1709214312123.4568,
+      scalar: 'TIMESTAMP_NS',
+      unionLabel: 'UNION("ns" TIMESTAMP_NS)',
+      raw: true,
+    },
+  ]
 
-  it('synthetic: decodes a decimal member (and a nested member) by the same scalar rules', () => {
-    // DECIMAL(10,2) arrives as a 16-byte little-endian unscaled payload.
-    const unscaled = new Uint8Array(16)
-    unscaled[0] = 125 // 125 unscaled ⇒ 1.25
-    const decimal = syntheticUnion([{ name: 'dec', type: arrow.decimal(10, 2) }])
-    expect(formatCell(unscaled, undefined, decimal.display)).toBe('1.25')
-    expect(formatCell(unscaled, undefined, decimal.display)).toBe(
-      formatCell(unscaled, undefined, parseDuckDbType('DECIMAL(10,2)')),
-    )
-    // A STRUCT member keeps the member type as the column type, so its own
-    // child types decode inside the nested preview (§3.1 child ownership).
-    const nested = syntheticUnion([
-      { name: 's', type: arrow.struct([{ name: 'at', type: arrow.timestamp(2) }]) },
-    ])
-    const cell = { at: 1709214312123.456 }
-    expect(formatCell(cell, undefined, nested.display)).toBe(
-      formatCell(cell, undefined, parseDuckDbType('STRUCT("at" TIMESTAMP)')),
-    )
-    // The preview quotes a decoded string leaf (§4.5 framing).
-    expect(formatCell(cell, undefined, nested.display)).toContain('"2024-02-29T13:45:12.123456Z"')
-  })
-
-  it('synthetic: keeps a TIMESTAMP_NS member raw — its precision is never claimed', () => {
-    const { display } = syntheticUnion([{ name: 'ns', type: arrow.timestamp(3) }])
-    expect(display).toEqual(parseDuckDbType('TIMESTAMP_NS'))
-    expect(formatCell(1709214312123.4568, undefined, display)).toBe('1709214312123.4568')
-  })
+  it.each(memberRows)(
+    'synthetic: a single-member union decodes by its declared member type, exactly like a scalar cell: $name',
+    (row) => {
+      const { union, display } = syntheticUnion([row.member])
+      const scalarType = parseDuckDbType(row.scalar)
+      const expected = formatCell(row.value, undefined, scalarType)
+      // The label stays the truthful union label — the member is resolved for
+      // DISPLAY only, so the union fact is never lost (§5.4's no-invention rule).
+      expect(union).toEqual(parseDuckDbType(row.unionLabel))
+      expect(unionMemberType(union)).toEqual(scalarType)
+      expect(display).toEqual(scalarType)
+      const rendered = formatCell(row.value, undefined, display)
+      // Parity is with the scalar rule, not a second implementation.
+      expect(rendered).toBe(expected)
+      if (row.raw === true) expect(expected).toBe(String(row.value))
+      else
+        expect(expected, `${row.scalar} must render its display text`).not.toBe(String(row.value))
+      if (row.rendersAs !== undefined) expect(rendered).toBe(row.rendersAs)
+      if (row.renderContains !== undefined) expect(rendered).toContain(row.renderContains)
+    },
+  )
 
   it('synthetic: a two-member union keeps the raw payload — no member is guessed', () => {
     // Both members are temporal, so guessing the WRONG one would render a
@@ -576,25 +746,39 @@ describe('union member types — SYNTHETIC Arrow union shapes (R-5 §7.5)', () =
     ])
     expect(union).toEqual(parseDuckDbType('UNION("a" TIMESTAMP, "b" TIMESTAMP_NS)'))
     expect(unionMemberType(union)).toBeNull()
-    // Undecided ⇒ the field's own (union) type is passed through unchanged, so
-    // the cell keeps the raw payload.
-    expect(display).toBe(union)
+    // Undecided ⇒ the field's own (union) type is the display type, so the cell
+    // keeps the raw payload.
+    expect(display).toEqual(union)
     const raw = formatCell(1709214312123.4568, undefined, display)
     expect(raw).toBe('1709214312123.4568')
     expect(raw).not.toContain('2024-02-29')
   })
 
-  it('synthetic: an undecidable member falls back to raw — a wrong member type is never rendered', () => {
-    // A DATE member that receives a non-DATE payload (a string, a fractional
-    // ms) is a contradiction: the scalar decoder refuses it, so the raw
-    // payload stands rather than a plausible fabricated day.
-    const { display } = syntheticUnion([{ name: 'd', type: arrow.date() }])
-    expect(formatCell('not a date', undefined, display)).toBe('not a date')
-    expect(formatCell(1709164800000.5, undefined, display)).toBe('1709164800000.5')
+  it('synthetic: an undecidable member never yields a member type', () => {
     // A union whose member types are ALL unmapped never gets a label, so the
     // column has no declared type at all and stays raw (no invented member).
     expect(syntheticUnion([{ name: 'x', type: arrow.utf8() }]).union).toBeNull()
     expect(syntheticUnion([]).union).toBeNull()
+    // One level only: a member that is itself a union is equally untagged, so
+    // it stays undecided rather than resolved from an assumption.
+    const [nestedUnion] = resultColumnTypes(
+      batchOf([
+        {
+          name: 'nested',
+          type: arrow.union([
+            { name: 'inner', type: arrow.union([{ name: 'd', type: arrow.date() }]) },
+          ]),
+        },
+      ]),
+    )
+    // A real parsed union label (not a parse failure) whose member is withheld.
+    expect(nestedUnion?.kind).toBe('union')
+    expect(unionMemberType(nestedUnion)).toBeNull()
+    // A map's value decides whether the map is typed at all: a mapped key with
+    // an unmapped value must not produce a label (no guessed value type).
+    expect(
+      resultColumnTypes(batchOf([{ name: 'm', type: arrow.map(arrow.date(), arrow.utf8()) }])),
+    ).toEqual([null])
   })
 
   it('synthetic: leaves every non-union result type exactly as declared', () => {

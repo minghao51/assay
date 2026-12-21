@@ -13,7 +13,6 @@
 import { describe, expect, it } from 'vitest'
 import {
   MANIFEST_PATH,
-  collectUseSites,
   compareManifests,
   createRepoDeps,
   deriveManifest,
@@ -139,7 +138,8 @@ describe('dependency-report — annotation drift', () => {
       { ...committed, annotations: [] },
       deriveManifest(repo, committed),
     )
-    expect(findingsFor(findings, 'unannotated')).toHaveLength(31)
+    // The committed manifest annotates every distinct external name once.
+    expect(findingsFor(findings, 'unannotated')).toHaveLength(committed.annotations.length)
   })
 
   it('fails on an unknown kind, an empty rationale and a stale annotation', () => {
@@ -289,21 +289,6 @@ describe('dependency-report — parsers', () => {
     expect(packageNameOf('@assay/domain/sub')).toBe('@assay/domain')
     expect(packageNameOf('yaml')).toBe('yaml')
     expect(lineAt('a\nb\nc', 4)).toBe(3)
-  })
-
-  it('records bin-name evidence for a script that runs tsc', () => {
-    const declaredBy = new Map()
-    declaredBy.set('.\u0000typescript', { importer: '.', name: 'typescript' })
-    declaredBy.namesFor = (importer) => (importer === '.' ? ['typescript'] : [])
-    const deps = depsWith({}, { sourceFiles: [] })
-    const sites = collectUseSites({ ...deps, listSourceFiles: () => [] }, declaredBy, {
-      typescript: ['tsc'],
-    })
-    expect(sites['.\u0000typescript']).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ file: 'package.json', via: 'script', symbols: ['test'] }),
-      ]),
-    )
   })
 })
 

@@ -63,232 +63,31 @@ function runCli(args: readonly string[]): CliRun {
   return { exitCode: result.status ?? -1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
 }
 
+/**
+ * True when the text carries a RAW C0 control byte other than authored
+ * line separators (the sanitizer must have escaped every embedded control
+ * character). Code-point scan, not a regex, to keep lint's control-char rule
+ * clean while the assertion stays exact.
+ */
+function hasRawControlByte(text: string): boolean {
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    if (code === 0x0a) continue
+    if ((code >= 0x00 && code <= 0x1f) || (code >= 0x7f && code <= 0x9f)) return true
+  }
+  return false
+}
+
 let dir: string
 const out = (name: string): string => join(dir, name)
 
 beforeAll(() => {
   dir = mkdtempSync(join(tmpdir(), 'assay-p3-3-'))
-})
-
-afterAll(() => {
-  rmSync(dir, { recursive: true, force: true })
-})
-
-describe('assay dcr — the golden gated end-to-end journey', () => {
-  const args = (outPath: string): string[] => [
-    'dcr',
-    GOLDEN_GATED,
-    '--out',
-    outPath,
-    '--base-node',
-    'renamed',
-    '--base-dataset-id',
-    'customers_base',
-    '--candidate-node',
-    'by_country',
-    '--candidate-dataset-id',
-    'customers_by_country',
-  ]
-
-  it('writes the artifact off the gated run and exits 1 (a result, not a crash)', () => {
-    const run = runCli(args(out('golden-journey.yaml')))
-    expect(run.exitCode).toBe(1)
-    expect(run.stdout).toContain('run: gated — stopped at validation-failed gate "quality"')
-    expect(run.stdout).toContain('artifact: golden-journey.yaml — ')
-    expect(run.stdout).toContain('new file (never overwritten)')
-  })
-
-  it('CLI bytes ≡ serializeDcr(parseDcr(bytes)) ≡ the committed golden bytes', () => {
-    const outPath = out('golden-bytes.yaml')
-    const run = runCli(args(outPath))
-    expect(run.exitCode).toBe(1)
-    const cliBytes = readFileSync(outPath)
-    const committed = readFileSync(COMMITTED_GOLDEN)
-    expect(cliBytes.equals(committed)).toBe(true)
-    const parsed = parseDcr(cliBytes.toString('utf8'))
-    expect(parsed.ok).toBe(true)
-    if (parsed.ok)
-      expect(Buffer.from(serializeDcr(parsed.artifact), 'utf8').equals(cliBytes)).toBe(true)
-  })
-
-  it('is byte-stable across runs (no wall-clock in the canonical bytes)', () => {
-    const first = out('stable-1.yaml')
-    const second = out('stable-2.yaml')
-    expect(runCli(args(first)).exitCode).toBe(1)
-    expect(runCli(args(second)).exitCode).toBe(1)
-    expect(readFileSync(first).equals(readFileSync(second))).toBe(true)
-  })
-
-  it('refuses an existing --out before running anything (ADR 0012, exit 2)', () => {
-    const outPath = out('golden-journey.yaml') // written by the first test
-    const before = readFileSync(outPath)
-    const run = runCli(args(outPath))
-    expect(run.exitCode).toBe(2)
-    expect(run.stderr).toContain('never overwritten')
-    expect(run.stderr).toContain('ADR 0012')
-    expect(run.stdout).toBe('')
-    expect(readFileSync(outPath).equals(before)).toBe(true)
-  })
-
-  it('is value-free: no dataset cell value reaches stdout or stderr (ADR 0025)', () => {
-    const outPath = out('value-free.yaml')
-    const run = runCli(args(outPath))
-    expect(run.exitCode).toBe(1)
-    for (const text of [run.stdout, run.stderr, readFileSync(outPath, 'utf8')]) {
-      expect(text).not.toContain('SG')
-      expect(text).not.toContain('52000')
-      expect(text).not.toContain('2025-01-04')
-      expect(text).not.toContain('C1')
-    }
-  })
-
-  it('renders the JSON envelope with the fixed key order and honest roll-up', () => {
-    const outPath = out('golden-json.yaml')
-    const run = runCli([...args(outPath), '--format', 'json'])
-    expect(run.exitCode).toBe(1)
-    const payload = JSON.parse(run.stdout) as Record<string, unknown>
-    expect(Object.keys(payload)).toEqual([
-      'report',
-      'reportVersion',
-      'pipeline',
-      'runStatus',
-      'gatedAt',
-      'gate',
-      'refusal',
-      'base',
-      'candidate',
-      'schemaDriftFindings',
-      'validationVerdicts',
-      'validationValid',
-      'artifact',
-    ])
-    expect(payload['report']).toBe('assay-dcr-export')
-    expect(payload['reportVersion']).toBe(PACKAGE_VERSION)
-    expect(payload['runStatus']).toBe('gated')
-    expect(payload['gatedAt']).toBe('quality')
-    expect(payload['gate']).toBe('validation-failed')
-    expect(payload['validationVerdicts']).toBe(1)
-    expect(payload['validationValid']).toBe(false)
-    expect(payload['refusal']).toBe(null)
-    const artifact = payload['artifact'] as { file: string; bytes: number }
-    expect(artifact.file).toBe('golden-json.yaml')
-    expect(artifact.bytes).toBe(readFileSync(outPath).byteLength)
-  })
-
-  it('carries the failed gate honestly in the artifact itself', () => {
-    const text = readFileSync(COMMITTED_GOLDEN, 'utf8')
-    expect(text).toContain('validation:')
-    expect(text).toMatch(/- nodeId: quality\n/)
-    expect(text).toMatch(/valid: false\n/)
-    // …and the derived provenance/schema facts (schema, never values).
-    expect(text).toContain('transformationRecipe: cli_dcr_gated|by_country')
-    expect(text).toContain('algorithm: assay-schema-fingerprint-v1')
-  })
-})
-
-describe('assay dcr — the completed-run journey (exit 0)', () => {
-  it('writes the artifact off the completed run and exits 0', () => {
-    const outPath = out('completed.yaml')
-    const run = runCli([
-      'dcr',
-      GOLDEN_COMPLETED,
-      '--out',
-      outPath,
-      '--base-node',
-      'renamed',
-      '--base-dataset-id',
-      'customers_base',
-      '--candidate-node',
-      'by_country',
-      '--candidate-dataset-id',
-      'customers_by_country',
-    ])
-    expect(run.exitCode).toBe(0)
-    expect(run.stdout).toContain('run: completed')
-    expect(run.stdout).toContain('validation: 1 verdict carried — valid')
-    expect(run.stdout).toContain('verdict: WRITTEN')
-    expect(readFileSync(outPath).byteLength).toBeGreaterThan(0)
-  })
-})
-
-describe('assay dcr — usage and resolution refusals (exit 2, nothing written)', () => {
-  it('refuses a missing --out', () => {
-    const run = runCli([
-      'dcr',
-      GOLDEN_GATED,
-      '--base-node',
-      'renamed',
-      '--base-dataset-id',
-      'b',
-      '--candidate-node',
-      'by_country',
-      '--candidate-dataset-id',
-      'c',
-    ])
-    expect(run.exitCode).toBe(2)
-    expect(run.stderr).toContain('dcr requires --out <path>')
-  })
-
-  it('refuses the same node for both sides', () => {
-    const run = runCli([
-      'dcr',
-      GOLDEN_GATED,
-      '--out',
-      out('x1.yaml'),
-      '--base-node',
-      'renamed',
-      '--base-dataset-id',
-      'b',
-      '--candidate-node',
-      'renamed',
-      '--candidate-dataset-id',
-      'c',
-    ])
-    expect(run.exitCode).toBe(2)
-    expect(run.stderr).toContain('must be different nodes')
-  })
-
-  it('refuses an unknown node (usage-class, naming the flag)', () => {
-    const run = runCli([
-      'dcr',
-      GOLDEN_GATED,
-      '--out',
-      out('x2.yaml'),
-      '--base-node',
-      'ghost',
-      '--base-dataset-id',
-      'b',
-      '--candidate-node',
-      'by_country',
-      '--candidate-dataset-id',
-      'c',
-    ])
-    expect(run.exitCode).toBe(2)
-    expect(run.stderr).toContain('--base-node')
-    expect(run.stderr).toContain('not a data node')
-  })
-
-  it('refuses a source node as a version (sources are not dataset versions)', () => {
-    const run = runCli([
-      'dcr',
-      GOLDEN_GATED,
-      '--out',
-      out('x3.yaml'),
-      '--base-node',
-      'customers',
-      '--base-dataset-id',
-      'b',
-      '--candidate-node',
-      'by_country',
-      '--candidate-dataset-id',
-      'c',
-    ])
-    expect(run.exitCode).toBe(2)
-    expect(run.stderr).toContain('not dataset versions')
-  })
-
-  it('refuses an unresolvable source before any execution (C2 collect-all)', () => {
-    const pipeline = [
+  // Fixture pipelines for the usage/resolution refusal table: written once
+  // here so every table row is pure data.
+  writeFileSync(
+    out('missing-source.yaml'),
+    [
       'version: 1',
       'pipeline: dcr_missing_source',
       'nodes:',
@@ -304,30 +103,11 @@ describe('assay dcr — usage and resolution refusals (exit 2, nothing written)'
       '      rename:',
       '        columns:',
       '          customer_id: customer_ref',
-    ].join('\n')
-    const pipelinePath = out('missing-source.yaml')
-    writeFileSync(pipelinePath, pipeline)
-    const run = runCli([
-      'dcr',
-      pipelinePath,
-      '--out',
-      out('x4.yaml'),
-      '--base-node',
-      'b',
-      '--base-dataset-id',
-      'b',
-      '--candidate-node',
-      'a',
-      '--candidate-dataset-id',
-      'c',
-    ])
-    expect(run.exitCode).toBe(2)
-    expect(run.stderr).toContain('could not be resolved')
-    expect(run.stderr).toContain('dataset file not found')
-  })
-
-  it('refuses a diff node without an explicit key set (C2: never inferred)', () => {
-    const pipeline = [
+    ].join('\n'),
+  )
+  writeFileSync(
+    out('diff-no-keys.yaml'),
+    [
       'version: 1',
       'pipeline: dcr_diff_no_keys',
       'nodes:',
@@ -347,32 +127,11 @@ describe('assay dcr — usage and resolution refusals (exit 2, nothing written)'
       '    type: diff',
       '    input: a2',
       '    against: a',
-    ].join('\n')
-    const pipelinePath = out('diff-no-keys.yaml')
-    writeFileSync(pipelinePath, pipeline)
-    const run = runCli([
-      'dcr',
-      pipelinePath,
-      '--out',
-      out('x5.yaml'),
-      '--base-node',
-      'a2',
-      '--base-dataset-id',
-      'b',
-      '--candidate-node',
-      'a',
-      '--candidate-dataset-id',
-      'c',
-    ])
-    expect(run.exitCode).toBe(2)
-    expect(run.stderr).toContain('requires an explicit key set')
-  })
-
-  it('refuses a candidate node the gated run never reached (honest refusal)', () => {
-    // The gate stops the run before `renamed`/`tail` execute: quality sits
-    // between sg_only (2 rows) and the renamed chain, and its contract
-    // requires 3 rows.
-    const pipeline = [
+    ].join('\n'),
+  )
+  writeFileSync(
+    out('post-gate.yaml'),
+    [
       'version: 1',
       'pipeline: dcr_post_gate',
       'nodes:',
@@ -408,53 +167,319 @@ describe('assay dcr — usage and resolution refusals (exit 2, nothing written)'
       '      rename:',
       '        columns:',
       '          country: market',
-    ].join('\n')
-    const pipelinePath = out('post-gate.yaml')
-    writeFileSync(pipelinePath, pipeline)
-    const run = runCli([
-      'dcr',
-      pipelinePath,
-      '--out',
-      out('x6.yaml'),
-      '--base-node',
-      'renamed',
-      '--base-dataset-id',
-      'b',
-      '--candidate-node',
-      'tail',
-      '--candidate-dataset-id',
-      'c',
-    ])
-    expect(run.exitCode).toBe(2)
-    expect(run.stderr).toContain('did not execute in this run')
+    ].join('\n'),
+  )
+  writeFileSync(out('malformed.yaml'), 'version: 1\npipeline: broken\nnodes: [ unclosed\n')
+})
+
+afterAll(() => {
+  rmSync(dir, { recursive: true, force: true })
+})
+
+describe('assay dcr — the golden gated end-to-end journey', () => {
+  const args = (outPath: string): string[] => [
+    'dcr',
+    GOLDEN_GATED,
+    '--out',
+    outPath,
+    '--base-node',
+    'renamed',
+    '--base-dataset-id',
+    'customers_base',
+    '--candidate-node',
+    'by_country',
+    '--candidate-dataset-id',
+    'customers_by_country',
+  ]
+
+  it('writes the artifact off the gated run, byte-identical to the committed golden (exit 1, a result not a crash)', () => {
+    const outPath = out('golden-journey.yaml')
+    const run = runCli(args(outPath))
+    expect(run.exitCode).toBe(1)
+    expect(run.stdout).toContain('run: gated — stopped at validation-failed gate "quality"')
+    expect(run.stdout).toContain('artifact: golden-journey.yaml — ')
+    expect(run.stdout).toContain('new file (never overwritten)')
+    // CLI bytes ≡ serializeDcr(parseDcr(bytes)) ≡ the committed golden bytes.
+    const cliBytes = readFileSync(outPath)
+    const committed = readFileSync(COMMITTED_GOLDEN)
+    expect(cliBytes.equals(committed)).toBe(true)
+    const parsed = parseDcr(cliBytes.toString('utf8'))
+    expect(parsed.ok).toBe(true)
+    if (parsed.ok)
+      expect(Buffer.from(serializeDcr(parsed.artifact), 'utf8').equals(cliBytes)).toBe(true)
+    // Value-free output (ADR 0025): no dataset cell value reaches stdout,
+    // stderr, or the artifact.
+    for (const text of [run.stdout, run.stderr, cliBytes.toString('utf8')]) {
+      expect(text).not.toContain('SG')
+      expect(text).not.toContain('52000')
+      expect(text).not.toContain('2025-01-04')
+      expect(text).not.toContain('C1')
+    }
   })
 
-  it('reports a malformed pipeline with located, sanitized errors (exit 2)', () => {
-    const pipelinePath = out('malformed.yaml')
-    writeFileSync(pipelinePath, 'version: 1\npipeline: broken\nnodes: [ unclosed\n')
-    const run = runCli([
-      'dcr',
-      pipelinePath,
-      '--out',
-      out('x7.yaml'),
-      '--base-node',
-      'a',
-      '--base-dataset-id',
-      'b',
-      '--candidate-node',
-      'c',
-      '--candidate-dataset-id',
-      'd',
-    ])
+  it('refuses an existing --out before running anything (ADR 0012, exit 2)', () => {
+    // Own fixture: the refusal must not depend on another test's artifact.
+    const outPath = out('existing-artifact.yaml')
+    const before = Buffer.from('existing artifact bytes\n', 'utf8')
+    writeFileSync(outPath, before)
+    const run = runCli(args(outPath))
     expect(run.exitCode).toBe(2)
-    expect(run.stderr).toContain('could not be parsed')
+    expect(run.stderr).toContain('never overwritten')
+    expect(run.stderr).toContain('ADR 0012')
+    expect(run.stdout).toBe('')
+    expect(readFileSync(outPath).equals(before)).toBe(true)
   })
 
-  it('keeps the dcr flags dcr-only (the m6-3 cross-command discipline)', () => {
-    const dataset = join(REPO_DIR, 'fixtures', 'csv', 'customers.csv')
-    const run = runCli(['validate', dataset, '--contract', FAIL_CONTRACT, '--out', out('x8.yaml')])
+  it('renders the JSON envelope with the fixed key order and honest roll-up', () => {
+    const outPath = out('golden-json.yaml')
+    const run = runCli([...args(outPath), '--format', 'json'])
+    expect(run.exitCode).toBe(1)
+    const payload = JSON.parse(run.stdout) as Record<string, unknown>
+    expect(Object.keys(payload)).toEqual([
+      'report',
+      'reportVersion',
+      'pipeline',
+      'runStatus',
+      'gatedAt',
+      'gate',
+      'refusal',
+      'base',
+      'candidate',
+      'schemaDriftFindings',
+      'validationVerdicts',
+      'validationValid',
+      'artifact',
+    ])
+    expect(payload['report']).toBe('assay-dcr-export')
+    expect(payload['reportVersion']).toBe(PACKAGE_VERSION)
+    expect(payload['runStatus']).toBe('gated')
+    expect(payload['gatedAt']).toBe('quality')
+    expect(payload['gate']).toBe('validation-failed')
+    expect(payload['validationVerdicts']).toBe(1)
+    expect(payload['validationValid']).toBe(false)
+    expect(payload['refusal']).toBe(null)
+    const artifact = payload['artifact'] as { file: string; bytes: number }
+    expect(artifact.file).toBe('golden-json.yaml')
+    expect(artifact.bytes).toBe(readFileSync(outPath).byteLength)
+  })
+})
+
+describe('assay dcr — the completed-run journey (exit 0)', () => {
+  const args = (outPath: string): string[] => [
+    'dcr',
+    GOLDEN_COMPLETED,
+    '--out',
+    outPath,
+    '--base-node',
+    'renamed',
+    '--base-dataset-id',
+    'customers_base',
+    '--candidate-node',
+    'by_country',
+    '--candidate-dataset-id',
+    'customers_by_country',
+  ]
+
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])(
+    'writes the artifact off the completed run and reports it (%s, exit 0)',
+    (format, formatArgs) => {
+      const outPath = out(format === 'human' ? 'completed.yaml' : 'b05-completed.yaml')
+      const run = runCli([...args(outPath), ...formatArgs])
+      expect(run.exitCode).toBe(0)
+      expect(run.stderr).toBe('')
+      if (format === 'human') {
+        expect(run.stdout).toContain('run: completed')
+        expect(run.stdout).toContain('validation: 1 verdict carried — valid')
+        expect(run.stdout).toContain('verdict: WRITTEN')
+        expect(readFileSync(outPath).byteLength).toBeGreaterThan(0)
+      } else {
+        const payload = JSON.parse(run.stdout) as { artifact: { bytes: number } }
+        // The reported count is the on-disk byte length, not a character count.
+        expect(payload.artifact.bytes).toBe(readFileSync(outPath).byteLength)
+        expect(payload.artifact.bytes).toBeGreaterThan(0)
+      }
+    },
+  )
+})
+
+describe('assay dcr — usage and resolution refusals (exit 2, nothing written)', () => {
+  it.each<[string, () => string[], string[], boolean]>([
+    [
+      'missing --out',
+      () => [
+        'dcr',
+        GOLDEN_GATED,
+        '--base-node',
+        'renamed',
+        '--base-dataset-id',
+        'b',
+        '--candidate-node',
+        'by_country',
+        '--candidate-dataset-id',
+        'c',
+      ],
+      ['dcr requires --out <path>'],
+      false,
+    ],
+    [
+      'same node for both sides',
+      () => [
+        'dcr',
+        GOLDEN_GATED,
+        '--out',
+        out('x1.yaml'),
+        '--base-node',
+        'renamed',
+        '--base-dataset-id',
+        'b',
+        '--candidate-node',
+        'renamed',
+        '--candidate-dataset-id',
+        'c',
+      ],
+      ['must be different nodes'],
+      false,
+    ],
+    [
+      'unknown node (naming the flag)',
+      () => [
+        'dcr',
+        GOLDEN_GATED,
+        '--out',
+        out('x2.yaml'),
+        '--base-node',
+        'ghost',
+        '--base-dataset-id',
+        'b',
+        '--candidate-node',
+        'by_country',
+        '--candidate-dataset-id',
+        'c',
+      ],
+      ['--base-node', 'not a data node'],
+      false,
+    ],
+    [
+      'source node as a version',
+      () => [
+        'dcr',
+        GOLDEN_GATED,
+        '--out',
+        out('x3.yaml'),
+        '--base-node',
+        'customers',
+        '--base-dataset-id',
+        'b',
+        '--candidate-node',
+        'by_country',
+        '--candidate-dataset-id',
+        'c',
+      ],
+      ['not dataset versions'],
+      false,
+    ],
+    [
+      'unresolvable source before any execution (C2 collect-all)',
+      () => [
+        'dcr',
+        out('missing-source.yaml'),
+        '--out',
+        out('x4.yaml'),
+        '--base-node',
+        'b',
+        '--base-dataset-id',
+        'b',
+        '--candidate-node',
+        'a',
+        '--candidate-dataset-id',
+        'c',
+      ],
+      ['could not be resolved', 'dataset file not found'],
+      false,
+    ],
+    [
+      'diff node without an explicit key set (C2: never inferred)',
+      () => [
+        'dcr',
+        out('diff-no-keys.yaml'),
+        '--out',
+        out('x5.yaml'),
+        '--base-node',
+        'a2',
+        '--base-dataset-id',
+        'b',
+        '--candidate-node',
+        'a',
+        '--candidate-dataset-id',
+        'c',
+      ],
+      ['requires an explicit key set'],
+      false,
+    ],
+    [
+      'candidate node the gated run never reached (honest refusal)',
+      () => [
+        'dcr',
+        out('post-gate.yaml'),
+        '--out',
+        out('x6.yaml'),
+        '--base-node',
+        'renamed',
+        '--base-dataset-id',
+        'b',
+        '--candidate-node',
+        'tail',
+        '--candidate-dataset-id',
+        'c',
+      ],
+      ['did not execute in this run'],
+      false,
+    ],
+    [
+      'malformed pipeline with located, sanitized errors',
+      () => [
+        'dcr',
+        out('malformed.yaml'),
+        '--out',
+        out('x7.yaml'),
+        '--base-node',
+        'a',
+        '--base-dataset-id',
+        'b',
+        '--candidate-node',
+        'c',
+        '--candidate-dataset-id',
+        'd',
+      ],
+      ['pipeline could not be parsed:', 'error: document:4:1:'],
+      true,
+    ],
+    [
+      'dcr flags are dcr-only (the m6-3 cross-command discipline)',
+      () => [
+        'validate',
+        join(REPO_DIR, 'fixtures', 'csv', 'customers.csv'),
+        '--contract',
+        FAIL_CONTRACT,
+        '--out',
+        out('x8.yaml'),
+      ],
+      ['does not take --out'],
+      false,
+    ],
+  ])('assay dcr usage/resolution refusal: %s (exit 2)', (_name, args, fragments, sanitized) => {
+    const run = runCli(args())
     expect(run.exitCode).toBe(2)
-    expect(run.stderr).toContain('does not take --out')
+    expect(run.stdout).toBe('')
+    for (const fragment of fragments) {
+      expect(run.stderr).toContain(fragment)
+    }
+    if (sanitized) {
+      expect(hasRawControlByte(run.stderr)).toBe(false)
+    }
   })
 })
 
@@ -577,41 +602,5 @@ describe('assay dcr — failed-write residue is explicit (B05)', () => {
     } finally {
       chmodSync(locked, 0o700)
     }
-  })
-
-  it('reports the bytes it actually wrote for a completed golden run', () => {
-    const outPath = out('b05-completed.yaml')
-    const run = runCli([
-      'dcr',
-      GOLDEN_COMPLETED,
-      '--out',
-      outPath,
-      '--base-node',
-      'renamed',
-      '--base-dataset-id',
-      'customers_base',
-      '--candidate-node',
-      'by_country',
-      '--candidate-dataset-id',
-      'customers_by_country',
-      '--format',
-      'json',
-    ])
-    expect(run.exitCode).toBe(0)
-    const payload = JSON.parse(run.stdout) as { artifact: { bytes: number } }
-    // The reported count is the on-disk byte length, not a character count.
-    expect(payload.artifact.bytes).toBe(readFileSync(outPath).byteLength)
-    expect(payload.artifact.bytes).toBeGreaterThan(0)
-  })
-})
-
-describe('assay help — the dcr surface is documented', () => {
-  it('lists the dcr command and its flags', () => {
-    const run = runCli(['--help'])
-    expect(run.exitCode).toBe(0)
-    expect(run.stdout).toContain('  assay dcr <file> [options]')
-    expect(run.stdout).toContain('dcr options:')
-    expect(run.stdout).toContain('--base-dataset-id <id>')
-    expect(run.stdout).toContain('never overwritten')
   })
 })

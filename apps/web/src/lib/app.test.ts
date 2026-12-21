@@ -19,35 +19,57 @@ import {
 // which formats it opens. These constants are the exact copy the component
 // renders; the scaffold/roadmap constants that used to live here are gone so
 // no milestone or docs-oriented claim can return through this module.
+// R-12 (uxv-4): the idle engine explanation is static copy. Both strings are
+// pinned byte-exactly in this table.
+const COPY_ROWS: readonly {
+  readonly name: string
+  readonly value: string
+  readonly expected: string
+}[] = [
+  { name: 'APP_NAME', value: APP_NAME, expected: 'Assay' },
+  { name: 'TAGLINE', value: TAGLINE, expected: 'The local-first data workbench' },
+  {
+    name: 'IDLE_CAPABILITY',
+    value: IDLE_CAPABILITY,
+    expected: 'Inspect, query, validate, compare, and repair local datasets.',
+  },
+  {
+    name: 'IDLE_FORMATS',
+    value: IDLE_FORMATS,
+    expected: 'Opens .parquet · .csv · .jsonl · .json',
+  },
+  {
+    name: 'IDLE_EXAMPLE_ACTION',
+    value: IDLE_EXAMPLE_ACTION,
+    expected: 'Try with example data',
+  },
+  {
+    name: 'IDLE_EXAMPLE_HELPER',
+    value: IDLE_EXAMPLE_HELPER,
+    expected: 'Explore nested fields with a small synthetic example.',
+  },
+  {
+    name: 'IDLE_ENGINE_LINE',
+    value: IDLE_ENGINE_LINE,
+    expected: 'Powered by DuckDB-WASM · local query execution',
+  },
+  {
+    name: 'IDLE_ENGINE_NOTE',
+    value: IDLE_ENGINE_NOTE,
+    expected: 'Dataset contents are processed locally. Edits are staged; export writes a copy.',
+  },
+]
+
 describe('app idle copy', () => {
-  it('identifies the product', () => {
-    expect(APP_NAME).toBe('Assay')
-    expect(TAGLINE).toBe('The local-first data workbench')
-  })
-
-  it('pins the R-03 capability sentence and format line exactly', () => {
-    expect(IDLE_CAPABILITY).toBe('Inspect, query, validate, compare, and repair local datasets.')
-    expect(IDLE_FORMATS).toBe('Opens .parquet · .csv · .jsonl · .json')
-  })
-
-  it('pins the R-05 example action and helper exactly', () => {
-    expect(IDLE_EXAMPLE_ACTION).toBe('Try with example data')
-    expect(IDLE_EXAMPLE_HELPER).toBe('Explore nested fields with a small synthetic example.')
+  it.each(COPY_ROWS)('pins $name exactly', ({ value, expected }) => {
+    expect(value).toBe(expected)
   })
 })
 
-// R-12 (uxv-4): the idle engine explanation is static copy. These pins fix the
-// two strings byte-exactly and assert the copy stays value-free and free of
-// live-status/benchmark wording — the engine is named, its live state is not
-// (ADR 0025: no filenames, counts, cell values or metrics).
+// R-12 (uxv-4): the idle engine explanation is static copy and stays value-free
+// and free of live-status/benchmark wording — the engine is named, its live
+// state is not (ADR 0025: no filenames, counts, cell values or metrics).
 describe('app idle engine explanation', () => {
-  it('pins the R-12 explanatory line and supporting sentence exactly', () => {
-    expect(IDLE_ENGINE_LINE).toBe('Powered by DuckDB-WASM · local query execution')
-    expect(IDLE_ENGINE_NOTE).toBe(
-      'Dataset contents are processed locally. Edits are staged; export writes a copy.',
-    )
-  })
-
   it('keeps the engine copy free of live status, benchmark, memory and version claims', () => {
     // Deliberately word-level, not substring-of-a-sentence: these are the claim
     // kinds the spec forbids, so a reworded live badge or metric still trips it.
@@ -82,12 +104,45 @@ describe('app idle engine explanation', () => {
 // ug-21: the opening-only affordances are named for assistive tech and the
 // copy is value-free (no percentage, bytes, filename or row count; ADR 0025).
 describe('app opening affordance copy', () => {
-  it('keeps the existing status copy and pins value-free accessible names', () => {
-    expect(openStatusCopy('idle')).toBe('No file open')
-    expect(openStatusCopy('opening')).toBe('Opening…')
-    expect(openStatusCopy('ready')).toBeNull()
-    expect(openStatusCopy('error')).toBeNull()
-    expect(OPEN_PROGRESS_LABEL).toBe('Opening progress')
-    expect(OPEN_CANCEL_LABEL).toBe('Cancel opening')
+  type StatusKind = Parameters<typeof openStatusCopy>[0]
+  type StatusCopyRow =
+    | {
+        readonly kind: 'status'
+        readonly name: string
+        readonly status: StatusKind
+        readonly expected: string | null
+      }
+    | {
+        readonly kind: 'label'
+        readonly name: string
+        readonly value: string
+        readonly expected: string
+      }
+
+  const STATUS_COPY_ROWS: readonly StatusCopyRow[] = [
+    { kind: 'status', name: 'openStatusCopy(idle)', status: 'idle', expected: 'No file open' },
+    { kind: 'status', name: 'openStatusCopy(opening)', status: 'opening', expected: 'Opening…' },
+    { kind: 'status', name: 'openStatusCopy(ready)', status: 'ready', expected: null },
+    { kind: 'status', name: 'openStatusCopy(error)', status: 'error', expected: null },
+    {
+      kind: 'label',
+      name: 'OPEN_PROGRESS_LABEL',
+      value: OPEN_PROGRESS_LABEL,
+      expected: 'Opening progress',
+    },
+    {
+      kind: 'label',
+      name: 'OPEN_CANCEL_LABEL',
+      value: OPEN_CANCEL_LABEL,
+      expected: 'Cancel opening',
+    },
+  ]
+
+  it.each(STATUS_COPY_ROWS)('$name', (row) => {
+    if (row.kind === 'status') {
+      expect(openStatusCopy(row.status)).toBe(row.expected)
+    } else {
+      expect(row.value).toBe(row.expected)
+    }
   })
 })

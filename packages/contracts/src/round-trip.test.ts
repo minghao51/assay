@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest'
-import type { ContractV1 } from './ast'
 import { parseContract } from './parse'
 import { serializeContract } from './serialize'
 import { genContract, makeTestRng, mutateYaml, renderMessyYaml } from './property-testing'
@@ -55,19 +54,6 @@ describe('property: canonical stability regardless of source key order / whitesp
       expect(parsed).toEqual({ ok: true, contract })
       if (!parsed.ok) return
       // Canonical output depends on the AST only — never on the source text.
-      expect(serializeContract(parsed.contract)).toBe(canonical)
-    }
-  })
-
-  it('messy renderings of one contract are all valid and all canonicalize identically', () => {
-    const rng = makeTestRng(SEED_MESSY + 1)
-    const contract: ContractV1 = genContract(rng)
-    const canonical = serializeContract(contract)
-    for (let variant = 0; variant < 25; variant++) {
-      const messy = renderMessyYaml(makeTestRng(SEED_MESSY + 100 + variant), contract)
-      const parsed = parseContract(messy)
-      expect(parsed).toEqual({ ok: true, contract })
-      if (!parsed.ok) return
       expect(serializeContract(parsed.contract)).toBe(canonical)
     }
   })

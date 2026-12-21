@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { appendOp, emptyHistory } from '@assay/domain'
 import type { OverlayBase, TransformationHistory } from '@assay/domain'
 import { evaluateReadyGesture } from './gate'
-import type { ReadyGestureInput } from './gate'
+import type { ReadyGestureInput, ReadyGestureRefusal } from './gate'
 import { NO_REPLACEMENT_INTENT, beginIntent } from './machine'
 
 /**
@@ -12,7 +12,8 @@ import { NO_REPLACEMENT_INTENT, beginIntent } from './machine'
  *
  * Each row is pinned in isolation AND in order: the order tests are the
  * substantive ones, because a gate that evaluated dirty first, or cast before
- * mutation, would still pass every single-row case.
+ * mutation, would still pass every single-row case. The G3–G5 refusal rows
+ * fold into one named table so every precedence case reports its own name.
  */
 
 const BASE: OverlayBase = {
@@ -58,6 +59,37 @@ function input(overrides: Partial<ReadyGestureInput> = {}): ReadyGestureInput {
   }
 }
 
+const REFUSAL_ROWS: readonly {
+  readonly name: string
+  readonly overrides: Partial<ReadyGestureInput>
+  readonly reason: ReadyGestureRefusal
+}[] = [
+  { name: 'open editor on a clean history', overrides: { editorOpen: true }, reason: 'editor' },
+  {
+    name: 'open editor on a dirty history',
+    overrides: { editorOpen: true, history: dirtyHistory() },
+    reason: 'editor',
+  },
+  { name: 'mutation in flight', overrides: { mutations: 1 }, reason: 'settling' },
+  { name: 'one pending cast check', overrides: { castPendingCount: 1 }, reason: 'cast' },
+  // The exact defect a single-column value could not express: two checks on
+  // different columns (count 2) still refuse.
+  {
+    name: 'two pending cast checks (aggregate count, dirty history)',
+    overrides: { castPendingCount: 2, history: dirtyHistory() },
+    reason: 'cast',
+  },
+  // C15 wins when a mutation is in flight: a cast pre-check may already have
+  // turned into its commit, and the commit is the later stage (v5 §3.7).
+  {
+    name: 'mutation and cast both pending (C15 wins)',
+    overrides: { mutations: 1, castPendingCount: 3 },
+    reason: 'settling',
+  },
+  { name: 'grid busy filtering', overrides: { gridBusy: 'filtering' }, reason: 'busy' },
+  { name: 'grid busy sorting', overrides: { gridBusy: 'sorting' }, reason: 'busy' },
+]
+
 describe('WF-06 gate — G1 modal arbitration', () => {
   it('refuses every owned modal kind with the modal reason and no dirty read', () => {
     for (const openModal of [
@@ -89,60 +121,13 @@ describe('WF-06 gate — G2 intent', () => {
   })
 })
 
-describe('WF-06 gate — G3 open editor (any kind)', () => {
-  it('refuses an open editor and never proceeds, even on a clean or dirty history', () => {
-    expect(evaluateReadyGesture(input({ editorOpen: true }))).toEqual({
-      kind: 'refuse',
-      reason: 'editor',
-    })
-    expect(evaluateReadyGesture(input({ editorOpen: true, history: dirtyHistory() }))).toEqual({
-      kind: 'refuse',
-      reason: 'editor',
-    })
+describe('WF-06 gate — G3–G5 refusal rows (editor, pending work, busy)', () => {
+  it.each(REFUSAL_ROWS)('$name → refuses with $reason', ({ overrides, reason }) => {
+    expect(evaluateReadyGesture(input(overrides))).toEqual({ kind: 'refuse', reason })
   })
 })
 
-describe('WF-06 gate — G4 pending work (aggregate cast, C15 wins)', () => {
-  it('refuses a mutation in flight with the settling reason', () => {
-    expect(evaluateReadyGesture(input({ mutations: 1 }))).toEqual({
-      kind: 'refuse',
-      reason: 'settling',
-    })
-  })
-
-  it('refuses ANY pending cast check (aggregate count, not one column)', () => {
-    expect(evaluateReadyGesture(input({ castPendingCount: 1 }))).toEqual({
-      kind: 'refuse',
-      reason: 'cast',
-    })
-    // The exact defect a single-column value could not express: two checks on
-    // different columns (count 2) still refuse.
-    expect(evaluateReadyGesture(input({ castPendingCount: 2, history: dirtyHistory() }))).toEqual({
-      kind: 'refuse',
-      reason: 'cast',
-    })
-  })
-
-  it('prefers the mutation reason (C15) when both waits are pending', () => {
-    expect(evaluateReadyGesture(input({ mutations: 1, castPendingCount: 3 }))).toEqual({
-      kind: 'refuse',
-      reason: 'settling',
-    })
-  })
-})
-
-describe('WF-06 gate — G5 busy and G6 dirty', () => {
-  it('refuses either grid-busy epoch', () => {
-    expect(evaluateReadyGesture(input({ gridBusy: 'filtering' }))).toEqual({
-      kind: 'refuse',
-      reason: 'busy',
-    })
-    expect(evaluateReadyGesture(input({ gridBusy: 'sorting' }))).toEqual({
-      kind: 'refuse',
-      reason: 'busy',
-    })
-  })
-
+describe('WF-06 gate — G6 dirty verdicts', () => {
   it('proceeds clean when every earlier row passes, and evaluates dirty last', () => {
     expect(evaluateReadyGesture(input())).toEqual({ kind: 'proceed', dirty: false })
     // A no-op-only history is CLEAN (the predicate reads outcomes, not entries).

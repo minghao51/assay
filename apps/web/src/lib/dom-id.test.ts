@@ -26,28 +26,54 @@ describe('encodeIdText (AR-W11)', () => {
   })
 })
 
-describe('domId', () => {
-  it('prefixes the encoding', () => {
-    expect(domId('filter-input', 'a.b')).toBe(`filter-input-${encodeIdText('a.b')}`)
-  })
-})
+describe('domId / encodePathSegment / encodePath encoder matrix (S4)', () => {
+  const ENCODER_ROWS: readonly { readonly name: string; readonly check: () => void }[] = [
+    {
+      name: 'domId prefixes the hex encoding of a.b',
+      check: () => {
+        expect(domId('filter-input', 'a.b')).toBe('filter-input-61-2e-62')
+      },
+    },
+    {
+      name: 'encodePathSegment passes the safe segment deep through',
+      check: () => {
+        expect(encodePathSegment('deep')).toBe('deep')
+      },
+    },
+    {
+      name: 'encodePathSegment encodes a.b behind the ~ marker',
+      check: () => {
+        expect(encodePathSegment('a.b')).toBe('~61-2e-62')
+      },
+    },
+    {
+      name: 'encodePathSegment encodes x/y behind the ~ marker',
+      check: () => {
+        expect(encodePathSegment('x/y')).toBe('~78-2f-79')
+      },
+    },
+    {
+      name: 'encodePathSegment never lets an encoded segment look safe (~61-2e-62 vs a.b)',
+      check: () => {
+        // The `~` marker is outside the safe set, so an encoded segment can never
+        // collide with a literal safe segment that happens to look hex-like.
+        expect(encodePathSegment('~61-2e-62')).not.toBe(encodePathSegment('a.b'))
+        expect(encodePathSegment('a-b')).not.toBe(encodePathSegment('a.b'))
+      },
+    },
+    {
+      name: 'encodePath distinguishes a / key from real nesting (x/y vs x, y)',
+      check: () => {
+        expect(encodePath(['x/y'])).not.toBe(encodePath(['x', 'y']))
+        expect(encodePath(['a.b'])).not.toBe(encodePath(['a-b']))
+        // `/` is only ever the separator: no single encoded segment contains it.
+        expect(encodePath(['x/y'])).not.toContain('/')
+        expect(encodePath(['x', 'y'])).toBe('x/y')
+      },
+    },
+  ]
 
-describe('encodePathSegment / encodePath (S4 `/` ambiguity)', () => {
-  it('passes safe segments through but never lets an encoded one look safe', () => {
-    expect(encodePathSegment('deep')).toBe('deep')
-    expect(encodePathSegment('a.b')).toBe(`~${encodeIdText('a.b')}`)
-    expect(encodePathSegment('x/y')).toBe(`~${encodeIdText('x/y')}`)
-    // The `~` marker is outside the safe set, so an encoded segment can never
-    // collide with a literal safe segment that happens to look hex-like.
-    expect(encodePathSegment(`~${encodeIdText('a.b')}`)).not.toBe(encodePathSegment('a.b'))
-    expect(encodePathSegment('a-b')).not.toBe(encodePathSegment('a.b'))
-  })
-
-  it('joined paths distinguish a `/` key from real nesting', () => {
-    expect(encodePath(['x/y'])).not.toBe(encodePath(['x', 'y']))
-    expect(encodePath(['a.b'])).not.toBe(encodePath(['a-b']))
-    // `/` is only ever the separator: no single encoded segment contains it.
-    expect(encodePath(['x/y'])).not.toContain('/')
-    expect(encodePath(['x', 'y'])).toBe('x/y')
+  it.each(ENCODER_ROWS)('$name', ({ check }) => {
+    check()
   })
 })

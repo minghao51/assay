@@ -100,54 +100,60 @@ function hangingFetch(): { readonly fetchImpl: typeof fetch; readonly calls: () 
 }
 
 describe('createFetchTransport — §8.3/Appendix B failure policy', () => {
-  it('accepts a 2xx with one call', async () => {
-    const fetchImpl = vi.fn(async () => response(true, 200))
-    const transport = createFetchTransport({
-      endpoint: 'https://collector.example',
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      sleep: async () => undefined,
-    })
-    await transport.send([event()])
-    expect(fetchImpl).toHaveBeenCalledTimes(1)
-  })
+  // Response-failure table: every row sends with NO options (so the optional
+  // options seam is exercised at runtime by every case), names itself, and
+  // pins the attempt/sleep counts.
+  const RESPONSE_ROWS: readonly {
+    readonly name: string
+    readonly respond: () => Promise<Response>
+    readonly retries: number | undefined
+    readonly expectedFetches: number
+    readonly expectedSleeps: number
+  }[] = [
+    {
+      name: 'accepts a 2xx with one call',
+      respond: async () => response(true, 200),
+      retries: undefined,
+      expectedFetches: 1,
+      expectedSleeps: 0,
+    },
+    {
+      name: 'drops a 4xx without retrying',
+      respond: async () => response(false, 400),
+      retries: undefined,
+      expectedFetches: 1,
+      expectedSleeps: 0,
+    },
+    {
+      name: 'retries a 5xx at most twice, then drops',
+      respond: async () => response(false, 500),
+      retries: 2,
+      expectedFetches: 3,
+      expectedSleeps: 2,
+    },
+    {
+      name: 'retries a network failure and then drops (never throws)',
+      respond: async () => {
+        throw new Error('offline')
+      },
+      retries: 2,
+      expectedFetches: 3,
+      expectedSleeps: 2,
+    },
+  ]
 
-  it('drops a 4xx without retrying', async () => {
-    const fetchImpl = vi.fn(async () => response(false, 400))
-    const transport = createFetchTransport({
-      endpoint: 'https://collector.example',
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      sleep: async () => undefined,
-    })
-    await transport.send([event()])
-    expect(fetchImpl).toHaveBeenCalledTimes(1)
-  })
-
-  it('retries a 5xx at most twice, then drops', async () => {
-    const fetchImpl = vi.fn(async () => response(false, 500))
+  it.each(RESPONSE_ROWS)('$name', async (row) => {
+    const fetchImpl = vi.fn(row.respond)
     const sleep = vi.fn(async () => undefined)
     const transport = createFetchTransport({
       endpoint: 'https://collector.example',
       fetchImpl: fetchImpl as unknown as typeof fetch,
-      retries: 2,
+      ...(row.retries === undefined ? {} : { retries: row.retries }),
       sleep,
     })
-    await transport.send([event()])
-    expect(fetchImpl).toHaveBeenCalledTimes(3)
-    expect(sleep).toHaveBeenCalledTimes(2)
-  })
-
-  it('retries a network failure and then drops (never throws)', async () => {
-    const fetchImpl = vi.fn(async () => {
-      throw new Error('offline')
-    })
-    const transport = createFetchTransport({
-      endpoint: 'https://collector.example',
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      retries: 2,
-      sleep: async () => undefined,
-    })
     await expect(transport.send([event()])).resolves.toBeUndefined()
-    expect(fetchImpl).toHaveBeenCalledTimes(3)
+    expect(fetchImpl).toHaveBeenCalledTimes(row.expectedFetches)
+    expect(sleep).toHaveBeenCalledTimes(row.expectedSleeps)
   })
 
   it('sends the optional ingest token as an Authorization header', async () => {
@@ -193,18 +199,6 @@ describe('createFetchTransport — E01 caller cancellation (§3.1/§3.3)', () =>
     await expect(transport.send([event()], { signal: caller.signal })).resolves.toBeUndefined()
     expect(fetchImpl).not.toHaveBeenCalled()
     expect(caller.listeners).toBe(0)
-  })
-
-  it('keeps working for a transport call that passes no options at all', async () => {
-    const fetchImpl = vi.fn(async () => response(false, 500))
-    const transport = createFetchTransport({
-      endpoint: 'https://collector.example',
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-      retries: 1,
-      sleep: async () => undefined,
-    })
-    await expect(transport.send([event()])).resolves.toBeUndefined()
-    expect(fetchImpl).toHaveBeenCalledTimes(2)
   })
 
   it('aborts the in-flight attempt, drops the batch and never retries', async () => {

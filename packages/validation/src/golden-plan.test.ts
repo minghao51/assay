@@ -4,7 +4,6 @@ import { describe, expect, it } from 'vitest'
 import { compileContract } from './compile'
 import type { PlannedRule, ValidationPlan } from './plan'
 import { PLAN_KIND, PLAN_VERSION } from './plan'
-import { sqlStringLiteral } from './literals'
 import type { ContractV1 } from '@assay/contracts'
 
 /**
@@ -23,7 +22,10 @@ import type { ContractV1 } from '@assay/contracts'
  * collision-freedom invariants (see plan.ts): source columns appear only
  * range-qualified (`"src"."col"`), derived tables expose only the
  * reserved `assay_*` aliases, so any dataset column name — including ones
- * spelled like plan aliases — binds and executes correctly.
+ * spelled like plan aliases — binds and executes correctly. Recompile and
+ * schema-order determinism, JSON-serializability, the summary-arm
+ * structure and the range-qualification invariant are pinned over the
+ * generated pool in `compile-property.test.ts`.
  */
 
 /** Join literal SQL lines (data, not compiler logic). */
@@ -470,35 +472,6 @@ describe('golden plan — every rule kind, byte-pinned', () => {
     expect(result.plan).toEqual(expected)
   })
 
-  it('compiles byte-identically on a second run and a reordered schema', () => {
-    const first = compileContract(GOLDEN_CONTRACT, GOLDEN_SCHEMA, { relation: 't1' })
-    const second = compileContract(GOLDEN_CONTRACT, GOLDEN_SCHEMA, { relation: 't1' })
-    expect(JSON.stringify(first)).toBe(JSON.stringify(second))
-    const reversed = compileContract(GOLDEN_CONTRACT, [...GOLDEN_SCHEMA].reverse(), {
-      relation: 't1',
-    })
-    expect(JSON.stringify(reversed)).toBe(JSON.stringify(first))
-  })
-
-  it('produces a JSON-serializable plan (the postMessage/Node boundary)', () => {
-    const result = compileContract(GOLDEN_CONTRACT, GOLDEN_SCHEMA, { relation: 't1' })
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
-    expect(JSON.parse(JSON.stringify(result.plan))).toEqual(result.plan)
-  })
-
-  it('keys the summary to every rule (structural plan↔summary agreement)', () => {
-    const result = compileContract(GOLDEN_CONTRACT, GOLDEN_SCHEMA, { relation: 't1' })
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
-    for (const planned of result.plan.rules) {
-      expect(result.plan.summarySql).toContain(sqlStringLiteral(planned.ruleId))
-    }
-    // and nothing else: one arm per rule
-    const arms = result.plan.summarySql.split('\nUNION ALL\n')
-    expect(arms).toHaveLength(result.plan.rules.length)
-  })
-
   it('honors a custom sampleLimit in the plan and the LIMIT text', () => {
     const result = compileContract(GOLDEN_CONTRACT, GOLDEN_SCHEMA, {
       relation: 't1',
@@ -517,35 +490,12 @@ describe('golden plan — every rule kind, byte-pinned', () => {
     const result = compileContract(GOLDEN_CONTRACT, GOLDEN_SCHEMA, { relation: 'assay_v7' })
     expect(result.ok).toBe(true)
     if (!result.ok) return
+    for (const planned of result.plan.rules) {
+      expect(planned.sql).toContain('FROM "assay_v7" AS "src"')
+      expect(planned.sql).not.toContain('"t1"')
+    }
     expect(result.plan.summarySql).toContain('FROM "assay_v7" AS "src"')
     expect(result.plan.summarySql).not.toContain('"t1"')
-  })
-
-  it('references source columns only range-qualified (collision-freedom invariant)', () => {
-    const result = compileContract(GOLDEN_CONTRACT, GOLDEN_SCHEMA, { relation: 't1' })
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
-    const texts = [...result.plan.rules.map((r) => r.sql), result.plan.summarySql]
-    for (const name of [
-      'customer_id',
-      'email',
-      'country',
-      'age',
-      'joined_at',
-      'amount',
-      'flag',
-      'score',
-      'legacy_id',
-      'payload',
-    ]) {
-      // A source column may appear only as "src"."name" — never bare, so a
-      // dataset column spelled like a plan alias can never be confused with
-      // one (DuckDB identifiers are case-insensitive even when quoted).
-      const bare = new RegExp(`(?<!\\.)"${name}"`)
-      for (const text of texts) {
-        expect(bare.test(text), `bare "${name}" in:\n${text}`).toBe(false)
-      }
-    }
   })
 })
 

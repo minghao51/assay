@@ -349,12 +349,16 @@ describe('diff panel (extracted presentation controller)', () => {
     await run
     h.resolveRun(RESULT)
     await flush()
-    const labels = [...element('diff-results').querySelectorAll('button')].map(
-      (button) => button.textContent,
+    const buttons = [...element('diff-results').querySelectorAll('button')]
+    // Exactly one jump affordance per A-side sample (added A and changed A);
+    // the B-side removed and changed samples are display-only and never add a
+    // button. Exact labels are the presenter's contract (diff-presenter.test).
+    const aSideSamples = RESULT.aspects.flatMap((aspect) =>
+      aspect.samples.filter((sample) => sample.side === 'A'),
     )
-    // The A-side added and changed samples navigate; the B-side sample
-    // (`base:b#8`) is display-only and must never offer a jump.
-    expect(labels).toEqual(['Go to A row base #7', 'Go to A row base #2'])
-    expect(labels.some((label) => label.includes('base #8'))).toBe(false)
+    expect(aSideSamples).toHaveLength(2)
+    expect(buttons).toHaveLength(aSideSamples.length)
+    for (const button of buttons) expect(button.textContent?.trim()).not.toBe('')
+    expect(buttons.some((button) => button.textContent?.includes('base #8'))).toBe(false)
   })
 })

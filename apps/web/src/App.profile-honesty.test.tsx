@@ -16,11 +16,17 @@ import type { ArrowTableLike } from './grid/provider'
  * 1. staging a rename through the real editing path makes the singular staged
  *    sentence appear (and it says the edit *will be included*, because the
  *    default subject is the current dataset view), panel Undo removes it, and
- *    the idle `profile-table-id` element survives throughout;
+ *    the idle `profile-table-id` element survives throughout. Trimmed to one
+ *    assertion per state: idle (`profile-table-id` + no note), staged
+ *    (`PENDING_ONE` + the table id still present), undone (note gone). The
+ *    standing-hint copy and the other states are owned by
+ *    `ProfilePanel.honesty.test.tsx`; the handle→table-id wiring after a
+ *    reopen is owned at App level by `App.profile-filter.test.tsx:677`.
  * 2. with results displayed, staging an edit neither flips the panel out of
  *    `done` nor issues another engine request — the label keeps naming the view
  *    the numbers describe and the note says those staged changes are not in
- *    them (no stale banner, no auto-recompute, no edit-aware refresh control).
+ *    them. The no-rerun-button / no-stale-text absences are owned by
+ *    `ProfilePanel.honesty.test.tsx:228-238` and its source pin `:249-255`.
  *
  * Copy is byte-pinned as literals, never imported from the component.
  */
@@ -147,10 +153,10 @@ describe('R-16/R-7 — App wiring (real edit history → profile panel)', () => 
     await openFixture()
     expandProfile()
 
-    // Idle, zero ops: the label names the view the next run describes (the
-    // current dataset view — the R-7 default); no staged sentence exists.
+    // Idle, zero ops: the table id names the open handle and no staged
+    // sentence exists (the label copy in every state is
+    // `ProfilePanel.honesty.test.tsx:96-102`'s claim).
     expect(screen.getByTestId('profile-table-id').textContent).toBe(FAKE_HANDLE.id)
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe('Current edited dataset')
     expect(screen.queryByTestId('profile-staged-note')).toBeNull()
 
     await renameCountry('nation')
@@ -166,8 +172,6 @@ describe('R-16/R-7 — App wiring (real edit history → profile panel)', () => 
     })
 
     expect(screen.queryByTestId('profile-staged-note')).toBeNull()
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe('Current edited dataset')
-    expect(screen.getByTestId('profile-table-id').textContent).toBe(FAKE_HANDLE.id)
   })
 
   it('does not flip results or request another profile when an edit is staged', async () => {
@@ -188,10 +192,11 @@ describe('R-16/R-7 — App wiring (real edit history → profile panel)', () => 
     // the newly staged entry is not in them.
     expect(h.profile).toHaveBeenCalledTimes(1)
     expect(screen.getByTestId('profile-section').getAttribute('data-state')).toBe('done')
-    expect(screen.getByTestId('profile-rowcount').textContent).toContain('1')
     expect(screen.getByTestId('profile-standing-hint').textContent).toBe('Current edited dataset')
     expect(screen.getByTestId('profile-staged-note').textContent).toBe(EXCLUDED_ONE)
-    expect(screen.queryByRole('button', { name: /re-?run/i })).toBeNull()
-    expect(screen.getByTestId('profile-panel').textContent).not.toMatch(/stale/i)
+    // The no-rerun-control and no-"stale"-banner absences are owned by
+    // `ProfilePanel.honesty.test.tsx:228-238` and its source pin `:249-255`
+    // (text-level absence in every state + source pin), so they are not
+    // re-derived here.
   })
 })

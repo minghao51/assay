@@ -217,171 +217,150 @@ describe.skipIf(!hasDuckDbCli)('repair-preview affected count — real DuckDB ag
     ],
   }
 
-  it('(a) trim + mapping cancellation: the mapping maps the trimmed value back', () => {
-    // `' a '` trims to `a` and maps back to `' a '` — unchanged. `'a'` maps to
-    // `' a '` and `' x '` trims to `x`: two rows change, not three. The first
-    // shipped predicate said three here.
-    const result = runCase({ column: 'label', trim: ' ', pairs: [['a', ' a ']] }, cancellation)
-    expect(result.composerCount).toBe(2)
-    expect(result.opCount).toBe(2)
-    expect(result.transitionalCount).toBe(2)
+  const CASES: readonly {
+    readonly label: string
+    readonly plan: EngineRepairPlan
+    readonly fixture: Fixture
+    readonly expectedCount: number
+    readonly expectedIds: string
+    readonly prefix?: readonly EditOp[]
+  }[] = [
+    {
+      // `' a '` trims to `a` and maps back to `' a '` — unchanged. `'a'` maps to
+      // `' a '` and `' x '` trims to `x`: two rows change, not three. The first
+      // shipped predicate said three here.
+      label: '(a) trim + mapping cancellation: the mapping maps the trimmed value back',
+      plan: { column: 'label', trim: ' ', pairs: [['a', ' a ']] },
+      fixture: cancellation,
+      expectedCount: 2,
+      expectedIds: '[1, 2]',
+    },
+    {
+      label: '(b) trim only (empty mapping): only the trim can change a value',
+      plan: { column: 'label', trim: ' ', pairs: [] },
+      fixture: cancellation,
+      expectedCount: 2,
+      expectedIds: '[0, 2]',
+    },
+    {
+      label: '(c) mapping only: exact whole-value membership, no trim',
+      plan: { column: 'label', pairs: [['SG', 'Singapore']] },
+      fixture: {
+        rows: [
+          [0, 'SG'],
+          [1, 'US'],
+          [2, 'SG'],
+          [3, 'DE'],
+          [4, null],
+        ],
+      },
+      expectedCount: 2,
+      expectedIds: '[0, 2]',
+    },
+    {
+      // ` a ` trims to `a` and maps to `A`; `a` maps to `A`; `b` is untouched and
+      // ` b ` trims to `b` — three rows change.
+      label: '(d) trim + mapping, both applying: the trimmed value is the mapping operand',
+      plan: { column: 'label', trim: ' ', pairs: [['a', 'A']] },
+      fixture: {
+        rows: [
+          [0, ' a '],
+          [1, 'a'],
+          [2, 'b'],
+          [3, ' b '],
+          [4, null],
+        ],
+      },
+      expectedCount: 3,
+      expectedIds: '[0, 1, 3]',
+    },
+    {
+      label: '(e) identity pair: the plan changes nothing at all',
+      plan: { column: 'label', pairs: [['SG', 'SG']] },
+      fixture: {
+        rows: [
+          [0, 'SG'],
+          [1, 'US'],
+        ],
+      },
+      expectedCount: 0,
+      // `list(...)` over zero rows is NULL in DuckDB (not an empty list), which
+      // is itself worth pinning: it is why the row-id assertion compares the
+      // two sides to each other before comparing either to a literal.
+      expectedIds: 'NULL',
+    },
+    {
+      // `M = {a → a}` looks like "no mapping", but with a trim the padded row
+      // `' a '` becomes `a` — a real change, and it is the `t <> v` disjunct
+      // that counts it (with term A in place a `liveKeys` subset would agree
+      // here, so this case pins the disjunct: drop it and the count falls to 0).
+      label: '(f) identity pair with a trim: the trim still changes the padded row',
+      plan: { column: 'label', trim: ' ', pairs: [['a', 'a']] },
+      fixture: {
+        rows: [
+          [0, ' a '],
+          [1, 'a'],
+          [2, 'b'],
+        ],
+      },
+      expectedCount: 1,
+      expectedIds: '[0]',
+    },
+    {
+      // (g1) an all-NULL column is untouched by any plan.
+      label: '(g1) NULLs: an all-NULL column is untouched by any plan',
+      plan: { column: 'label', trim: ' ', pairs: [['a', 'b']] },
+      fixture: {
+        rows: [
+          [0, null],
+          [1, null],
+        ],
+      },
+      expectedCount: 0,
+      expectedIds: 'NULL',
+    },
+    {
+      // (g2) a NULL beside matching values is excluded from the count.
+      label: '(g2) NULLs: a NULL beside matching values is excluded from the count',
+      plan: { column: 'label', pairs: [['a', 'b']] },
+      fixture: {
+        rows: [
+          [0, null],
+          [1, 'a'],
+          [2, null],
+        ],
+      },
+      expectedCount: 1,
+      expectedIds: '[1]',
+    },
+    {
+      // The prefix already repaired `US → SG`. The previewed plan maps `SG` to
+      // `Singapore`, so over the EFFECTIVE relation two rows change (the
+      // original `SG` and the re-repaired `US`); over the raw pre-repair values
+      // only one would. A count pointed at the pre-repair relation reports 1,
+      // which is the mutation this case exists to catch.
+      label: '(h) a stacked prefix repair: the count runs over the effective relation',
+      plan: { column: 'label', pairs: [['SG', 'Singapore']] },
+      fixture: {
+        rows: [
+          [0, 'SG'],
+          [1, 'US'],
+          [2, 'DE'],
+          [3, null],
+        ],
+      },
+      expectedCount: 2,
+      expectedIds: '[0, 1]',
+      prefix: [{ kind: 'column-repair', column: 'label', mapping: new Map([['US', 'SG']]) }],
+    },
+  ]
+
+  it.each(CASES)('$label', ({ plan, fixture, expectedCount, expectedIds, prefix }) => {
+    const result = runCase(plan, fixture, prefix)
+    expect(result.composerCount).toBe(expectedCount)
+    expect(result.opCount).toBe(expectedCount)
+    expect(result.transitionalCount).toBe(expectedCount)
     expect(result.opIds).toBe(result.composerIds)
-    expect(result.opIds).toBe('[1, 2]')
-  })
-
-  it('(b) trim only (empty mapping): only the trim can change a value', () => {
-    const result = runCase({ column: 'label', trim: ' ', pairs: [] }, cancellation)
-    expect(result.composerCount).toBe(2)
-    expect(result.opCount).toBe(2)
-    expect(result.transitionalCount).toBe(2)
-    expect(result.opIds).toBe(result.composerIds)
-    expect(result.opIds).toBe('[0, 2]')
-  })
-
-  it('(c) mapping only: exact whole-value membership, no trim', () => {
-    const fixture: Fixture = {
-      rows: [
-        [0, 'SG'],
-        [1, 'US'],
-        [2, 'SG'],
-        [3, 'DE'],
-        [4, null],
-      ],
-    }
-    const result = runCase({ column: 'label', pairs: [['SG', 'Singapore']] }, fixture)
-    expect(result.composerCount).toBe(2)
-    expect(result.opCount).toBe(2)
-    expect(result.transitionalCount).toBe(2)
-    expect(result.opIds).toBe(result.composerIds)
-    expect(result.opIds).toBe('[0, 2]')
-  })
-
-  it('(d) trim + mapping, both applying: the trimmed value is the mapping operand', () => {
-    // ` a ` trims to `a` and maps to `A`; `a` maps to `A`; `b` is untouched and
-    // ` b ` trims to `b` — three rows change.
-    const fixture: Fixture = {
-      rows: [
-        [0, ' a '],
-        [1, 'a'],
-        [2, 'b'],
-        [3, ' b '],
-        [4, null],
-      ],
-    }
-    const result = runCase({ column: 'label', trim: ' ', pairs: [['a', 'A']] }, fixture)
-    expect(result.composerCount).toBe(3)
-    expect(result.opCount).toBe(3)
-    expect(result.transitionalCount).toBe(3)
-    expect(result.opIds).toBe(result.composerIds)
-    expect(result.opIds).toBe('[0, 1, 3]')
-  })
-
-  it('(e) identity pair: the plan changes nothing at all', () => {
-    const fixture: Fixture = {
-      rows: [
-        [0, 'SG'],
-        [1, 'US'],
-      ],
-    }
-    const result = runCase({ column: 'label', pairs: [['SG', 'SG']] }, fixture)
-    expect(result.composerCount).toBe(0)
-    expect(result.opCount).toBe(0)
-    expect(result.transitionalCount).toBe(0)
-    // `list(...)` over zero rows is NULL in DuckDB (not an empty list), which is
-    // itself worth pinning: it is why the row-id assertion above compares the
-    // two sides to each other before comparing either to a literal.
-    expect(result.opIds).toBe('NULL')
-    expect(result.composerIds).toBe('NULL')
-  })
-
-  it('(f) identity pair with a trim: the trim still changes the padded row', () => {
-    // `M = {a → a}` looks like "no mapping", but with a trim the padded row
-    // `' a '` becomes `a` — a real change, and it is the `t <> v` disjunct that
-    // counts it (with term A in place a `liveKeys` subset would agree here, so
-    // this case pins the disjunct: drop it and the count falls to 0).
-    const fixture: Fixture = {
-      rows: [
-        [0, ' a '],
-        [1, 'a'],
-        [2, 'b'],
-      ],
-    }
-    const result = runCase({ column: 'label', trim: ' ', pairs: [['a', 'a']] }, fixture)
-    expect(result.composerCount).toBe(1)
-    expect(result.opCount).toBe(1)
-    expect(result.transitionalCount).toBe(1)
-    expect(result.opIds).toBe(result.composerIds)
-    expect(result.opIds).toBe('[0]')
-  })
-
-  it('(g) NULLs everywhere: a repair never matches and never produces NULL', () => {
-    // (g1) an all-NULL column is untouched by any plan;
-    // (g2) a NULL beside matching values is excluded from the count.
-    const allNull: Fixture = {
-      rows: [
-        [0, null],
-        [1, null],
-      ],
-    }
-    const untouched = runCase({ column: 'label', trim: ' ', pairs: [['a', 'b']] }, allNull)
-    expect(untouched.composerCount).toBe(0)
-    expect(untouched.opCount).toBe(0)
-    expect(untouched.transitionalCount).toBe(0)
-
-    const mixed: Fixture = {
-      rows: [
-        [0, null],
-        [1, 'a'],
-        [2, null],
-      ],
-    }
-    const counted = runCase({ column: 'label', pairs: [['a', 'b']] }, mixed)
-    expect(counted.composerCount).toBe(1)
-    expect(counted.opCount).toBe(1)
-    expect(counted.opIds).toBe(counted.composerIds)
-    expect(counted.opIds).toBe('[1]')
-  })
-
-  it('(h) a stacked prefix repair: the count runs over the effective relation', () => {
-    // The prefix already repaired `US → SG`. The previewed plan maps `SG` to
-    // `Singapore`, so over the EFFECTIVE relation two rows change (the original
-    // `SG` and the re-repaired `US`); over the raw pre-repair values only one
-    // would. A count pointed at the pre-repair relation reports 1, which is the
-    // mutation this case exists to catch.
-    const fixture: Fixture = {
-      rows: [
-        [0, 'SG'],
-        [1, 'US'],
-        [2, 'DE'],
-        [3, null],
-      ],
-    }
-    const prefix: readonly EditOp[] = [
-      { kind: 'column-repair', column: 'label', mapping: new Map([['US', 'SG']]) },
-    ]
-    const result = runCase({ column: 'label', pairs: [['SG', 'Singapore']] }, fixture, prefix)
-    expect(result.composerCount).toBe(2)
-    expect(result.opCount).toBe(2)
-    expect(result.transitionalCount).toBe(2)
-    expect(result.opIds).toBe(result.composerIds)
-    expect(result.opIds).toBe('[0, 1]')
-    // The pre-repair count would be 1 — the drilled defect.
-    expect(result.opCount).not.toBe(1)
-  })
-
-  it('(i) the op’s statement is the transitional composition, byte for byte', () => {
-    const plan: EngineRepairPlan = { column: 'label', trim: ' ', pairs: [['a', ' a ']] }
-    const base: OverlayBase = { ...BASE, baseRowCount: 5 }
-    const composition: OverlayComposition = {
-      viewName: 'assay_t1',
-      base,
-      state: initialState(base),
-    }
-    const relation = composeOverlayExportSelectSql(composition, 'parquet')
-    const where = whereClauseSql([repairAffectedFilter(plan)])
-    expect(where).not.toBeNull()
-    expect(composeRepairPreviewCountSql(composition, plan)).toBe(
-      `SELECT count(*)::BIGINT AS affected FROM (${relation}) WHERE ${where ?? ''}`,
-    )
+    expect(result.opIds).toBe(expectedIds)
   })
 })

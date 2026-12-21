@@ -1,8 +1,96 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest'
-import { EVENTS, EVENT_SCHEMAS, SURFACES, validateEvent, type TelemetryEvent } from './index.js'
+import { EVENTS, EVENT_SCHEMAS, SURFACES, validateEvent, type EventName } from './index.js'
 import { CANARY_CORPUS, validEventFor } from './test-support.js'
+
+interface EnumCase {
+  readonly name: string
+  readonly event: EventName
+  readonly field: string
+  readonly value: string
+}
+
+const ENUM_CASES: readonly EnumCase[] = [
+  ...EVENTS.flatMap((event) =>
+    Object.entries(EVENT_SCHEMAS[event].fields).flatMap(([field, spec]) =>
+      spec.kind === 'enum'
+        ? spec.values.map((value) => ({
+            name: `${event}.${field}=${value}`,
+            event,
+            field,
+            value,
+          }))
+        : [],
+    ),
+  ),
+  ...SURFACES.map((surface) => ({
+    name: `app_boot.surface=${surface}`,
+    event: 'app_boot' as const,
+    field: 'surface',
+    value: surface,
+  })),
+]
+
+interface BoundedIntRejectCase {
+  readonly name: string
+  readonly event: EventName
+  readonly field: string
+  readonly value: unknown
+  readonly expected: 'out-of-range' | 'wrong-type'
+}
+
+const BOUNDED_INT_REJECT_CASES: readonly BoundedIntRejectCase[] = [
+  {
+    name: 'disclosure_revision below min',
+    event: 'disclosure_shown',
+    field: 'disclosure_revision',
+    value: 0,
+    expected: 'out-of-range',
+  },
+  {
+    name: 'aspects_count above max',
+    event: 'diff_run',
+    field: 'aspects_count',
+    value: 5,
+    expected: 'out-of-range',
+  },
+  {
+    name: 'app_version_major above max',
+    event: 'app_boot',
+    field: 'app_version_major',
+    value: 1000,
+    expected: 'out-of-range',
+  },
+  {
+    name: 'schema_version above max',
+    event: 'app_boot',
+    field: 'schema_version',
+    value: 2,
+    expected: 'out-of-range',
+  },
+  {
+    name: 'aspects_count non-integer',
+    event: 'diff_run',
+    field: 'aspects_count',
+    value: 1.5,
+    expected: 'wrong-type',
+  },
+  {
+    name: 'aspects_count string',
+    event: 'diff_run',
+    field: 'aspects_count',
+    value: '1',
+    expected: 'wrong-type',
+  },
+  {
+    name: 'aspects_count NaN',
+    event: 'diff_run',
+    field: 'aspects_count',
+    value: Number.NaN,
+    expected: 'wrong-type',
+  },
+]
 
 describe('validateEvent — happy path and enum coverage (design §3)', () => {
   it('accepts a valid event for all nine active events', () => {
@@ -13,22 +101,9 @@ describe('validateEvent — happy path and enum coverage (design §3)', () => {
     }
   })
 
-  it('accepts every declared enum member for every payload enum field', () => {
-    for (const event of EVENTS) {
-      for (const [field, spec] of Object.entries(EVENT_SCHEMAS[event].fields)) {
-        if (spec.kind !== 'enum') continue
-        for (const value of spec.values) {
-          const result = validateEvent(validEventFor(event, { [field]: value }))
-          expect(result.ok, `${event}.${field}=${value}`).toBe(true)
-        }
-      }
-    }
-  })
-
-  it('accepts every surface enum member', () => {
-    for (const surface of SURFACES) {
-      expect(validateEvent(validEventFor('app_boot', { surface })).ok, surface).toBe(true)
-    }
+  it.each(ENUM_CASES)('accepts declared enum member $name', ({ event, field, value }) => {
+    const result = validateEvent(validEventFor(event, { [field]: value }))
+    expect(result.ok, `${event}.${field}=${value}`).toBe(true)
   })
 
   it('clamps checks_run above the bound and below zero (design §3.6)', () => {
@@ -47,35 +122,22 @@ describe('validateEvent — happy path and enum coverage (design §3)', () => {
 
   it('clamps client_day into [19000, 40000] (design §3.1)', () => {
     const low = validateEvent(validEventFor('app_boot', { client_day: 0 }))
+    expect(low.ok).toBe(true)
     if (low.ok) expect(low.value.client_day).toBe(19_000)
     const high = validateEvent(validEventFor('app_boot', { client_day: 1_000_000 }))
+    expect(high.ok).toBe(true)
     if (high.ok) expect(high.value.client_day).toBe(40_000)
   })
 
-  it('rejects out-of-range values for non-clamped bounded integers', () => {
-    expect(validateEvent(validEventFor('disclosure_shown', { disclosure_revision: 0 }))).toEqual({
-      ok: false,
-      error: 'out-of-range',
-    })
-    expect(validateEvent(validEventFor('diff_run', { aspects_count: 5 }))).toEqual({
-      ok: false,
-      error: 'out-of-range',
-    })
-    expect(validateEvent(validEventFor('app_boot', { app_version_major: 1000 }))).toEqual({
-      ok: false,
-      error: 'out-of-range',
-    })
-    expect(validateEvent(validEventFor('app_boot', { schema_version: 2 }))).toEqual({
-      ok: false,
-      error: 'out-of-range',
-    })
-  })
-
-  it('rejects a non-integer or non-number for a bounded integer', () => {
-    expect(validateEvent(validEventFor('diff_run', { aspects_count: 1.5 })).ok).toBe(false)
-    expect(validateEvent(validEventFor('diff_run', { aspects_count: '1' })).ok).toBe(false)
-    expect(validateEvent(validEventFor('diff_run', { aspects_count: Number.NaN })).ok).toBe(false)
-  })
+  it.each(BOUNDED_INT_REJECT_CASES)(
+    'rejects bounded integers: $name',
+    ({ event, field, value, expected }) => {
+      expect(validateEvent(validEventFor(event, { [field]: value }))).toEqual({
+        ok: false,
+        error: expected,
+      })
+    },
+  )
 
   it('enforces the exact token grammar', () => {
     const good = validateEvent(
@@ -199,6 +261,13 @@ describe('validateEvent — hostile input and unknown fields (design §9, R1/R11
       }),
     )
     expect(withMessage).toEqual({ ok: false, error: 'unknown-field' })
+    const withStack = validateEvent(
+      validEventFor('dataset_open_failed', {
+        reason_code: 'unknown',
+        stack: 'Error: at /home/user/secret.parquet',
+      }),
+    )
+    expect(withStack).toEqual({ ok: false, error: 'unknown-field' })
     const result = validateEvent(validEventFor('dataset_open_failed', { reason_code: 'unknown' }))
     expect(result.ok).toBe(true)
     if (result.ok && result.value.event === 'dataset_open_failed') {
@@ -210,18 +279,5 @@ describe('validateEvent — hostile input and unknown fields (design §9, R1/R11
     expect(
       validateEvent(validEventFor('dataset_open_failed', { reason_code: 'unknown: SELECT 1' })),
     ).toEqual({ ok: false, error: 'invalid-enum' })
-  })
-})
-
-describe('validateEvent — property: validate∘build round-trips', () => {
-  it('validates a generated event for every active event', () => {
-    for (const event of EVENTS) {
-      const result = validateEvent(validEventFor(event))
-      expect(result.ok, event).toBe(true)
-      if (result.ok) {
-        const typed: TelemetryEvent = result.value
-        expect(typed.event).toBe(event)
-      }
-    }
   })
 })

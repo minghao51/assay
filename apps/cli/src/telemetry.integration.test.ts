@@ -64,22 +64,14 @@ describe('main — disclosure never leaks into byte-pinned surfaces', () => {
     }
   })
 
-  it('ASSAY_NO_TELEMETRY suppresses the disclosure (and all sends)', async () => {
+  it.each<[string, Record<string, string>, string[]]>([
+    ['ASSAY_NO_TELEMETRY=1', { ASSAY_NO_TELEMETRY: '1' }, ['profile']],
+    ['--no-telemetry flag', {}, ['profile', '--no-telemetry']],
+  ])('opt-out suppresses the disclosure (%s)', async (_name, extraEnv, argv) => {
     const { io, stderr } = capture(
-      configEnv({
-        ASSAY_TELEMETRY_ENDPOINT: 'https://collector.example',
-        ASSAY_NO_TELEMETRY: '1',
-      }),
+      configEnv({ ASSAY_TELEMETRY_ENDPOINT: 'https://collector.example', ...extraEnv }),
     )
-    await expect(main(['profile'], io)).rejects.toThrow()
-    expect(stderr.join('')).not.toContain(CLI_DISCLOSURE_COPY)
-  })
-
-  it('--no-telemetry suppresses the disclosure', async () => {
-    const { io, stderr } = capture(
-      configEnv({ ASSAY_TELEMETRY_ENDPOINT: 'https://collector.example' }),
-    )
-    await expect(main(['profile', '--no-telemetry'], io)).rejects.toThrow()
+    await expect(main(argv, io)).rejects.toThrow()
     expect(stderr.join('')).not.toContain(CLI_DISCLOSURE_COPY)
   })
 

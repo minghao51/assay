@@ -19,274 +19,257 @@ const field = (name: string, type: DuckDbType): { name: string; type: DuckDbType
   type,
 })
 
-describe('parseDuckDbType — flat types', () => {
-  it('parses plain primitives', () => {
-    expect(parseDuckDbType('BIGINT')).toEqual(primitive('BIGINT'))
-    expect(parseDuckDbType('VARCHAR')).toEqual(primitive('VARCHAR'))
-    expect(parseDuckDbType('DOUBLE')).toEqual(primitive('DOUBLE'))
-    expect(parseDuckDbType('DATE')).toEqual(primitive('DATE'))
-    expect(parseDuckDbType('BOOLEAN')).toEqual(primitive('BOOLEAN'))
+const FLAT_ROWS: readonly { readonly raw: string; readonly expected: DuckDbType }[] = [
+  { raw: 'BIGINT', expected: primitive('BIGINT') },
+  { raw: 'VARCHAR', expected: primitive('VARCHAR') },
+  { raw: 'DOUBLE', expected: primitive('DOUBLE') },
+  { raw: 'DATE', expected: primitive('DATE') },
+  { raw: 'BOOLEAN', expected: primitive('BOOLEAN') },
+  { raw: 'DECIMAL(21,1)', expected: primitive('DECIMAL(21,1)') },
+  { raw: 'DECIMAL(18, 3)', expected: primitive('DECIMAL(18,3)') },
+  { raw: 'TIMESTAMP(3)', expected: primitive('TIMESTAMP(3)') },
+  { raw: 'TIMESTAMP WITH TIME ZONE', expected: primitive('TIMESTAMP WITH TIME ZONE') },
+  { raw: 'TIME WITH TIME ZONE', expected: primitive('TIME WITH TIME ZONE') },
+  { raw: '  BIGINT  ', expected: primitive('BIGINT') },
+]
+
+describe('parseDuckDbType — flat and structured types', () => {
+  it.each(FLAT_ROWS)('parses flat type "$raw"', ({ raw, expected }) => {
+    expect(parseDuckDbType(raw)).toEqual(expected)
   })
 
-  it('parses parameterized primitives with raw parameter capture', () => {
-    expect(parseDuckDbType('DECIMAL(21,1)')).toEqual(primitive('DECIMAL(21,1)'))
-    expect(parseDuckDbType('DECIMAL(18, 3)')).toEqual(primitive('DECIMAL(18,3)'))
-    expect(parseDuckDbType('TIMESTAMP(3)')).toEqual(primitive('TIMESTAMP(3)'))
-  })
-
-  it('parses multi-word primitives', () => {
-    expect(parseDuckDbType('TIMESTAMP WITH TIME ZONE')).toEqual(
-      primitive('TIMESTAMP WITH TIME ZONE'),
-    )
-    expect(parseDuckDbType('TIME WITH TIME ZONE')).toEqual(primitive('TIME WITH TIME ZONE'))
-  })
-
-  it('is whitespace-insensitive around flat types', () => {
-    expect(parseDuckDbType('  BIGINT  ')).toEqual(primitive('BIGINT'))
-  })
-})
-
-describe('parseDuckDbType — the exact nested.parquet payload type', () => {
-  it('parses the full struct into the navigable tree', () => {
-    expect(parseDuckDbType(NESTED_PARQUET_PAYLOAD)).toEqual({
-      kind: 'struct',
-      fields: [
-        field('name', primitive('VARCHAR')),
-        field('geo', {
-          kind: 'struct',
-          fields: [
-            field('lat', primitive('DECIMAL(21,1)')),
-            field('lon', primitive('DECIMAL(21,1)')),
-          ],
-        }),
-        field('tags', { kind: 'list', element: primitive('VARCHAR'), dimensions: '[]' }),
-        field('scores', {
-          kind: 'struct',
-          fields: [field('q1', primitive('DOUBLE')), field('q2', primitive('INTEGER'))],
-        }),
-      ],
-    })
-  })
-
-  it('parses the flat sibling column type', () => {
-    expect(parseDuckDbType('BIGINT')).toEqual(primitive('BIGINT'))
-  })
-})
-
-describe('parseDuckDbType — quoted field names', () => {
-  it('unquotes quoted field names (DuckDB quotes "name" in nested.parquet)', () => {
-    const parsed = parseDuckDbType('STRUCT("name" VARCHAR, plain INTEGER)')
-    expect(parsed).toEqual({
-      kind: 'struct',
-      fields: [field('name', primitive('VARCHAR')), field('plain', primitive('INTEGER'))],
-    })
-  })
-
-  it('keeps field names with spaces and embedded quotes (DuckDB "" escaping)', () => {
-    const parsed = parseDuckDbType('STRUCT("a b" INTEGER, "c""d" VARCHAR)')
-    expect(parsed).toEqual({
-      kind: 'struct',
-      fields: [field('a b', primitive('INTEGER')), field('c"d', primitive('VARCHAR'))],
-    })
-  })
-
-  it('accepts single-quoted field names', () => {
-    const parsed = parseDuckDbType("STRUCT('weird field' INTEGER)")
-    expect(parsed).toEqual({
-      kind: 'struct',
-      fields: [field('weird field', primitive('INTEGER'))],
-    })
-  })
-})
-
-describe('parseDuckDbType — lists', () => {
-  it('parses an array suffix (VARCHAR[])', () => {
-    expect(parseDuckDbType('VARCHAR[]')).toEqual({
-      kind: 'list',
-      element: primitive('VARCHAR'),
-      dimensions: '[]',
-    })
-  })
-
-  it('parses LIST(…) wrapping', () => {
-    expect(parseDuckDbType('LIST(VARCHAR)')).toEqual({
-      kind: 'list',
-      element: primitive('VARCHAR'),
-      dimensions: '',
-    })
-  })
-
-  it('parses multi-dimensional arrays (INT[][]) and fixed sizes (INT[2][3])', () => {
-    expect(parseDuckDbType('INT[][]')).toEqual({
-      kind: 'list',
-      element: primitive('INT'),
-      dimensions: '[][]',
-    })
-    expect(parseDuckDbType('INT[2][3]')).toEqual({
-      kind: 'list',
-      element: primitive('INT'),
-      dimensions: '[2][3]',
-    })
-  })
-
-  it('parses lists of structs and struct-of-lists (llm.parquet messages shape)', () => {
-    // The real llm.parquet `messages` type from DuckDB 1.5.5 DESCRIBE.
-    const parsed = parseDuckDbType(
-      'STRUCT("role" VARCHAR, "content" VARCHAR, tool_calls STRUCT("name" VARCHAR, args STRUCT(city VARCHAR))[])[]',
-    )
-    expect(parsed).toEqual({
-      kind: 'list',
-      element: {
+  const STRUCTURED_ROWS: readonly {
+    readonly name: string
+    readonly raw: string
+    readonly expected: DuckDbType
+  }[] = [
+    {
+      name: 'nested.parquet payload',
+      raw: NESTED_PARQUET_PAYLOAD,
+      expected: {
         kind: 'struct',
         fields: [
-          field('role', primitive('VARCHAR')),
-          field('content', primitive('VARCHAR')),
-          field('tool_calls', {
-            kind: 'list',
-            element: {
-              kind: 'struct',
-              fields: [
-                field('name', primitive('VARCHAR')),
-                field('args', {
-                  kind: 'struct',
-                  fields: [field('city', primitive('VARCHAR'))],
-                }),
-              ],
-            },
-            dimensions: '[]',
+          field('name', primitive('VARCHAR')),
+          field('geo', {
+            kind: 'struct',
+            fields: [
+              field('lat', primitive('DECIMAL(21,1)')),
+              field('lon', primitive('DECIMAL(21,1)')),
+            ],
+          }),
+          field('tags', { kind: 'list', element: primitive('VARCHAR'), dimensions: '[]' }),
+          field('scores', {
+            kind: 'struct',
+            fields: [field('q1', primitive('DOUBLE')), field('q2', primitive('INTEGER'))],
           }),
         ],
       },
-      dimensions: '[]',
-    })
-  })
+    },
+    // DuckDB quotes "name" in nested.parquet; quoted names are unquoted.
+    {
+      name: 'STRUCT("name" VARCHAR, plain INTEGER)',
+      raw: 'STRUCT("name" VARCHAR, plain INTEGER)',
+      expected: {
+        kind: 'struct',
+        fields: [field('name', primitive('VARCHAR')), field('plain', primitive('INTEGER'))],
+      },
+    },
+    {
+      name: 'STRUCT("a b" INTEGER, "c""d" VARCHAR)',
+      raw: 'STRUCT("a b" INTEGER, "c""d" VARCHAR)',
+      expected: {
+        kind: 'struct',
+        fields: [field('a b', primitive('INTEGER')), field('c"d', primitive('VARCHAR'))],
+      },
+    },
+    {
+      name: "STRUCT('weird field' INTEGER)",
+      raw: "STRUCT('weird field' INTEGER)",
+      expected: {
+        kind: 'struct',
+        fields: [field('weird field', primitive('INTEGER'))],
+      },
+    },
+    {
+      name: 'VARCHAR[]',
+      raw: 'VARCHAR[]',
+      expected: { kind: 'list', element: primitive('VARCHAR'), dimensions: '[]' },
+    },
+    {
+      name: 'LIST(VARCHAR)',
+      raw: 'LIST(VARCHAR)',
+      expected: { kind: 'list', element: primitive('VARCHAR'), dimensions: '' },
+    },
+    {
+      name: 'INT[][]',
+      raw: 'INT[][]',
+      expected: { kind: 'list', element: primitive('INT'), dimensions: '[][]' },
+    },
+    {
+      name: 'INT[2][3]',
+      raw: 'INT[2][3]',
+      expected: { kind: 'list', element: primitive('INT'), dimensions: '[2][3]' },
+    },
+    {
+      // The real llm.parquet `messages` type from DuckDB 1.5.5 DESCRIBE.
+      name: 'llm.parquet messages shape',
+      raw: 'STRUCT("role" VARCHAR, "content" VARCHAR, tool_calls STRUCT("name" VARCHAR, args STRUCT(city VARCHAR))[])[]',
+      expected: {
+        kind: 'list',
+        element: {
+          kind: 'struct',
+          fields: [
+            field('role', primitive('VARCHAR')),
+            field('content', primitive('VARCHAR')),
+            field('tool_calls', {
+              kind: 'list',
+              element: {
+                kind: 'struct',
+                fields: [
+                  field('name', primitive('VARCHAR')),
+                  field('args', {
+                    kind: 'struct',
+                    fields: [field('city', primitive('VARCHAR'))],
+                  }),
+                ],
+              },
+              dimensions: '[]',
+            }),
+          ],
+        },
+        dimensions: '[]',
+      },
+    },
+    {
+      // Field a is itself a list of structs (STRUCT(b VARCHAR[])[]).
+      name: 'STRUCT(a STRUCT(b VARCHAR[])[])[]',
+      raw: 'STRUCT(a STRUCT(b VARCHAR[])[])[]',
+      expected: {
+        kind: 'list',
+        dimensions: '[]',
+        element: {
+          kind: 'struct',
+          fields: [
+            field('a', {
+              kind: 'list',
+              dimensions: '[]',
+              element: {
+                kind: 'struct',
+                fields: [
+                  field('b', { kind: 'list', element: primitive('VARCHAR'), dimensions: '[]' }),
+                ],
+              },
+            }),
+          ],
+        },
+      },
+    },
+    {
+      name: 'MAP(INTEGER, INTEGER)',
+      raw: 'MAP(INTEGER, INTEGER)',
+      expected: {
+        kind: 'map',
+        key: primitive('INTEGER'),
+        value: primitive('INTEGER'),
+      },
+    },
+    {
+      name: 'UNION(v VARCHAR, n INTEGER)',
+      raw: 'UNION(v VARCHAR, n INTEGER)',
+      expected: {
+        kind: 'union',
+        fields: [field('v', primitive('VARCHAR')), field('n', primitive('INTEGER'))],
+      },
+    },
+    {
+      name: 'STRUCT(x INT)[]',
+      raw: 'STRUCT(x INT)[]',
+      expected: {
+        kind: 'list',
+        element: { kind: 'struct', fields: [field('x', primitive('INT'))] },
+        dimensions: '[]',
+      },
+    },
+    {
+      name: 'STRUCT()',
+      raw: 'STRUCT()',
+      expected: { kind: 'struct', fields: [] },
+    },
+  ]
 
-  it('parses deeply nested lists-of-structs', () => {
-    const parsed = parseDuckDbType('STRUCT(a STRUCT(b VARCHAR[])[])[]')
-    expect(parsed.kind).toBe('list')
-    if (parsed.kind !== 'list') return
-    expect(parsed.dimensions).toBe('[]')
-    // Field a is itself a list of structs (STRUCT(b VARCHAR[])[]):
-    const outer = parsed.element
-    expect(outer.kind).toBe('struct')
-    if (outer.kind !== 'struct') return
-    const inner = outer.fields[0]
-    expect(inner?.name).toBe('a')
-    expect(inner?.type.kind).toBe('list')
-    if (inner?.type.kind !== 'list') return
-    expect(inner.type.dimensions).toBe('[]')
-    expect(inner.type.element).toEqual({
-      kind: 'struct',
-      fields: [field('b', { kind: 'list', element: primitive('VARCHAR'), dimensions: '[]' })],
-    })
+  it.each(STRUCTURED_ROWS)('parses structured type $name', ({ raw, expected }) => {
+    expect(parseDuckDbType(raw)).toEqual(expected)
   })
 })
 
-describe('parseDuckDbType — MAP, UNION, edge shapes', () => {
-  it('parses MAP(key, value) with typed halves (real DuckDB output: MAP(INTEGER, INTEGER))', () => {
-    expect(parseDuckDbType('MAP(INTEGER, INTEGER)')).toEqual({
-      kind: 'map',
-      key: primitive('INTEGER'),
-      value: primitive('INTEGER'),
-    })
-  })
-
-  it('parses UNION alternatives like struct fields', () => {
-    expect(parseDuckDbType('UNION(v VARCHAR, n INTEGER)')).toEqual({
-      kind: 'union',
-      fields: [field('v', primitive('VARCHAR')), field('n', primitive('INTEGER'))],
-    })
-  })
-
-  it('parses a struct array suffix (STRUCT(x INT)[])', () => {
-    expect(parseDuckDbType('STRUCT(x INT)[]')).toEqual({
-      kind: 'list',
-      element: { kind: 'struct', fields: [field('x', primitive('INT'))] },
-      dimensions: '[]',
-    })
-  })
-
-  it('parses an empty struct without crashing', () => {
-    expect(parseDuckDbType('STRUCT()')).toEqual({ kind: 'struct', fields: [] })
-  })
-})
-
-describe('parseDuckDbType — graceful degradation (never throws)', () => {
-  it('degrades unknown identifiers to a displayable untyped leaf', () => {
+const DEGRADATION_ROWS: readonly { readonly input: string; readonly expected: DuckDbType }[] = [
+  {
     // Well-formed but unknown identifiers become opaque leaf labels — the
     // panel can still show them; 'unknown' is reserved for grammar violations.
-    expect(parseDuckDbType('WEIRD_TYPE')).toEqual(primitive('WEIRD_TYPE'))
-  })
-
-  it('degrades the empty string to a raw leaf', () => {
-    expect(parseDuckDbType('')).toEqual({ kind: 'unknown', raw: '' })
-  })
-
-  it('degrades whitespace-only input to a raw leaf', () => {
-    expect(parseDuckDbType('   ')).toEqual({ kind: 'unknown', raw: '   ' })
-  })
-
-  it('degrades unbalanced delimiters to a raw leaf', () => {
-    for (const raw of ['STRUCT(', 'STRUCT("a" VARCHAR', 'VARCHAR]', '(((']) {
-      const parsed = parseDuckDbType(raw)
-      expect(parsed.kind, raw).toBe('unknown')
-      if (parsed.kind === 'unknown') expect(parsed.raw).toBe(raw)
-    }
-  })
-
-  it('degrades field lists missing types / separators to a raw leaf', () => {
-    for (const raw of ['STRUCT("a")', 'STRUCT(a VARCHAR b INTEGER)', 'STRUCT( VARCHAR)']) {
-      expect(parseDuckDbType(raw).kind, raw).toBe('unknown')
-    }
-  })
-
-  it('degrades trailing garbage after a complete type to a raw leaf', () => {
-    expect(parseDuckDbType('BIGINT garbage )').kind).toBe('unknown')
-    expect(parseDuckDbType('STRUCT(a INT) extra').kind).toBe('unknown')
-  })
-
-  it('degrades stray special characters to a raw leaf', () => {
-    for (const raw of ['???', 'INT; DROP TABLE', '$%$', 'INT@', 'VARCHAR!', 'a.b.c']) {
-      expect(parseDuckDbType(raw).kind, raw).toBe('unknown')
-    }
-  })
-
-  it('still parses the structural keyword itself when no parens follow', () => {
+    input: 'WEIRD_TYPE',
+    expected: primitive('WEIRD_TYPE'),
+  },
+  { input: '', expected: { kind: 'unknown', raw: '' } },
+  { input: '   ', expected: { kind: 'unknown', raw: '   ' } },
+  { input: 'STRUCT(', expected: { kind: 'unknown', raw: 'STRUCT(' } },
+  { input: 'STRUCT("a" VARCHAR', expected: { kind: 'unknown', raw: 'STRUCT("a" VARCHAR' } },
+  { input: 'VARCHAR]', expected: { kind: 'unknown', raw: 'VARCHAR]' } },
+  { input: '(((', expected: { kind: 'unknown', raw: '(((' } },
+  { input: 'STRUCT("a")', expected: { kind: 'unknown', raw: 'STRUCT("a")' } },
+  {
+    input: 'STRUCT(a VARCHAR b INTEGER)',
+    expected: { kind: 'unknown', raw: 'STRUCT(a VARCHAR b INTEGER)' },
+  },
+  { input: 'STRUCT( VARCHAR)', expected: { kind: 'unknown', raw: 'STRUCT( VARCHAR)' } },
+  {
+    input: 'BIGINT garbage )',
+    expected: { kind: 'unknown', raw: 'BIGINT garbage )' },
+  },
+  {
+    input: 'STRUCT(a INT) extra',
+    expected: { kind: 'unknown', raw: 'STRUCT(a INT) extra' },
+  },
+  { input: '???', expected: { kind: 'unknown', raw: '???' } },
+  { input: 'INT; DROP TABLE', expected: { kind: 'unknown', raw: 'INT; DROP TABLE' } },
+  { input: '$%$', expected: { kind: 'unknown', raw: '$%$' } },
+  { input: 'INT@', expected: { kind: 'unknown', raw: 'INT@' } },
+  { input: 'VARCHAR!', expected: { kind: 'unknown', raw: 'VARCHAR!' } },
+  { input: 'a.b.c', expected: { kind: 'unknown', raw: 'a.b.c' } },
+  {
     // 'STRUCT' without parens is not the grammar's struct — a leaf label is
     // a better degradation than a crash, and keeps future types displayable.
-    expect(parseDuckDbType('STRUCT')).toEqual(primitive('STRUCT'))
+    input: 'STRUCT',
+    expected: primitive('STRUCT'),
+  },
+]
+
+describe('parseDuckDbType — graceful degradation (never throws)', () => {
+  it.each(DEGRADATION_ROWS)('degrades or labels input "$input"', ({ input, expected }) => {
+    expect(parseDuckDbType(input)).toEqual(expected)
   })
 })
 
+const FORMAT_ROWS: readonly { readonly input: string; readonly expected: string }[] = [
+  { input: 'BIGINT', expected: 'BIGINT' },
+  { input: 'DECIMAL(21,1)', expected: 'DECIMAL(21,1)' },
+  { input: 'TIMESTAMP WITH TIME ZONE', expected: 'TIMESTAMP WITH TIME ZONE' },
+  { input: 'VARCHAR[]', expected: 'VARCHAR[]' },
+  { input: 'INT[2][3]', expected: 'INT[2][3]' },
+  { input: 'MAP(INTEGER, INTEGER)', expected: 'MAP(INTEGER, INTEGER)' },
+  { input: 'UNION(v VARCHAR, n INTEGER)', expected: 'UNION(v VARCHAR, n INTEGER)' },
+  {
+    input: 'STRUCT(a INT, b STRUCT(c VARCHAR[]), d STRUCT(x INT)[])',
+    expected: 'STRUCT(a INT, b STRUCT(c VARCHAR[]), d STRUCT(x INT)[])',
+  },
+  { input: 'LIST(VARCHAR)', expected: 'VARCHAR[]' },
+  { input: 'STRUCT("name" VARCHAR)', expected: 'STRUCT(name VARCHAR)' },
+  { input: 'STRUCT("a b" INTEGER)', expected: 'STRUCT("a b" INTEGER)' },
+  { input: 'STRUCT("c""d" VARCHAR)', expected: 'STRUCT("c""d" VARCHAR)' },
+  { input: 'STRUCT(', expected: 'STRUCT(' },
+]
+
 describe('formatDuckDbType — canonical rendering', () => {
-  it('round-trips types without quoted field names', () => {
-    for (const raw of [
-      'BIGINT',
-      'DECIMAL(21,1)',
-      'TIMESTAMP WITH TIME ZONE',
-      'VARCHAR[]',
-      'INT[2][3]',
-      'MAP(INTEGER, INTEGER)',
-      'UNION(v VARCHAR, n INTEGER)',
-      'STRUCT(a INT, b STRUCT(c VARCHAR[]), d STRUCT(x INT)[])',
-    ]) {
-      expect(formatDuckDbType(parseDuckDbType(raw)), raw).toBe(raw)
-    }
-  })
-
-  it('canonicalizes LIST(T) wrapping to the T[] suffix form', () => {
-    expect(formatDuckDbType(parseDuckDbType('LIST(VARCHAR)'))).toBe('VARCHAR[]')
-  })
-
-  it('renders quoted names only when they are not plain identifiers', () => {
-    expect(formatDuckDbType(parseDuckDbType('STRUCT("name" VARCHAR)'))).toBe('STRUCT(name VARCHAR)')
-    expect(formatDuckDbType(parseDuckDbType('STRUCT("a b" INTEGER)'))).toBe('STRUCT("a b" INTEGER)')
-    expect(formatDuckDbType(parseDuckDbType('STRUCT("c""d" VARCHAR)'))).toBe(
-      'STRUCT("c""d" VARCHAR)',
-    )
-  })
-
-  it('renders unknown leaves verbatim', () => {
-    expect(formatDuckDbType(parseDuckDbType('STRUCT('))).toBe('STRUCT(')
+  it.each(FORMAT_ROWS)('formats "$input" as "$expected"', ({ input, expected }) => {
+    expect(formatDuckDbType(parseDuckDbType(input))).toBe(expected)
   })
 })

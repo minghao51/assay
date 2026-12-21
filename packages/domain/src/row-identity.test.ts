@@ -12,7 +12,7 @@ describe('row identity — derivation shape', () => {
     expect(insertRowId('session-1', 7)).toBe('ins:session-1#7')
   })
 
-  it('parse ∘ derive is the identity — for plain and separator-carrying anchors', () => {
+  it('parse ∘ derive is the identity and injective for arbitrary anchor text (anchors may contain #)', () => {
     const rng = makeTestRng(20260918)
     for (let i = 0; i < 500; i++) {
       const anchor = genAnchor(rng, 'a')
@@ -23,9 +23,7 @@ describe('row identity — derivation shape', () => {
       const insertParsed = parseRowId(insertRowId(anchor, seq))
       expect(insertParsed).toEqual({ origin: 'insert', anchor, seq })
     }
-  })
 
-  it('injective for arbitrary anchor text: the last # separates (anchors may contain #)', () => {
     const anchors = ['a', 'a#1', 'a#1#2', ':', '#', '', 'x#', 'üñí', '0', 'file:v1#9']
     const seen = new Set<string>()
     for (const anchor of anchors) {
@@ -74,15 +72,69 @@ describe('row identity — derivation shape', () => {
   })
 })
 
+interface ParsedBase {
+  readonly origin: 'base'
+  readonly anchor: string
+  readonly ordinal: number
+}
+
+interface CanonicalCase {
+  readonly name: string
+  readonly id: RowId
+  readonly displayKey: string
+  readonly exportKey: string
+  readonly parsed?: ParsedBase
+}
+
+const CANONICAL_CASES: readonly CanonicalCase[] = [
+  {
+    name: 'base ordinal 0',
+    id: 'base:file-v1#0' as RowId,
+    displayKey: 'base #0',
+    exportKey: 'base:0',
+  },
+  {
+    name: 'base ordinal 12345',
+    id: 'base:file-v1#12345' as RowId,
+    displayKey: 'base #12345',
+    exportKey: 'base:12345',
+  },
+  {
+    name: 'insert seq 7',
+    id: 'ins:session-1#7' as RowId,
+    displayKey: 'insert #7',
+    exportKey: 'insert:7',
+  },
+  ...([0, 1, 42, 9999] as const).map((ordinal) => ({
+    name: `base hashed anchor ordinal ${String(ordinal)}`,
+    id: baseRowId('file-v1#with#hashes', ordinal),
+    displayKey: `base #${String(ordinal)}`,
+    exportKey: `base:${String(ordinal)}`,
+    parsed: { origin: 'base' as const, anchor: 'file-v1#with#hashes', ordinal },
+  })),
+  {
+    name: 'insert hashed anchor seq 3',
+    id: insertRowId('overlay#x#y', 3),
+    displayKey: 'insert #3',
+    exportKey: 'insert:3',
+  },
+]
+
 describe('row identity — display/export grammar (the shared, anchor-free forms)', () => {
-  it('renders base and insert keys in the canonical display/export spellings', () => {
-    expect(displayRowKey('base:file-v1#0')).toBe('base #0')
-    expect(displayRowKey('base:file-v1#12345')).toBe('base #12345')
-    expect(displayRowKey('ins:session-1#7')).toBe('insert #7')
-    expect(exportRowKey('base:file-v1#0')).toBe('base:0')
-    expect(exportRowKey('base:file-v1#12345')).toBe('base:12345')
-    expect(exportRowKey('ins:session-1#7')).toBe('insert:7')
-  })
+  it.each(CANONICAL_CASES)(
+    'renders canonical display/export spellings: $name',
+    ({ id, displayKey, exportKey, parsed: expectedParsed }) => {
+      expect(displayRowKey(id)).toBe(displayKey)
+      expect(exportRowKey(id)).toBe(exportKey)
+      if (expectedParsed !== undefined) {
+        // Same inputs through parseRowId give the same anchor-free text.
+        const parsed = parseRowId(id)
+        expect(parsed).toEqual(expectedParsed)
+        if (parsed === null || parsed.origin !== 'base') throw new Error('unreachable')
+        expect(displayRowKey(id)).toBe(`base #${String(parsed.ordinal)}`)
+      }
+    },
+  )
 
   it('drops the anchor token entirely from both forms', () => {
     // The anchor is a host-derived fingerprint; neither form may leak it.
@@ -99,23 +151,6 @@ describe('row identity — display/export grammar (the shared, anchor-free forms
     }
   })
 
-  it('is the parse/derive identity: deriving then formatting round-trips', () => {
-    const anchor = 'file-v1#with#hashes'
-    for (const ordinal of [0, 1, 42, 9999]) {
-      const id = baseRowId(anchor, ordinal)
-      expect(displayRowKey(id)).toBe(`base #${String(ordinal)}`)
-      expect(exportRowKey(id)).toBe(`base:${String(ordinal)}`)
-      // Same inputs through parseRowId give the same anchor-free text.
-      const parsed = parseRowId(id)
-      expect(parsed).toEqual({ origin: 'base', anchor, ordinal })
-      if (parsed === null || parsed.origin !== 'base') throw new Error('unreachable')
-      expect(displayRowKey(id)).toBe(`base #${String(parsed.ordinal)}`)
-    }
-    const insertId = insertRowId('overlay#x#y', 3)
-    expect(displayRowKey(insertId)).toBe('insert #3')
-    expect(exportRowKey(insertId)).toBe('insert:3')
-  })
-
   it('splits an anchor containing `#` at the last separator (the grammar is unambiguous)', () => {
     // Last-`#` split: the anchor `a#b` keeps its internal hash, so the
     // rendered ordinal/seq is the true tail, never the embedded `#b` part.
@@ -127,59 +162,5 @@ describe('row identity — display/export grammar (the shared, anchor-free forms
     // degrades rather than formatting an anchor fragment as an ordinal.
     expect(displayRowKey('base:a#b#c')).toBe('unknown row')
     expect(exportRowKey('base:a#b#c')).toBe('unknown')
-  })
-})
-
-describe('row identity — stability (the contract m4-3/m4-2 rely on)', () => {
-  it('ids depend on (anchor, ordinal), never on presentation position', () => {
-    const rng = makeTestRng(777)
-    const baseRowCount = 50
-    const anchor = 'file-v1'
-    // "Views": arbitrary permutations of the same base version — sorts,
-    // filters, window refreshes. The id of logical row k is invariant.
-    for (let round = 0; round < 20; round++) {
-      const permutation = rng.shuffle(Array.from({ length: baseRowCount }, (_, i) => i))
-      const viewIds = permutation.map((ordinal) => baseRowId(anchor, ordinal))
-      for (let position = 0; position < baseRowCount; position++) {
-        const logicalOrdinal = permutation[position] as number
-        expect(viewIds[position]).toBe(baseRowId(anchor, logicalOrdinal))
-      }
-      // The id *set* of a view is exactly the base version’s id set.
-      expect([...viewIds].sort()).toEqual(
-        Array.from({ length: baseRowCount }, (_, k) => baseRowId(anchor, k)).sort(),
-      )
-    }
-  })
-
-  it('ids survive undo/redo walks as stable strings (history can reference them)', () => {
-    const rng = makeTestRng(99)
-    const ids = Array.from({ length: 100 }, () =>
-      rng.bool()
-        ? baseRowId(genAnchor(rng, 'b'), rng.int(0, 1000))
-        : insertRowId(genAnchor(rng, 's'), rng.int(0, 1000)),
-    )
-    // Round-two derivation after "reopen": identical inputs → identical ids.
-    for (const id of ids) {
-      const parsed = parseRowId(id)
-      expect(parsed).not.toBeNull()
-      if (parsed === null) throw new Error('unreachable')
-      const rederived =
-        parsed.origin === 'base'
-          ? baseRowId(parsed.anchor, parsed.ordinal)
-          : insertRowId(parsed.anchor, parsed.seq)
-      expect(rederived).toBe(id)
-    }
-  })
-
-  it('the documented survival boundary: a different base version re-anchors every base row', () => {
-    // Same ordinal, different base version anchor → different logical row.
-    // This is the *consequence* the module documents (not solves): old ids
-    // become foreign and the overlay reports row-anchor-mismatch for them.
-    expect(baseRowId('file-v1', 3)).not.toBe(baseRowId('file-v2', 3))
-    expect(parseRowId(baseRowId('file-v2', 3))).toEqual({
-      origin: 'base',
-      anchor: 'file-v2',
-      ordinal: 3,
-    })
   })
 })

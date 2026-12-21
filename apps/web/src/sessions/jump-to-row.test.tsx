@@ -63,118 +63,144 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-function renderValidation(navigateToRow: NavigateToRow) {
+function renderValidation(
+  navigateToRow: NavigateToRow,
+  historyRef: { current: TransformationHistory } = HISTORY_REF,
+  overlayRevision = 0,
+) {
   return renderHook(() =>
     useValidationSession({
       phase: PHASE,
       session: SESSION,
-      historyRef: HISTORY_REF,
+      historyRef,
       overlayRef: { current: null },
-      overlayRevision: 0,
+      overlayRevision,
       sourceIdentityRef: { current: null },
       navigateToRow,
     }),
   )
 }
 
-function renderDiff(navigateToRow: NavigateToRow) {
+function renderDiff(
+  navigateToRow: NavigateToRow,
+  historyRef: { current: TransformationHistory } = HISTORY_REF,
+  overlayRevision = 0,
+) {
   return renderHook(() =>
     useDiffSession({
       phase: PHASE,
       session: SESSION,
-      historyRef: HISTORY_REF,
+      historyRef,
       overlayRef: { current: null },
-      overlayRevision: 0,
+      overlayRevision,
       sourceIdentityRef: { current: null },
       navigateToRow,
     }),
   )
 }
 
-describe('ug-12 — validation jump labels the row with its domain display key', () => {
-  it('passes the resolved index plus displayRowKey, never the raw/export form', () => {
+// Both valid-jump paths: each row names the hook, the sample key and the exact
+// (effective index, display key) pair the channel must receive.
+const VALID_JUMP_ROWS: readonly {
+  readonly name: string
+  readonly hook: 'validation' | 'diff'
+  readonly historyRef: { current: TransformationHistory }
+  readonly overlayRevision: number
+  readonly rowKey: string
+  readonly expectedIndex: number
+  readonly expectedLabel: string
+}[] = [
+  {
+    name: 'validation base row hands over its effective index and display key',
+    hook: 'validation',
+    historyRef: HISTORY_REF,
+    overlayRevision: 0,
+    rowKey: 'base:fv-2-1000#2',
+    expectedIndex: 2,
+    expectedLabel: 'base #2',
+  },
+  {
+    name: 'validation inserted row is labelled insert #N with its effective index',
+    hook: 'validation',
+    historyRef: { current: historyWithAppend() },
+    overlayRevision: 1,
+    rowKey: 'ins:ov-1#3',
+    expectedIndex: 3,
+    expectedLabel: 'insert #3',
+  },
+  {
+    name: 'diff base row hands over its effective index and display key',
+    hook: 'diff',
+    historyRef: HISTORY_REF,
+    overlayRevision: 0,
+    rowKey: 'base:fv-2-1000#2',
+    expectedIndex: 2,
+    expectedLabel: 'base #2',
+  },
+]
+
+describe('ug-12 — jump handlers hand over the domain display key', () => {
+  it.each(VALID_JUMP_ROWS)('$name', (row) => {
     const navigateToRow = vi.fn()
-    const { result } = renderValidation(navigateToRow)
-
-    act(() => {
-      result.current.handleJumpToSample('base:fv-2-1000#2')
-    })
-
+    if (row.hook === 'validation') {
+      const { result } = renderValidation(navigateToRow, row.historyRef, row.overlayRevision)
+      act(() => {
+        result.current.handleJumpToSample(row.rowKey)
+      })
+      expect(result.current.jumpError).toBeNull()
+    } else {
+      const { result } = renderDiff(navigateToRow, row.historyRef, row.overlayRevision)
+      act(() => {
+        result.current.handleJumpToDiffSample(row.rowKey)
+      })
+      expect(result.current.diffJumpError).toBeNull()
+    }
     expect(navigateToRow).toHaveBeenCalledTimes(1)
     // `base #2` is the display grammar; `base:2` is the export form and a bare
-    // `2` is the effective row index — both must never be the label.
-    expect(navigateToRow).toHaveBeenCalledWith(2, 'base #2')
-    expect(navigateToRow.mock.calls[0]?.[1]).not.toBe('base:2')
-    expect(navigateToRow.mock.calls[0]?.[1]).not.toBe(2)
-    expect(result.current.jumpError).toBeNull()
-  })
-
-  it('labels an inserted row `insert #N` while handing over its effective index', () => {
-    const navigateToRow = vi.fn()
-    const historyRef = { current: historyWithAppend() }
-    const { result } = renderHook(() =>
-      useValidationSession({
-        phase: PHASE,
-        session: SESSION,
-        historyRef,
-        overlayRef: { current: null },
-        overlayRevision: 1,
-        sourceIdentityRef: { current: null },
-        navigateToRow,
-      }),
-    )
-
-    act(() => {
-      result.current.handleJumpToSample('ins:ov-1#3')
-    })
-
-    // The insert appends after the three base rows: effective index 3, and
-    // the domain display grammar names it `insert #3`.
-    expect(navigateToRow).toHaveBeenCalledWith(3, 'insert #3')
-  })
-
-  it('a failed jump keeps the existing jumpError flow and announces nothing', () => {
-    const navigateToRow = vi.fn()
-    const { result } = renderValidation(navigateToRow)
-
-    act(() => {
-      result.current.handleJumpToSample('base:fv-2-1000#9')
-    })
-
-    expect(navigateToRow).not.toHaveBeenCalled()
-    expect(result.current.jumpError).toBe(
-      'That row is no longer in the current view — it may have been deleted after the verdict was computed. Re-validate for a fresh report.',
-    )
+    // `2` is the effective row index — the exact-argument assertion pins both
+    // arguments, so the former negative assertions were tautological.
+    expect(navigateToRow).toHaveBeenCalledWith(row.expectedIndex, row.expectedLabel)
   })
 })
 
-describe('ug-12 — diff jump labels the row with its domain display key', () => {
-  it('passes the resolved index plus displayRowKey, never the raw/export form', () => {
-    const navigateToRow = vi.fn()
-    const { result } = renderDiff(navigateToRow)
-
-    act(() => {
-      result.current.handleJumpToDiffSample('base:fv-2-1000#2')
-    })
-
-    expect(navigateToRow).toHaveBeenCalledTimes(1)
-    expect(navigateToRow).toHaveBeenCalledWith(2, 'base #2')
-    expect(navigateToRow.mock.calls[0]?.[1]).not.toBe('base:2')
-    expect(navigateToRow.mock.calls[0]?.[1]).not.toBe(2)
-    expect(result.current.diffJumpError).toBeNull()
-  })
-
-  it('a failed diff jump keeps diffJumpError and announces nothing', () => {
-    const navigateToRow = vi.fn()
-    const { result } = renderDiff(navigateToRow)
-
-    act(() => {
-      result.current.handleJumpToDiffSample('base:fv-2-1000#9')
-    })
-
-    expect(navigateToRow).not.toHaveBeenCalled()
-    expect(result.current.diffJumpError).toBe(
+const FAILED_JUMP_ROWS: readonly {
+  readonly name: string
+  readonly hook: 'validation' | 'diff'
+  readonly rowKey: string
+  readonly expectedMessage: string
+}[] = [
+  {
+    name: 'a failed validation jump keeps the existing jumpError flow and announces nothing',
+    hook: 'validation',
+    rowKey: 'base:fv-2-1000#9',
+    expectedMessage:
+      'That row is no longer in the current view — it may have been deleted after the verdict was computed. Re-validate for a fresh report.',
+  },
+  {
+    name: 'a failed diff jump keeps diffJumpError and announces nothing',
+    hook: 'diff',
+    rowKey: 'base:fv-2-1000#9',
+    expectedMessage:
       'That row is no longer in the current view — it may have been deleted or changed after the diff ran. Run the diff again for a fresh report.',
-    )
+  },
+]
+
+describe('ug-12 — failed jumps keep the existing error flow and announce nothing', () => {
+  it.each(FAILED_JUMP_ROWS)('$name', (row) => {
+    const navigateToRow = vi.fn()
+    if (row.hook === 'validation') {
+      const { result } = renderValidation(navigateToRow)
+      act(() => {
+        result.current.handleJumpToSample(row.rowKey)
+      })
+      expect(result.current.jumpError).toBe(row.expectedMessage)
+    } else {
+      const { result } = renderDiff(navigateToRow)
+      act(() => {
+        result.current.handleJumpToDiffSample(row.rowKey)
+      })
+      expect(result.current.diffJumpError).toBe(row.expectedMessage)
+    }
+    expect(navigateToRow).not.toHaveBeenCalled()
   })
 })

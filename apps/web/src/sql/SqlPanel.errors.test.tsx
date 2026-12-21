@@ -3,9 +3,10 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TelemetryProvider } from '../telemetry/TelemetryContext'
-import type { WebTelemetryRuntime } from '../telemetry/runtime'
 import { SqlPanel } from './SqlPanel'
 import type { SqlRunRequest } from './SqlPanel'
+import { SQL_PAGE_SIZE } from './paged-query'
+import { fakeRuntime } from '../testing/fake-runtime'
 
 /**
  * UG-30 pins for the SQL pane's TWO error paths: an engine rejection and the
@@ -19,22 +20,6 @@ const h = vi.hoisted(() => ({ query: vi.fn() }))
 vi.mock('../lib/engine', () => ({
   engineClient: { query: h.query },
 }))
-
-function fakeRuntime(): WebTelemetryRuntime {
-  return {
-    surface: 'web',
-    hardOff: false,
-    endpointConfigured: true,
-    emit: vi.fn(),
-    flush: vi.fn(async () => undefined),
-    getPreference: () => 'on',
-    setPreference: vi.fn(),
-    isEnabledNow: () => true,
-    shouldShowDisclosure: () => false,
-    markDisclosureShown: vi.fn(),
-    dispose: vi.fn(),
-  }
-}
 
 const allowRequest = (): boolean => true
 
@@ -67,13 +52,13 @@ describe('UG-30 — SQL errors are framed and single-line', () => {
 
     const error = await screen.findByTestId('sql-error')
     expect(error.getAttribute('role')).toBe('alert')
+    // Exact equality against the framed single-line message is the whole
+    // pin: it already proves the newline/`LINE 1` remnants of the engine
+    // diagnostic are gone, so those assertions are not repeated here.
     expect(error.textContent).toBe(
       'The query could not run: Binder Error: Referenced column "nope" not found in FROM clause. ' +
         'The dataset and its staged changes are unchanged.',
     )
-    expect(error.textContent).not.toMatch(/\r|\n/)
-    expect(error.textContent).not.toContain('LINE 1')
-    expect(document.body.textContent).not.toContain('LINE 1')
   })
 
   it('frames the client-side composition rejection the same way', async () => {
@@ -96,14 +81,15 @@ describe('EW-02D — the SQL hint names the file-as-opened scope', () => {
   it('ends the hint paragraph with the appended scope sentence and still pins the page-size literal', () => {
     renderPanel()
     const hint = screen.getByTestId('sql-hint')
-    // The FULL textContent ends with the accepted EW-02D sentence (literal —
-    // no constant is imported from the component).
-    expect(
-      hint.textContent?.endsWith(
-        'Original file — edits not applied. Grid filters are not applied.',
-      ),
-    ).toBe(true)
-    // The pre-existing pager fact stays a literal in the same paragraph.
-    expect(hint.textContent).toContain('50 rows per page')
+    // The accepted EW-02D scope sentence is PRESENT in the hint — the honesty
+    // contract (the user must not believe grid filters or edits were applied).
+    // Presence only: where the sentence sits inside the paragraph is a layout
+    // choice, so reordering it is not a failure.
+    expect(hint.textContent).toContain(
+      'Original file — edits not applied. Grid filters are not applied.',
+    )
+    // The pager fact is composed from the same page-size constant the pager
+    // uses, so the hint cannot drift away from the real page size.
+    expect(hint.textContent).toContain(`${String(SQL_PAGE_SIZE)} rows per page`)
   })
 })

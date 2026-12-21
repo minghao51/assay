@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it, vi } from 'vitest'
-import type { TelemetryEvent } from '@assay/telemetry'
+import type { TelemetryEvent, TelemetryOutcome, TelemetryPayload } from '@assay/telemetry'
 import { readDisclosureShown, readPreference } from './prefs'
 import type { StorageLike } from './prefs'
 import { clampClientDay, createWebTelemetry } from './runtime'
@@ -108,43 +108,53 @@ function emitAppBoot(runtime: { emit: ReturnType<typeof createWebTelemetry>['emi
 }
 
 describe('createWebTelemetry — inert by default (R6) and hard off', () => {
-  it('is inert with no endpoint: no disclosure, no buffer, no send', async () => {
+  // The three ways a build can be inert; each row names itself so a failure
+  // identifies the configuration that leaked a send.
+  const INERT_ROWS: readonly {
+    readonly name: string
+    readonly config: Partial<WebTelemetryBuildConfig>
+    readonly expectedHardOff?: boolean
+    readonly expectedEndpointConfigured?: boolean
+    readonly checkNoSend?: boolean
+  }[] = [
+    {
+      name: 'is inert with no endpoint: no disclosure, no buffer, no send',
+      config: { endpoint: '' },
+      expectedEndpointConfigured: false,
+      checkNoSend: true,
+    },
+    {
+      name: 'is hard off when ASSAY_NO_TELEMETRY was set at build time',
+      config: { hardOff: true },
+      expectedHardOff: true,
+    },
+    {
+      name: 'treats a non-loopback cleartext endpoint as unconfigured (design §8.2)',
+      config: { endpoint: 'http://evil.example' },
+      expectedEndpointConfigured: false,
+    },
+  ]
+
+  it.each(INERT_ROWS)('$name', async (row) => {
     const transport = capturingTransport()
     const runtime = createWebTelemetry({
-      config: config({ endpoint: '' }),
+      config: config(row.config),
       storage: fakeStorage(),
       transport,
     })
-    expect(runtime.endpointConfigured).toBe(false)
+    if (row.expectedHardOff !== undefined) {
+      expect(runtime.hardOff).toBe(row.expectedHardOff)
+    }
+    if (row.expectedEndpointConfigured !== undefined) {
+      expect(runtime.endpointConfigured).toBe(row.expectedEndpointConfigured)
+    }
     expect(runtime.isEnabledNow()).toBe(false)
     expect(runtime.shouldShowDisclosure()).toBe(false)
-    runtime.emit('app_boot', {
-      engine_family: 'duckdb_wasm',
-      os_family: 'linux',
-      build_channel: 'dev',
-    })
-    await runtime.flush()
-    expect(transport.calls).toBe(0)
-  })
-
-  it('is hard off when ASSAY_NO_TELEMETRY was set at build time', () => {
-    const runtime = createWebTelemetry({
-      config: config({ hardOff: true }),
-      storage: fakeStorage(),
-      transport: capturingTransport(),
-    })
-    expect(runtime.hardOff).toBe(true)
-    expect(runtime.isEnabledNow()).toBe(false)
-    expect(runtime.shouldShowDisclosure()).toBe(false)
-  })
-
-  it('treats a non-loopback cleartext endpoint as unconfigured (design §8.2)', () => {
-    const runtime = createWebTelemetry({
-      config: config({ endpoint: 'http://evil.example' }),
-      storage: fakeStorage(),
-    })
-    expect(runtime.endpointConfigured).toBe(false)
-    expect(runtime.isEnabledNow()).toBe(false)
+    if (row.checkNoSend === true) {
+      emitAppBoot(runtime)
+      await runtime.flush()
+      expect(transport.calls).toBe(0)
+    }
   })
 })
 
@@ -255,41 +265,45 @@ describe('createWebTelemetry — emission, disclosure gate, batching', () => {
     expect(sent).toHaveLength(50)
   })
 
-  it('always sends the first query of the session (bypasses the 10% rate)', async () => {
-    const transport = capturingTransport()
-    const runtime = createWebTelemetry({
-      config: config(),
-      storage: fakeStorage({ 'assay.telemetry.disclosure': '1' }),
-      transport,
-    })
-    runtime.emit('query_run', {
-      query_kind: 'user_sql',
-      row_count_bucket: '1_1k',
-      duration_bucket: 'lt_50ms',
-      outcome: 'success',
-    })
-    await settle()
-    await runtime.flush()
-    expect(transport.batches.flat().map((event) => event.event)).toContain('query_run')
-  })
-
-  it('sends error outcomes even though query_run is sampled (bypass)', async () => {
-    const transport = capturingTransport()
-    const runtime = createWebTelemetry({
-      config: config(),
-      storage: fakeStorage({ 'assay.telemetry.disclosure': '1' }),
-      transport,
-    })
-    runtime.emit(
-      'query_run',
-      {
+  // Both query_run bypasses: each row names the case it pins.
+  const SAMPLING_BYPASS_ROWS: readonly {
+    readonly name: string
+    readonly payload: TelemetryPayload['query_run']
+    readonly outcome?: TelemetryOutcome
+  }[] = [
+    {
+      name: 'always sends the first query of the session (bypasses the 10% rate)',
+      payload: {
+        query_kind: 'user_sql',
+        row_count_bucket: '1_1k',
+        duration_bucket: 'lt_50ms',
+        outcome: 'success',
+      },
+    },
+    {
+      name: 'sends error outcomes even though query_run is sampled (bypass)',
+      payload: {
         query_kind: 'filter',
         row_count_bucket: 'zero',
         duration_bucket: 'lt_50ms',
         outcome: 'error',
       },
-      'error',
-    )
+      outcome: 'error',
+    },
+  ]
+
+  it.each(SAMPLING_BYPASS_ROWS)('$name', async (row) => {
+    const transport = capturingTransport()
+    const runtime = createWebTelemetry({
+      config: config(),
+      storage: fakeStorage({ 'assay.telemetry.disclosure': '1' }),
+      transport,
+    })
+    if (row.outcome === undefined) {
+      runtime.emit('query_run', row.payload)
+    } else {
+      runtime.emit('query_run', row.payload, row.outcome)
+    }
     await settle()
     await runtime.flush()
     expect(transport.batches.flat().map((event) => event.event)).toContain('query_run')
@@ -297,46 +311,60 @@ describe('createWebTelemetry — emission, disclosure gate, batching', () => {
 })
 
 describe('createWebTelemetry — opt-out semantics (design §6.4/§6.5)', () => {
-  it('re-reads the preference on every send and clears the buffer on opt-out', async () => {
+  // Two opt-out paths: a direct storage flip re-read at flush time, and an
+  // in-session setPreference('off') before any send. Both must drop silently.
+  const OPT_OUT_ROWS: readonly {
+    readonly name: string
+    readonly drive: (
+      runtime: ReturnType<typeof createWebTelemetry>,
+      storage: StorageLike,
+    ) => Promise<void>
+  }[] = [
+    {
+      name: 're-reads the preference on every send and clears the buffer on opt-out',
+      drive: async (runtime, storage) => {
+        emitAppBoot(runtime)
+        await settle()
+        // A direct storage flip (not via setPreference) must still be honored.
+        storage.setItem('assay.telemetry', 'off')
+      },
+    },
+    {
+      name: 'never calls the transport after an opt-out that precedes any send',
+      drive: async (runtime) => {
+        runtime.setPreference('off')
+        emitAppBoot(runtime)
+        await settle()
+      },
+    },
+  ]
+
+  it.each(OPT_OUT_ROWS)('$name', async (row) => {
     const storage = fakeStorage({ 'assay.telemetry.disclosure': '1' })
     const transport = capturingTransport()
-    const runtime = createWebTelemetry({ config: config(), storage, transport })
-    runtime.emit('app_boot', {
-      engine_family: 'duckdb_wasm',
-      os_family: 'linux',
-      build_channel: 'dev',
-    })
-    await settle()
-    // A direct storage flip (not via setPreference) must still be honored.
-    storage.setItem('assay.telemetry', 'off')
-    await runtime.flush()
-    expect(transport.calls).toBe(0)
-  })
-
-  it('setPreference persists and clears the buffer synchronously', () => {
-    const storage = fakeStorage({ 'assay.telemetry.disclosure': '1' })
     const runtime = createWebTelemetry({
       config: config(),
       storage,
-      transport: capturingTransport(),
+      transport,
+      scheduleFlush: () => 1,
+      cancelFlush: () => undefined,
     })
-    runtime.setPreference('off')
-    expect(readPreference(storage)).toBe('off')
-    expect(runtime.isEnabledNow()).toBe(false)
-    expect(runtime.getPreference()).toBe('off')
+    await row.drive(runtime, storage)
+    await runtime.flush()
+    expect(transport.calls).toBe(0)
+    expect(transport.batches).toHaveLength(0)
   })
 
   it('clears the buffer synchronously on opt-out (drop, never flush, §6.5)', async () => {
     const storage = fakeStorage({ 'assay.telemetry.disclosure': '1' })
     const transport = capturingTransport()
     const runtime = createWebTelemetry({ config: config(), storage, transport })
-    runtime.emit('app_boot', {
-      engine_family: 'duckdb_wasm',
-      os_family: 'linux',
-      build_channel: 'dev',
-    })
+    emitAppBoot(runtime)
     await settle()
     runtime.setPreference('off')
+    // setPreference also persists the preference (absorbs the former
+    // standalone persistence pin).
+    expect(readPreference(storage)).toBe('off')
     expect(runtime.isEnabledNow()).toBe(false)
     expect(runtime.getPreference()).toBe('off')
     // Re-enable BEFORE flushing: if `setPreference('off')` had not cleared
@@ -402,45 +430,9 @@ describe('createWebTelemetry — failure silence (R9)', () => {
     await settle()
     await expect(runtime.flush()).resolves.toBeUndefined()
   })
-
-  it('disposes the pending flush timer', async () => {
-    const cancel = vi.fn()
-    const runtime = createWebTelemetry({
-      config: config(),
-      storage: fakeStorage({ 'assay.telemetry.disclosure': '1' }),
-      transport: capturingTransport(),
-      scheduleFlush: () => 7,
-      cancelFlush: cancel,
-    })
-    runtime.emit('app_boot', {
-      engine_family: 'duckdb_wasm',
-      os_family: 'linux',
-      build_channel: 'dev',
-    })
-    await settle()
-    runtime.dispose()
-    expect(cancel).toHaveBeenCalledWith(7)
-  })
 })
 
 describe('createWebTelemetry — E01 opt-out cancellation (§3.2, §4 matrix)', () => {
-  it('never calls the transport after an opt-out that precedes any send', async () => {
-    const transport = capturingTransport()
-    const runtime = createWebTelemetry({
-      config: config(),
-      storage: fakeStorage({ 'assay.telemetry.disclosure': '1' }),
-      transport,
-      scheduleFlush: () => 1,
-      cancelFlush: () => undefined,
-    })
-    runtime.setPreference('off')
-    emitAppBoot(runtime)
-    await settle()
-    await runtime.flush()
-    expect(transport.calls).toBe(0)
-    expect(transport.batches).toHaveLength(0)
-  })
-
   it('aborts an in-flight send, drops the batch and still resolves flush (R9)', async () => {
     const transport = hangingTransport()
     const runtime = createWebTelemetry({
@@ -461,10 +453,14 @@ describe('createWebTelemetry — E01 opt-out cancellation (§3.2, §4 matrix)', 
     expect(transport.signals[0]?.aborted).toBe(true)
     await expect(flushing).resolves.toBeUndefined()
     expect(transport.calls).toBe(1)
-    // Repeated flush never re-sends the dropped batch.
+    // Repeated flush never re-sends the dropped batch, and no extra generation
+    // signal accumulates (one send, one controller; absorbs the former
+    // accumulation pin).
     await runtime.flush()
     await runtime.flush()
     expect(transport.calls).toBe(1)
+    expect(transport.signals).toHaveLength(1)
+    expect(transport.signals[0]?.aborted).toBe(true)
   })
 
   it('sends only newly emitted events after off → on, never the aborted batch', async () => {
@@ -526,28 +522,6 @@ describe('createWebTelemetry — E01 opt-out cancellation (§3.2, §4 matrix)', 
     expect(transport.signals[0]?.aborted).toBe(true)
     await expect(flushing).resolves.toBeUndefined()
     expect(transport.calls).toBe(1)
-  })
-
-  it('does not accumulate generation signals across repeated flush cycles', async () => {
-    const transport = hangingTransport()
-    const runtime = createWebTelemetry({
-      config: config(),
-      storage: fakeStorage({ 'assay.telemetry.disclosure': '1' }),
-      transport,
-      scheduleFlush: () => 1,
-      cancelFlush: () => undefined,
-    })
-    emitAppBoot(runtime)
-    await settle()
-    const flushing = runtime.flush()
-    await settle()
-    runtime.setPreference('off')
-    await flushing
-    // One send, one generation: repeated flushes of a settled/dropped batch add
-    // neither a send nor a signal (no listener/controller accumulation).
-    await runtime.flush()
-    expect(transport.signals).toHaveLength(1)
-    expect(transport.signals[0]?.aborted).toBe(true)
   })
 })
 

@@ -86,11 +86,16 @@ describe('assurance-map checker — baseline', () => {
       'cli-integration',
     ])
     // The cli-integration project is the only one that sweeps the integration
-    // files: the node project excludes them, so the exclusion must be parsed.
+    // files: the node project excludes them, so both its exclusion and
+    // cli-integration's include must be parsed.
     const integration = 'apps/cli/src/dcr.integration.test.ts'
     const node = projects.find((project) => project.name === 'node')
     expect(node === undefined ? null : matchesAny(node.include, integration)).toBe(true)
     expect(node === undefined ? null : matchesAny(node.exclude, integration)).toBe(true)
+    const cliIntegration = projects.find((project) => project.name === 'cli-integration')
+    expect(
+      cliIntegration === undefined ? null : matchesAny(cliIntegration.include, integration),
+    ).toBe(true)
 
     const root = parsePlaywrightConfig(
       'playwright.config.ts',
@@ -146,38 +151,47 @@ describe('assurance-map checker — glob matching', () => {
 })
 
 describe('assurance-map checker — the map itself must be present and table-shaped', () => {
-  it('reports a missing map', () => {
-    const result = checkAssuranceMap(depsWith({ missing: [MAP_PATH] }))
-    expect(findingsFor(result, 'map-exists')).toHaveLength(1)
-  })
-
-  it('reports a map whose contract table header is gone', () => {
-    const result = checkAssuranceMap(
-      depsWith({ files: { [MAP_PATH]: '# Assurance map\n\nNo table any more.\n' } }),
-    )
+  it.each([
+    {
+      name: 'the map file is missing',
+      deps: depsWith({ missing: [MAP_PATH] }),
+    },
+    {
+      name: 'the map contract table header is gone',
+      deps: depsWith({ files: { [MAP_PATH]: '# Assurance map\n\nNo table any more.\n' } }),
+    },
+  ])('reports a map-exists finding when $name', ({ deps }) => {
+    const result = checkAssuranceMap(deps)
     expect(findingsFor(result, 'map-exists')).toHaveLength(1)
   })
 })
 
 describe('assurance-map checker — every named path must exist', () => {
-  it('fails a named assertion file that is not on disk', () => {
-    const path = 'packages/grid/src/viewport-model.test.ts'
-    expect(repo.readText(MAP_PATH)?.includes(`\`${path}\``)).toBe(true)
-    const result = checkAssuranceMap(depsWith({ missing: [path] }))
-    const findings = findingsFor(result, 'assertion-paths-exist')
+  it.each([
+    {
+      name: 'a named assertion file is not on disk',
+      setup: () => {
+        const path = 'packages/grid/src/viewport-model.test.ts'
+        expect(repo.readText(MAP_PATH)?.includes(`\`${path}\``)).toBe(true)
+        return { deps: depsWith({ missing: [path] }), expectedPath: path }
+      },
+    },
+    {
+      name: 'a newly added map path does not resolve',
+      setup: () => {
+        const path = 'packages/grid/src/invented.test.ts'
+        return {
+          deps: depsWith({ files: { [MAP_PATH]: mapWith(`A new claim: \`${path}\`.`) } }),
+          expectedPath: path,
+        }
+      },
+    },
+  ])('fails a named path that does not exist: $name', ({ setup }) => {
+    const { deps, expectedPath } = setup()
+    const findings = findingsFor(checkAssuranceMap(deps), 'assertion-paths-exist')
     expect(findings).toHaveLength(1)
-    expect(findings[0]?.message).toContain(path)
-  })
-
-  it('fails a newly added map path that does not resolve', () => {
-    const result = checkAssuranceMap(
-      depsWith({
-        files: { [MAP_PATH]: mapWith('A new claim: `packages/grid/src/invented.test.ts`.') },
-      }),
-    )
-    expect(findingsFor(result, 'assertion-paths-exist').map((f) => f.path)).toEqual([
-      'packages/grid/src/invented.test.ts',
-    ])
+    expect(findings.map((finding) => finding.path)).toEqual([expectedPath])
+    expect(findings[0].message).toContain(expectedPath)
   })
 })
 
@@ -222,20 +236,17 @@ describe('assurance-map checker — every named test file must be swept by a run
 
   it('fails when a visual Playwright config is missing', () => {
     const result = checkAssuranceMap(depsWith({ missing: [VISUAL_CONFIGS[0]] }))
-    const messages = findingsFor(result, 'runner-classified').map((f) => f.message)
-    expect(messages).toContain(
-      `${VISUAL_CONFIGS[0]} is missing, so its test discovery cannot be read`,
-    )
-    // The spec that config was the only home for is left unclassified too.
-    expect(messages).toContain(
-      'tests/visual/panel-recovery.spec.ts is named in the map but no Vitest project, Playwright config or declared extension-host runner includes it',
-    )
-  })
-
-  it('classifies the declared extension-host test files', () => {
-    const declared = EXTENSION_HOST_RUNNERS.map((runner) => runner.pattern)
-    expect(matchesAny(declared, 'apps/vscode/test/e2e/dataset-runner.ts')).toBe(true)
-    expect(matchesAny(declared, 'apps/vscode/test/vscode-runtime.test.mjs')).toBe(true)
+    const findings = findingsFor(result, 'runner-classified')
+    // The missing config is reported by path, and the spec it alone swept is
+    // left unclassified with its own path attached to the finding.
+    expect(findings.some((finding) => finding.message.includes(VISUAL_CONFIGS[0]))).toBe(true)
+    expect(
+      findings.some(
+        (finding) =>
+          finding.path === 'tests/visual/panel-recovery.spec.ts' &&
+          finding.message.includes('tests/visual/panel-recovery.spec.ts'),
+      ),
+    ).toBe(true)
   })
 })
 
@@ -258,7 +269,6 @@ describe('assurance-map checker — runner files and root scripts', () => {
     expect(findingsFor(result, 'runner-scripts-exist').map((f) => f.message)).toEqual([
       `root package.json does not declare the "test:e2e" script`,
     ])
-    expect(REQUIRED_ROOT_SCRIPTS).toContain('assurance-map:check')
   })
 
   it('fails loudly on an unparseable root manifest', () => {

@@ -133,65 +133,72 @@ describe('failPercentFromCounts (the written m5-2 definition)', () => {
 })
 
 describe('normalizeSampleValue (wire-safe values)', () => {
-  it('passes nulls, strings, booleans, and finite numbers through', () => {
-    expect(normalizeSampleValue(null)).toBeNull()
-    expect(normalizeSampleValue(undefined)).toBeNull()
-    expect(normalizeSampleValue('x')).toBe('x')
-    expect(normalizeSampleValue(true)).toBe(true)
-    expect(normalizeSampleValue(42.5)).toBe(42.5)
-  })
+  const decimalLike = {
+    toString(): string {
+      return '123.45'
+    },
+  }
+  // The Arrow decimal128 cell: valueOf first (exact integer ⇒ number),
+  // toString as the text fallback — both paths pinned so a plan-dependent
+  // engine rendering can never flip a sample's wire type.
+  const decimalInteger = {
+    valueOf(): number {
+      return -10
+    },
+    toString(): string {
+      return '-10'
+    },
+  }
+  const hugeDecimal = {
+    valueOf(): number {
+      return 1e21
+    },
+    toString(): string {
+      return '1000000000000000000000'
+    },
+  }
+  it.each([
+    ['null', null, null],
+    ['undefined', undefined, null],
+    ['string', 'x', 'x'],
+    ['boolean', true, true],
+    ['finite number', 42.5, 42.5],
+    ['safe bigint as a number', BigInt('42'), 42],
+    [
+      'bigint beyond the safe range as decimal text',
+      BigInt('9007199254740993'),
+      '9007199254740993',
+    ],
+    ['binary bytes as lowercase hex text', new Uint8Array([0xde, 0xad]), 'dead'],
+    ['empty binary as empty text', new Uint8Array(0), ''],
+    ['toString-capable engine object (exact DECIMAL text)', decimalLike, '123.45'],
+    ['safe-integer valueOf payload (HUGEINT) as a number', decimalInteger, -10],
+    [
+      'beyond-safe valueOf payload falls back to exact decimal text',
+      hugeDecimal,
+      '1000000000000000000000',
+    ],
+  ] as ReadonlyArray<readonly [string, unknown, unknown]>)(
+    'normalizes a wire-safe value (%s)',
+    (_label, input, expected) => {
+      expect(normalizeSampleValue(input)).toBe(expected)
+    },
+  )
 
-  it('renders bigints exactly (safe range as number, beyond as decimal text)', () => {
-    expect(normalizeSampleValue(BigInt('42'))).toBe(42)
-    expect(normalizeSampleValue(BigInt('9007199254740993'))).toBe('9007199254740993')
-  })
-
-  it('renders binary values as lowercase hex text', () => {
-    expect(normalizeSampleValue(new Uint8Array([0xde, 0xad]))).toBe('dead')
-    expect(normalizeSampleValue(new Uint8Array(0))).toBe('')
-  })
-
-  it('renders toString-capable engine objects (exact decimal text for DECIMAL)', () => {
-    const decimalLike = {
-      toString(): string {
-        return '123.45'
-      },
-    }
-    expect(normalizeSampleValue(decimalLike)).toBe('123.45')
-  })
-
-  it('renders safe-integer decimal payloads (HUGEINT) as numbers, deterministically', () => {
-    // The Arrow decimal128 cell: valueOf first (exact integer ⇒ number),
-    // toString as the text fallback — both paths pinned so a plan-dependent
-    // engine rendering can never flip a sample's wire type.
-    const decimalInteger = {
-      valueOf(): number {
-        return -10
-      },
-      toString(): string {
-        return '-10'
-      },
-    }
-    expect(normalizeSampleValue(decimalInteger)).toBe(-10)
-    const hugeDecimal = {
-      valueOf(): number {
-        return 1e21
-      },
-      toString(): string {
-        return '1000000000000000000000'
-      },
-    }
-    expect(normalizeSampleValue(hugeDecimal)).toBe('1000000000000000000000')
+  // Nested/non-renderable cells are engine deviations (rules never bind
+  // nested families), so they fail the op loudly instead of stringifying.
+  it.each([
     // A default-object valueOf (returns the object) never masquerades as a
     // number — it falls through to the loud nested-shape failure.
-    expect(() => normalizeSampleValue({ nested: true })).toThrow(/unexpected shape/)
-  })
-
-  it('fails loudly on nested/non-renderable cells (engine deviation)', () => {
-    expect(() => normalizeSampleValue({ nested: true })).toThrow(/unexpected shape/)
-    expect(() => normalizeSampleValue(Number.NaN)).toThrow()
-    expect(() => normalizeSampleValue([1, 2])).toThrow()
-  })
+    ['nested object', { nested: true }, /unexpected shape/],
+    ['non-finite number', Number.NaN, /not finite/],
+    ['array', [1, 2], /unexpected shape/],
+  ] as ReadonlyArray<readonly [string, unknown, RegExp]>)(
+    'fails loudly on a nested/non-renderable cell (%s)',
+    (_label, input, message) => {
+      expect(() => normalizeSampleValue(input)).toThrow(message)
+    },
+  )
 })
 
 // ---- Result readers ------------------------------------------------------------

@@ -8,6 +8,11 @@ import { baseRowId, initialState, stateAtCursor } from '@assay/domain'
 import type { OverlayBase } from '@assay/domain'
 import type { GridViewportModel } from '@assay/grid'
 import { hasAppliedChanges } from '../edit/session'
+import {
+  REPAIR_PREVIEW_STALE,
+  REPAIR_REFUSAL_ALREADY_ACTIVE,
+  REPAIR_REFUSAL_ZERO_AFFECTED,
+} from '../edit/repair/copy'
 import type { RepairPlan } from '../edit/repair/plan'
 import type { RepairApplyGuard } from '../edit/repair/capture'
 import { composeRepairPreviewCountSql } from '@assay/engine-duckdb'
@@ -150,58 +155,116 @@ function guardFor(hook: ReturnType<typeof mount>, affected: number): RepairApply
   return { tag, affected }
 }
 
-describe('handleApplyRepair — U1: a zero-affected plan appends nothing', () => {
-  it('refuses and leaves the history exactly as it was', async () => {
+type Mount = ReturnType<typeof mount>
+
+interface RefusalRow {
+  readonly name: string
+  readonly expectedCopy: string
+  readonly expectedEntries: number
+  readonly expectedRepairs: number
+  readonly expectedDirty: boolean
+  /** Prepare the pre-refusal history and return the refused Apply action. */
+  readonly setup: (hook: Mount) => Promise<() => void> | (() => void)
+  readonly afterRefusal?: (hook: Mount) => Promise<void>
+}
+
+describe('handleApplyRepair — refusals append nothing', () => {
+  // U1 / U2 / D7 share the same observable shape: the refused Apply appends no
+  // entry, leaves the history object untouched, keeps the effective repairs
+  // count and surfaces the authored copy. Each row names itself.
+  const REFUSAL_ROWS: readonly RefusalRow[] = [
+    {
+      name: 'U1: refuses a zero-affected plan and leaves the history exactly as it was',
+      expectedCopy: REPAIR_REFUSAL_ZERO_AFFECTED,
+      expectedEntries: 0,
+      expectedRepairs: 0,
+      expectedDirty: false,
+      setup: (hook) => {
+        expect(hook.result.current.history.entries).toHaveLength(0)
+        return () => {
+          hook.result.current.handleApplyRepair(PLAN, guardFor(hook, 0))
+        }
+      },
+    },
+    {
+      name: 'U2: refuses a stale preview at the commit boundary after the session changed, appending nothing',
+      expectedCopy: REPAIR_PREVIEW_STALE,
+      expectedEntries: 1,
+      expectedRepairs: 0,
+      expectedDirty: true,
+      setup: async (hook) => {
+        const staleGuard = guardFor(hook, 2)
+        // A change lands AFTER the preview was captured (a cell edit here; any
+        // history activation — undo, redo, cursor move, rename, cast — is the
+        // same class, and a dataset replacement is refused by the queued-task
+        // token).
+        act(() => {
+          hook.result.current.handleCommitCell(baseRowId(BASE.baseAnchor, 0), 'country', {
+            kind: 'string',
+            value: 'SG',
+          })
+        })
+        await drain()
+        expect(hook.result.current.history.entries).toHaveLength(1)
+        return () => {
+          hook.result.current.handleApplyRepair(PLAN, staleGuard)
+        }
+      },
+    },
+    {
+      name: 'D7: refuses the identical plan by identity once it is applied',
+      expectedCopy: REPAIR_REFUSAL_ALREADY_ACTIVE,
+      expectedEntries: 1,
+      expectedRepairs: 1,
+      expectedDirty: true,
+      setup: async (hook) => {
+        act(() => {
+          hook.result.current.handleApplyRepair(PLAN, guardFor(hook, 2))
+        })
+        await drain()
+        expect(hook.result.current.history.entries).toHaveLength(1)
+        return () => {
+          // A fresh preview of the same plan would be re-captured under a NEW
+          // tag, so the identity rule is what refuses this (not staleness).
+          hook.result.current.handleApplyRepair(PLAN, guardFor(hook, 2))
+        }
+      },
+      afterRefusal: async (hook) => {
+        // A truncated/undone repair can be applied again: undo, then a fresh
+        // Apply of the same plan is allowed.
+        act(() => {
+          hook.result.current.handleUndo()
+        })
+        await drain()
+        act(() => {
+          hook.result.current.handleApplyRepair(PLAN, guardFor(hook, 2))
+        })
+        await drain()
+        expect(hook.result.current.history.entries).toHaveLength(1)
+        expect(hook.result.current.editError).toBeNull()
+        expect(stateAtCursor(BASE, hook.result.current.history).repairs).toHaveLength(1)
+      },
+    },
+  ]
+
+  it.each(REFUSAL_ROWS)('$name', async (row) => {
     const hook = mount()
+    const refusedAction = await row.setup(hook)
     const before = hook.result.current.history
-    expect(before.entries).toHaveLength(0)
 
     act(() => {
-      hook.result.current.handleApplyRepair(PLAN, guardFor(hook, 0))
+      refusedAction()
     })
     await drain()
 
-    expect(hook.result.current.history.entries).toHaveLength(0)
+    expect(hook.result.current.history.entries).toHaveLength(row.expectedEntries)
     expect(hook.result.current.history).toBe(before)
-    expect(hook.result.current.editError).toBe(
-      'No row changes under this plan, so nothing was applied and the history is unchanged.',
+    expect(stateAtCursor(BASE, hook.result.current.history).repairs).toHaveLength(
+      row.expectedRepairs,
     )
-    // No effect anywhere: the folded state carries no repair.
-    expect(stateAtCursor(BASE, hook.result.current.history).repairs).toHaveLength(0)
-    expect(hasAppliedChanges(hook.result.current.history)).toBe(false)
-  })
-})
-
-describe('handleApplyRepair — U2: a stale preview is refused end-to-end', () => {
-  it('refuses at the commit boundary after the session changed, appending nothing', async () => {
-    const hook = mount()
-    const staleGuard = guardFor(hook, 2)
-
-    // A change lands AFTER the preview was captured (a cell edit here; any
-    // history activation — undo, redo, cursor move, rename, cast — is the same
-    // class, and a dataset replacement is refused by the queued-task token).
-    act(() => {
-      hook.result.current.handleCommitCell(baseRowId(BASE.baseAnchor, 0), 'country', {
-        kind: 'string',
-        value: 'SG',
-      })
-    })
-    await drain()
-    expect(hook.result.current.history.entries).toHaveLength(1)
-    const afterEdit = hook.result.current.history
-
-    act(() => {
-      hook.result.current.handleApplyRepair(PLAN, staleGuard)
-    })
-    await drain()
-
-    // Still exactly the cell edit: no repair entry was appended.
-    expect(hook.result.current.history.entries).toBe(afterEdit.entries)
-    expect(hook.result.current.history).toBe(afterEdit)
-    expect(hook.result.current.editError).toBe(
-      'This preview is out of date: an edit, an undo or a different file version landed after it was read. Preview again before applying — nothing was applied.',
-    )
-    expect(stateAtCursor(BASE, hook.result.current.history).repairs).toHaveLength(0)
+    expect(hasAppliedChanges(hook.result.current.history)).toBe(row.expectedDirty)
+    expect(hook.result.current.editError).toBe(row.expectedCopy)
+    if (row.afterRefusal !== undefined) await row.afterRefusal(hook)
   })
 })
 
@@ -243,39 +306,6 @@ describe('handleApplyRepair — one entry, one undo step, undo by exact refold (
     expect(hook.result.current.history.cursor).toBe(1)
     expect(stateAtCursor(BASE, hook.result.current.history).repairs).toHaveLength(1)
     expect(hasAppliedChanges(hook.result.current.history)).toBe(true)
-  })
-
-  it('D7: the identical plan is refused by identity once it is applied', async () => {
-    const hook = mount()
-    act(() => {
-      hook.result.current.handleApplyRepair(PLAN, guardFor(hook, 2))
-    })
-    await drain()
-    expect(hook.result.current.history.entries).toHaveLength(1)
-
-    // A fresh preview of the same plan would be re-captured under a NEW tag,
-    // so the identity rule is what refuses this (not staleness).
-    act(() => {
-      hook.result.current.handleApplyRepair(PLAN, guardFor(hook, 2))
-    })
-    await drain()
-    expect(hook.result.current.history.entries).toHaveLength(1)
-    expect(hook.result.current.editError).toBe(
-      'This exact plan is already applied at this point in the history, so nothing was applied. One undo removes the repair that is there.',
-    )
-
-    // A *different* plan on the same column is not the same identity, and a
-    // truncated/undone repair can be applied again.
-    act(() => {
-      hook.result.current.handleUndo()
-    })
-    await drain()
-    act(() => {
-      hook.result.current.handleApplyRepair(PLAN, guardFor(hook, 2))
-    })
-    await drain()
-    expect(hook.result.current.history.entries).toHaveLength(1)
-    expect(hook.result.current.editError).toBeNull()
   })
 })
 

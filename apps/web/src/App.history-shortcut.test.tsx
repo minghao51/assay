@@ -23,8 +23,9 @@ import type { ArrowTableLike } from './grid/provider'
  *    move.
  * 3. **Lifecycle.** Unmounting App removes the listener (a later keydown is
  *    not prevented and does nothing).
- * 4. **ux-3 stays.** Exactly ONE visible Undo/Redo pair exists before and
- *    after a staged op; the shortcut adds no control, badge or toolbar item.
+ * 4. **ux-3 stays.** After a shortcut-driven undo exactly ONE visible
+ *    Undo/Redo pair exists; the shortcut adds no control, badge or toolbar
+ *    item (the ready-frame pair placement is `App.headings.test.tsx`'s).
  * 5. **The cue is 0 → >0 only.** History auto-expands on the first appended
  *    operation, never re-opens after the user collapses it, and is not
  *    expanded by undo/redo or by opening another dataset.
@@ -242,7 +243,7 @@ describe('ug-6 — Undo/Redo shortcuts (App)', () => {
     expect(document.querySelectorAll('[data-testid="history-item"]')).toHaveLength(0)
   })
 
-  it('keeps exactly the single visible Undo/Redo pair (ux-3)', async () => {
+  it('keeps exactly the single visible Undo/Redo pair after a shortcut-driven undo (ux-3)', async () => {
     const pairs = (): void => {
       expect(screen.getAllByTestId('history-undo')).toHaveLength(1)
       expect(screen.getAllByTestId('history-redo')).toHaveLength(1)
@@ -251,10 +252,7 @@ describe('ug-6 — Undo/Redo shortcuts (App)', () => {
     }
 
     await open()
-    pairs()
-
     await insertRow()
-    pairs()
 
     // The shortcut works through the existing pair — no duplicate control
     // appears anywhere in the shell when it fires.

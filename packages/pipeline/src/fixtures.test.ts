@@ -101,7 +101,7 @@ describe('golden pipeline fixtures', () => {
     })
   }
 
-  it('architecture-example.yaml is the §5 literal and canonicalizes to customer_portfolio.yaml', () => {
+  it('architecture-example.yaml is the §5 literal and canonicalizes to customer_portfolio.yaml, the §5 example surface', () => {
     const literal = readFileSync(join(FIXTURE_DIR, 'architecture-example.yaml'), 'utf8')
     const canonicalGolden = readFileSync(join(FIXTURE_DIR, 'customer_portfolio.yaml'), 'utf8')
     const parsed = parsePipeline(literal)
@@ -112,6 +112,22 @@ describe('golden pipeline fixtures', () => {
     // §5 is parse-verified rather than overclaimed as canonical text.
     expect(literal).not.toBe(canonicalGolden)
     expect(serializePipeline(parsed.pipeline)).toBe(canonicalGolden)
+
+    // customer_portfolio.yaml, the canonical §5 target, carries the example's
+    // node surface (id:type pairs, in canonical node order).
+    const golden = parsePipeline(canonicalGolden)
+    expect(golden.ok).toBe(true)
+    if (!golden.ok) return
+    expect(golden.pipeline.pipeline).toBe('customer_portfolio')
+    expect(golden.pipeline.nodes.map((node) => `${node.id}:${node.type}`)).toEqual([
+      'customer_policies:transform',
+      'customers:source',
+      'output:publish',
+      'policies:source',
+      'portfolio:sql',
+      'quality:validate',
+      'sg_customers:transform',
+    ])
   })
 
   it('architecture-example.yaml compiles its executable subgraph (p2-3 closes the §5 divergence)', () => {
@@ -199,23 +215,6 @@ describe('golden pipeline fixtures', () => {
     expect(raw !== undefined && Object.hasOwn(raw, 'materialization')).toBe(false)
   })
 
-  it('customer_portfolio.yaml is the architecture §5 example surface', () => {
-    const text = readFileSync(join(FIXTURE_DIR, 'customer_portfolio.yaml'), 'utf8')
-    const parsed = parsePipeline(text)
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) return
-    expect(parsed.pipeline.pipeline).toBe('customer_portfolio')
-    expect(parsed.pipeline.nodes.map((node) => `${node.id}:${node.type}`)).toEqual([
-      'customer_policies:transform',
-      'customers:source',
-      'output:publish',
-      'policies:source',
-      'portfolio:sql',
-      'quality:validate',
-      'sg_customers:transform',
-    ])
-  })
-
   it('architecture-example.yaml is the only canonical:false manifest entry that parses (p2-1 (g))', () => {
     // The queue wording said "the only canonical:false entry"; reality is two
     // canonical:false entries. The invariant pinned here is the true one:
@@ -266,7 +265,7 @@ describe('golden pipeline fixtures', () => {
     })
   })
 
-  it('hostile-names.yaml pins the parsed AST of its most hostile construct (p2-1 (h))', () => {
+  it('hostile-names.yaml pins the parsed AST of its most hostile construct and the __proto__ probe (p2-1 (h))', () => {
     // The fixture has no diff node, so the most hostile construct is the
     // publish node whose id/input carry quotes, spaces and unicode, plus the
     // __proto__-keyed transform. Pin the PARSED AST (not merely "it parses")
@@ -292,13 +291,8 @@ describe('golden pipeline fixtures', () => {
     expect(transform.operation.operation).toBe('filter')
     expect(Object.hasOwn(transform.operation.args, '__proto__')).toBe(true)
     expect(transform.operation.args.expression).toBe('x = 1')
-  })
-
-  it('hostile-names.yaml preserves hostile ids and the __proto__ probe', () => {
-    const text = readFileSync(join(FIXTURE_DIR, 'hostile-names.yaml'), 'utf8')
-    const parsed = parsePipeline(text)
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) return
+    // Hostile ids survive as real node ids (the `__proto__` node included),
+    // and the first node keeps its own `id` key.
     const ids = parsed.pipeline.nodes.map((node) => node.id)
     expect(ids).toContain('__proto__')
     expect(ids).toContain('weird "quoted" key')
@@ -306,12 +300,7 @@ describe('golden pipeline fixtures', () => {
     expect(Object.hasOwn(parsed.pipeline.nodes[0] ?? {}, 'id')).toBe(true)
     // Prototype pollution probe: the generic `__proto__` key is an own property
     // on the transform's operation args, not a prototype mutation.
-    const transform = parsed.pipeline.nodes.find((node) => node.id === '1')
-    expect(transform?.type).toBe('transform')
-    if (transform?.type === 'transform') {
-      expect(Object.hasOwn(transform.operation.args, '__proto__')).toBe(true)
-      expect(Object.getPrototypeOf(transform.operation.args)).toBe(Object.prototype)
-      expect(transform.operation.args['__proto__']).toEqual({ polluted: true })
-    }
+    expect(Object.getPrototypeOf(transform.operation.args)).toBe(Object.prototype)
+    expect(transform.operation.args['__proto__']).toEqual({ polluted: true })
   })
 })

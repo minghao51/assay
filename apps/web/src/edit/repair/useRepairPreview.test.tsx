@@ -217,11 +217,9 @@ describe('useRepairPreview — capture gates the preview without an engine call'
       hook.result.current.update({ mappingText: `${overCap}\nz => y` })
     })
     expect(hook.result.current.pairCount).toBe(501)
-    expect(hook.result.current.budgetRefusal).toBe(
-      'This plan would cost 2000000 rows × 501 mapping pairs = 1,002,000,000 cell rewrites, ' +
-        'over the published envelope of 1,000,000,000. Nothing was previewed or applied: export ' +
-        'the edits to a new file and re-open it before repairing further.',
-    )
+    // The sentence itself is owned by `budget.test.ts`; the surface's contract
+    // is that the budget refusal blocks the preview before any read.
+    expect(hook.result.current.budgetRefusal).not.toBeNull()
     expect(hook.result.current.canPreview).toBe(false)
     act(() => {
       hook.result.current.runPreview()
@@ -299,9 +297,9 @@ describe('useRepairPreview — U3: out-of-order results never publish', () => {
     await hook.fail(0, new Error('Binder Error: no such column'))
     const failed = hook.result.current.preview
     expect(failed.kind).toBe('failed')
-    expect(failed.kind === 'failed' && failed.message).toBe(
-      'The repair preview could not be read: Binder Error: no such column. Nothing was applied.',
-    )
+    // The exact framed sentence is owned by `session.test.ts`; the surface's
+    // contract is that the failed read carries a message and offers no Apply.
+    expect(failed.kind === 'failed' && failed.message.length > 0).toBe(true)
     act(() => {
       hook.result.current.applyPreview()
     })

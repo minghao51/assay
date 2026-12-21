@@ -6,6 +6,7 @@ import { baseRowId } from '@assay/domain'
 import type { OverlayBase } from '@assay/domain'
 import type { GridViewportModel } from '@assay/grid'
 import { useEditingSession } from './useEditingSession'
+import { useDatasetSession } from './session-reset'
 import type { DatasetSession } from './session-reset'
 import type { Phase } from './types'
 
@@ -95,6 +96,15 @@ const SESSION: DatasetSession = {
 
 function mount(): ReturnType<typeof renderHook<ReturnType<typeof useEditingSession>, unknown>> {
   return renderHook(() => useEditingSession(readyPhase(), SESSION, { current: null }))
+}
+
+/** Mount over a REAL dataset session so `beginSession` runs the captured reset. */
+function mountWithRealSession() {
+  return renderHook(() => {
+    const session = useDatasetSession()
+    const editing = useEditingSession(readyPhase(), session, { current: null })
+    return { session, editing }
+  })
 }
 
 /** Let the async chain advance without resolving a held promise. */
@@ -188,41 +198,99 @@ describe('WF-06 useEditingSession — the mutation counter (S-A2-2)', () => {
   })
 
   it('clears both the counter and the mirror on the session reset', async () => {
-    const { result } = mount()
+    const { result } = mountWithRealSession()
     act(() => {
-      result.current.handleCommitCell(baseRowId(BASE.baseAnchor, 0), 'a', {
+      result.current.editing.handleCommitCell(baseRowId(BASE.baseAnchor, 0), 'a', {
         kind: 'bigint',
         value: 7n,
       } as never)
     })
     await tick()
-    expect(result.current.mutationStateRef.current).toBe(1)
-    // `beginSession` runs this reset; call it directly (the hook's contract).
+    // The commit is held in its value check: the counter is 1.
+    expect(result.current.editing.mutationStateRef.current).toBe(1)
+    expect(result.current.editing.mutationPending).toBe(true)
     act(() => {
-      result.current.handleCastColumn('a', 'BIGINT')
+      result.current.editing.handleCastColumn('a', 'BIGINT')
     })
-    expect(result.current.castPendingColumnsRef.current.size).toBe(1)
+    expect(result.current.editing.castPendingColumnsRef.current.size).toBe(1)
+
+    // `beginSession` bumps the token and invokes the editing reset captured by
+    // the hook's effect: the mutation counter, its mirror and the cast-pending
+    // ref/mirror all clear synchronously.
+    act(() => {
+      result.current.session.beginSession()
+    })
+    expect(result.current.editing.mutationStateRef.current).toBe(0)
+    expect(result.current.editing.mutationPending).toBe(false)
+    expect(result.current.editing.castPendingColumnsRef.current.size).toBe(0)
+    expect(result.current.editing.castPendingColumns.size).toBe(0)
   })
 })
 
 describe('WF-06 useEditingSession — aggregate cast pending (S-A2-4, IC-02, N17)', () => {
-  it('adds the column before the first await and removes only it', async () => {
+  // Pending-marker table: each row names itself and pins the synchronous
+  // authority/mirror before the first await and the render mirror after one
+  // check resolves.
+  const PENDING_ROWS: readonly {
+    readonly name: string
+    readonly casts: readonly (readonly [string, string])[]
+    readonly pendingBefore: readonly string[]
+    readonly mirrorBefore: readonly string[]
+    readonly checkedBefore: readonly string[]
+    readonly mirrorAfter: readonly string[]
+    readonly refSizeAfter?: number
+    readonly countAfter?: number
+  }[] = [
+    {
+      name: 'adds the column before the first await and removes only it',
+      casts: [['a', 'VARCHAR']],
+      pendingBefore: ['a'],
+      mirrorBefore: ['a'],
+      checkedBefore: ['a'],
+      mirrorAfter: [],
+      refSizeAfter: 0,
+      countAfter: 0,
+    },
+    {
+      name: 'keeps per-column identity in the render mirror (SchemaPanel disables one column)',
+      casts: [
+        ['a', 'VARCHAR'],
+        ['b', 'BIGINT'],
+      ],
+      pendingBefore: ['a', 'b'],
+      mirrorBefore: ['a', 'b'],
+      checkedBefore: ['a', 'b'],
+      mirrorAfter: ['b'],
+    },
+  ]
+
+  it.each(PENDING_ROWS)('$name', async (row) => {
     const { result } = mount()
     act(() => {
-      result.current.handleCastColumn('a', 'VARCHAR')
+      for (const [column, targetType] of row.casts) {
+        result.current.handleCastColumn(column, targetType)
+      }
     })
-    // Synchronous: the check has not resolved, and the authority already knows.
-    expect(result.current.castPendingColumnsRef.current.has('a')).toBe(true)
-    expect(result.current.castPendingCount).toBe(1)
-    expect(result.current.castPendingColumns.has('a')).toBe(true)
-    expect(h.castCheckedColumns).toEqual(['a'])
+    // Synchronous: the checks have not resolved, and the authority already
+    // knows.
+    expect([...result.current.castPendingColumnsRef.current].sort()).toEqual(
+      [...row.pendingBefore].sort(),
+    )
+    expect(result.current.castPendingCount).toBe(row.pendingBefore.length)
+    expect([...result.current.castPendingColumns].sort()).toEqual([...row.mirrorBefore].sort())
+    expect(h.castCheckedColumns).toEqual(row.checkedBefore)
 
     await act(async () => {
       h.castChecks[0]?.()
     })
     await tick()
-    expect(result.current.castPendingColumnsRef.current.size).toBe(0)
-    expect(result.current.castPendingCount).toBe(0)
+    expect([...result.current.castPendingColumns].sort()).toEqual([...row.mirrorAfter].sort())
+    if (row.refSizeAfter !== undefined) {
+      expect(result.current.castPendingColumnsRef.current.size).toBe(row.refSizeAfter)
+    }
+    if (row.countAfter !== undefined) {
+      expect(result.current.castPendingCount).toBe(row.countAfter)
+    }
   })
 
   it('keeps the aggregate blocked until the LAST of two overlapping checks clears (N17)', async () => {
@@ -296,19 +364,5 @@ describe('WF-06 useEditingSession — aggregate cast pending (S-A2-4, IC-02, N17
     await tick()
     expect(result.current.castPendingColumnsRef.current.size).toBe(0)
     expect(result.current.castPendingCount).toBe(0)
-  })
-
-  it('keeps per-column identity in the render mirror (SchemaPanel disables one column)', async () => {
-    const { result } = mount()
-    act(() => {
-      result.current.handleCastColumn('a', 'VARCHAR')
-      result.current.handleCastColumn('b', 'BIGINT')
-    })
-    expect([...result.current.castPendingColumns].sort()).toEqual(['a', 'b'])
-    await act(async () => {
-      h.castChecks[0]?.()
-    })
-    await tick()
-    expect([...result.current.castPendingColumns]).toEqual(['b'])
   })
 })

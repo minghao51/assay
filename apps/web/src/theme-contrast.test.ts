@@ -122,27 +122,33 @@ describe('ug-19 contrast source pins', () => {
     })
   })
 
-  it('uses the semantic NULL token for the record dock and grid NULL markers', () => {
-    for (const selector of ['.record-value-null', '.grid-null-marker']) {
-      const body = ruleBody(selector)
-      expect(body, selector).toMatch(/color:\s*var\(--color-null-text\)\s*;/)
-      expect(body, selector).not.toMatch(/color:\s*var\(--color-text-(?:faint|placeholder)\)/)
+  const SELECTOR_ROWS: readonly {
+    readonly selector: string
+    readonly token: '--color-null-text' | '--color-text-secondary'
+    readonly italic?: boolean
+  }[] = [
+    // NULL markers are italic so the distinction never relies on colour alone.
+    { selector: '.record-value-null', token: '--color-null-text', italic: true },
+    { selector: '.grid-null-marker', token: '--color-null-text', italic: true },
+    { selector: '.filter-empty', token: '--color-text-secondary' },
+    { selector: '.sql-result-empty', token: '--color-text-secondary' },
+    { selector: '.profile-strip-tick-name', token: '--color-text-secondary' },
+    { selector: '.profile-strip-empty', token: '--color-text-secondary' },
+    { selector: '.profile-topk-empty', token: '--color-text-secondary' },
+  ]
+
+  const COLOR_PATTERNS: Readonly<Record<(typeof SELECTOR_ROWS)[number]['token'], RegExp>> = {
+    '--color-null-text': /color:\s*var\(--color-null-text\)\s*;/,
+    '--color-text-secondary': /color:\s*var\(--color-text-secondary\)\s*;/,
+  }
+
+  it.each(SELECTOR_ROWS)('$selector uses $token', ({ selector, token, italic }) => {
+    const body = ruleBody(selector)
+    expect(body, selector).toMatch(COLOR_PATTERNS[token])
+    expect(body, selector).not.toMatch(/color:\s*var\(--color-text-(?:faint|placeholder)\)/)
+    if (italic === true) {
       // The visual distinction stays: NULL is italic, never an empty-looking blank.
       expect(body, selector).toContain('font-style: italic')
-    }
-  })
-
-  it('keeps the empty-state selectors on --color-text-secondary', () => {
-    for (const selector of [
-      '.filter-empty',
-      '.sql-result-empty',
-      '.profile-strip-tick-name',
-      '.profile-strip-empty',
-      '.profile-topk-empty',
-    ]) {
-      const body = ruleBody(selector)
-      expect(body, selector).toMatch(/color:\s*var\(--color-text-secondary\)\s*;/)
-      expect(body, selector).not.toMatch(/color:\s*var\(--color-text-(?:faint|placeholder)\)/)
     }
   })
 })

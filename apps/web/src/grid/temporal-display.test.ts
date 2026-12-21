@@ -26,134 +26,203 @@ const date = (label: string) => parseDuckDbType(label)
 const formatted = (value: unknown, label: string) => formatTemporalForParsedType(value, date(label))
 
 describe('temporalDisplayFamily — which declared labels map to which family', () => {
-  it('classifies every delivered temporal label and its aliases', () => {
-    for (const label of ['DATE']) expect(temporalDisplayFamily(date(label))).toBe('date')
-    for (const label of [
-      'TIMESTAMP',
-      'TIMESTAMP_S',
-      'TIMESTAMP_MS',
-      'TIMESTAMP WITH TIME ZONE',
-      'TIMESTAMPTZ',
-      'DATETIME',
-      'timestamp with time zone',
-      'DATETIME(6)',
-    ]) {
-      expect(temporalDisplayFamily(date(label)), label).toBe('timestamp')
-    }
-    for (const label of ['TIME', 'TIME WITH TIME ZONE', 'TIMETZ']) {
-      expect(temporalDisplayFamily(date(label)), label).toBe('time')
-    }
-  })
-
-  it('leaves TIMESTAMP_NS unclaimed — the transport cannot carry its precision', () => {
+  it.each<{ name: string; label: string | null; expected: 'date' | 'timestamp' | 'time' | null }>([
+    { name: 'DATE', label: 'DATE', expected: 'date' },
+    { name: 'TIMESTAMP', label: 'TIMESTAMP', expected: 'timestamp' },
+    { name: 'TIMESTAMP_S', label: 'TIMESTAMP_S', expected: 'timestamp' },
+    { name: 'TIMESTAMP_MS', label: 'TIMESTAMP_MS', expected: 'timestamp' },
+    {
+      name: 'TIMESTAMP WITH TIME ZONE',
+      label: 'TIMESTAMP WITH TIME ZONE',
+      expected: 'timestamp',
+    },
+    { name: 'TIMESTAMPTZ', label: 'TIMESTAMPTZ', expected: 'timestamp' },
+    { name: 'DATETIME', label: 'DATETIME', expected: 'timestamp' },
+    {
+      name: 'lower-case timestamp with time zone',
+      label: 'timestamp with time zone',
+      expected: 'timestamp',
+    },
+    { name: 'DATETIME(6)', label: 'DATETIME(6)', expected: 'timestamp' },
+    { name: 'TIME', label: 'TIME', expected: 'time' },
+    { name: 'TIME WITH TIME ZONE', label: 'TIME WITH TIME ZONE', expected: 'time' },
+    { name: 'TIMETZ', label: 'TIMETZ', expected: 'time' },
     // Provenance, not payload: ns are folded into a float ms by the Arrow→rows
     // projection, so an ns column must never reach the timestamp formatter —
-    // even when the delivered float looks exactly recoverable (see the
-    // `ms * 1000` integrality regression below).
-    for (const label of ['TIMESTAMP_NS', 'timestamp_ns']) {
-      expect(temporalDisplayFamily(date(label)), label).toBeNull()
-    }
-  })
-
-  it('leaves every non-temporal family unclaimed', () => {
-    for (const label of [
-      'BIGINT',
-      'UBIGINT',
-      'HUGEINT',
-      'DECIMAL(18,6)',
-      'DOUBLE',
-      'INTEGER',
-      'VARCHAR',
-      'BOOLEAN',
-      'INTERVAL',
-      'BLOB',
-      'UUID',
-      'STRUCT("ts" TIMESTAMP)',
-      'TIMESTAMP[]',
-      'MAP(VARCHAR, DATE)',
-    ]) {
-      expect(temporalDisplayFamily(date(label)), label).toBeNull()
-    }
-    expect(temporalDisplayFamily(null)).toBeNull()
+    // even when the delivered float looks exactly recoverable.
+    { name: 'TIMESTAMP_NS unclaimed', label: 'TIMESTAMP_NS', expected: null },
+    { name: 'lower-case timestamp_ns unclaimed', label: 'timestamp_ns', expected: null },
+    { name: 'non-temporal BIGINT', label: 'BIGINT', expected: null },
+    { name: 'non-temporal UBIGINT', label: 'UBIGINT', expected: null },
+    { name: 'non-temporal HUGEINT', label: 'HUGEINT', expected: null },
+    { name: 'non-temporal DECIMAL(18,6)', label: 'DECIMAL(18,6)', expected: null },
+    { name: 'non-temporal DOUBLE', label: 'DOUBLE', expected: null },
+    { name: 'non-temporal INTEGER', label: 'INTEGER', expected: null },
+    { name: 'non-temporal VARCHAR', label: 'VARCHAR', expected: null },
+    { name: 'non-temporal BOOLEAN', label: 'BOOLEAN', expected: null },
+    { name: 'non-temporal INTERVAL', label: 'INTERVAL', expected: null },
+    { name: 'non-temporal BLOB', label: 'BLOB', expected: null },
+    { name: 'non-temporal UUID', label: 'UUID', expected: null },
+    {
+      name: 'composite STRUCT holding a timestamp',
+      label: 'STRUCT("ts" TIMESTAMP)',
+      expected: null,
+    },
+    { name: 'composite TIMESTAMP[]', label: 'TIMESTAMP[]', expected: null },
+    { name: 'composite MAP(VARCHAR, DATE)', label: 'MAP(VARCHAR, DATE)', expected: null },
+    { name: 'null parsed type', label: null, expected: null },
+  ])('classifies declared labels into temporal families — $name', ({ label, expected }) => {
+    const parsed = label === null ? null : date(label)
+    expect(temporalDisplayFamily(parsed), label ?? 'null').toBe(expected)
   })
 })
 
 describe('DATE — YYYY-MM-DD in UTC', () => {
-  it('renders the calendar day for the engine epoch-ms payload', () => {
-    expect(formatted(1709164800000, 'DATE')).toBe('2024-02-29') // leap day
-    expect(formatted(0, 'DATE')).toBe('1970-01-01') // epoch
-    expect(formatted(-86400000, 'DATE')).toBe('1969-12-31') // pre-1970
-    expect(formatted(253402214400000, 'DATE')).toBe('9999-12-31') // last 4-digit year
-  })
-
-  it('keeps the raw number when the day is not representable', () => {
+  it.each<{ name: string; value: number; expected: string | null }>([
+    { name: 'leap day', value: 1709164800000, expected: '2024-02-29' },
+    { name: 'epoch', value: 0, expected: '1970-01-01' },
+    { name: 'pre-1970', value: -86400000, expected: '1969-12-31' },
+    { name: 'last 4-digit year', value: 253402214400000, expected: '9999-12-31' },
     // Beyond JS `Date`'s ±8.64e15 ms range (DuckDB `DATE '275761-01-01'`).
-    expect(formatted(8640009504000000, 'DATE')).toBeNull()
-    expect(formatted(185542587100800000, 'DATE')).toBeNull() // unsafe/infinity-ish
-    expect(formatted(-185542587100800000, 'DATE')).toBeNull()
-    expect(formatted(86400000.5, 'DATE')).toBeNull() // a day is never fractional
-    expect(formatted(Number.NaN, 'DATE')).toBeNull()
-    expect(formatted(Number.POSITIVE_INFINITY, 'DATE')).toBeNull()
+    { name: 'beyond JS Date range (positive)', value: 8640009504000000, expected: null },
+    { name: 'unsafe/infinity-ish positive', value: 185542587100800000, expected: null },
+    { name: 'unsafe/infinity-ish negative', value: -185542587100800000, expected: null },
+    // A day is never fractional.
+    { name: 'fractional day', value: 86400000.5, expected: null },
+    { name: 'NaN', value: Number.NaN, expected: null },
+    { name: 'Infinity', value: Number.POSITIVE_INFINITY, expected: null },
+  ])('renders the calendar day or keeps the raw number — $name', ({ value, expected }) => {
+    expect(formatted(value, 'DATE')).toBe(expected)
   })
 })
 
 describe('TIMESTAMP — UTC ISO-like at the exactly delivered precision', () => {
-  it('renders the three fraction widths from the value, not the column type', () => {
+  it.each<{ name: string; value: unknown; label: string; expected: string | null }>([
     // Whole second: no fraction at all (`TIMESTAMP_S` and any µs-free value).
-    expect(formatted(1709214312000, 'TIMESTAMP_S')).toBe('2024-02-29T13:45:12Z')
-    expect(formatted(1709214312000, 'TIMESTAMP')).toBe('2024-02-29T13:45:12Z')
+    {
+      name: 'TIMESTAMP_S whole second',
+      value: 1709214312000,
+      label: 'TIMESTAMP_S',
+      expected: '2024-02-29T13:45:12Z',
+    },
+    {
+      name: 'TIMESTAMP whole second',
+      value: 1709214312000,
+      label: 'TIMESTAMP',
+      expected: '2024-02-29T13:45:12Z',
+    },
     // Milliseconds only: three digits.
-    expect(formatted(1709214312123, 'TIMESTAMP_MS')).toBe('2024-02-29T13:45:12.123Z')
+    {
+      name: 'TIMESTAMP_MS milliseconds',
+      value: 1709214312123,
+      label: 'TIMESTAMP_MS',
+      expected: '2024-02-29T13:45:12.123Z',
+    },
     // Microseconds: six digits (the observed `TIMESTAMP` delivery).
-    expect(formatted(1709214312123.456, 'TIMESTAMP')).toBe('2024-02-29T13:45:12.123456Z')
+    {
+      name: 'TIMESTAMP microseconds',
+      value: 1709214312123.456,
+      label: 'TIMESTAMP',
+      expected: '2024-02-29T13:45:12.123456Z',
+    },
     // The width is a property of the VALUE in one and the same column type.
-    expect(formatted(1709214312123.456, 'TIMESTAMP')).toBe('2024-02-29T13:45:12.123456Z')
-    expect(formatted(1709214312123, 'TIMESTAMP')).toBe('2024-02-29T13:45:12.123Z')
-    expect(formatted(1709214312000, 'TIMESTAMP')).toBe('2024-02-29T13:45:12Z')
+    {
+      name: 'TIMESTAMP milliseconds via value width',
+      value: 1709214312123,
+      label: 'TIMESTAMP',
+      expected: '2024-02-29T13:45:12.123Z',
+    },
+    {
+      name: 'TIMESTAMP whole second via value width',
+      value: 1709214312000,
+      label: 'TIMESTAMP',
+      expected: '2024-02-29T13:45:12Z',
+    },
     // A trailing-zero microsecond part is NOT shown as six digits.
-    expect(formatted(1709214312123.5, 'TIMESTAMP')).toBe('2024-02-29T13:45:12.123500Z')
-  })
-
-  it('renders leap-day and midnight instants', () => {
-    expect(formatted(1709164800000, 'TIMESTAMP')).toBe('2024-02-29T00:00:00Z')
-    expect(formatted(1709164800123, 'TIMESTAMP')).toBe('2024-02-29T00:00:00.123Z')
-  })
-
-  it('renders the UTC instant for a zoned column (never the original offset)', () => {
+    {
+      name: 'TIMESTAMP trailing-zero fraction',
+      value: 1709214312123.5,
+      label: 'TIMESTAMP',
+      expected: '2024-02-29T13:45:12.123500Z',
+    },
+    {
+      name: 'leap-day midnight',
+      value: 1709164800000,
+      label: 'TIMESTAMP',
+      expected: '2024-02-29T00:00:00Z',
+    },
+    {
+      name: 'midnight with milliseconds',
+      value: 1709164800123,
+      label: 'TIMESTAMP',
+      expected: '2024-02-29T00:00:00.123Z',
+    },
     // `2024-02-29 13:45:12.123456+05:30` → the engine delivers the UTC instant.
-    expect(formatted(1709194512123.456, 'TIMESTAMP WITH TIME ZONE')).toBe(
-      '2024-02-29T08:15:12.123456Z',
-    )
-    expect(formatted(1709194512123.456, 'TIMESTAMPTZ')).toBe('2024-02-29T08:15:12.123456Z')
-  })
-
-  it('never snaps a pre-1970 sub-millisecond value onto the epoch', () => {
+    {
+      name: 'TIMESTAMP WITH TIME ZONE UTC instant',
+      value: 1709194512123.456,
+      label: 'TIMESTAMP WITH TIME ZONE',
+      expected: '2024-02-29T08:15:12.123456Z',
+    },
+    {
+      name: 'TIMESTAMPTZ UTC instant',
+      value: 1709194512123.456,
+      label: 'TIMESTAMPTZ',
+      expected: '2024-02-29T08:15:12.123456Z',
+    },
     // The rejected `new Date(ms)` decode renders `1970-01-01T00:00:00.000Z`
     // here; the approved contract is the exact instant (approval record §9).
-    expect(formatted(-0.001, 'TIMESTAMP')).toBe('1969-12-31T23:59:59.999999Z')
-    expect(formatted(-1, 'TIMESTAMP')).toBe('1969-12-31T23:59:59.999Z')
-    expect(formatted(-1709214312123.456, 'TIMESTAMP')).toBe('1915-11-03T10:14:47.876544Z')
-  })
-
-  it('keeps the raw number when the delivered precision is not exactly recoverable', () => {
+    {
+      name: 'pre-1970 sub-millisecond does not snap to epoch',
+      value: -0.001,
+      label: 'TIMESTAMP',
+      expected: '1969-12-31T23:59:59.999999Z',
+    },
+    {
+      name: 'pre-1970 whole millisecond',
+      value: -1,
+      label: 'TIMESTAMP',
+      expected: '1969-12-31T23:59:59.999Z',
+    },
+    {
+      name: 'pre-1970 fractional instant',
+      value: -1709214312123.456,
+      label: 'TIMESTAMP',
+      expected: '1915-11-03T10:14:47.876544Z',
+    },
     // `ms * 1000` non-integral in a timestamp family: the delivered value is
     // genuinely lossy, so the approved fallback is the raw delivered number.
-    expect(formatted(1709214312123.4568, 'TIMESTAMP')).toBeNull()
+    {
+      name: 'lossy sub-µs delivery stays raw',
+      value: 1709214312123.4568,
+      label: 'TIMESTAMP',
+      expected: null,
+    },
     // The accepted narrow false negative: a sub-µs value within a few ms of the
     // epoch scales to a non-integral µs count and stays raw. A tolerance here
     // would also admit genuinely lossy payloads, so none is applied.
-    expect(formatted(-0.000001, 'TIMESTAMP')).toBeNull()
-    expect(formatted(Number.NaN, 'TIMESTAMP')).toBeNull()
-    expect(formatted(Number.POSITIVE_INFINITY, 'TIMESTAMP')).toBeNull()
-    expect(formatted(8640009504000000, 'TIMESTAMP')).toBeNull()
+    { name: 'near-epoch sub-µs stays raw', value: -0.000001, label: 'TIMESTAMP', expected: null },
+    { name: 'NaN', value: Number.NaN, label: 'TIMESTAMP', expected: null },
+    { name: 'Infinity', value: Number.POSITIVE_INFINITY, label: 'TIMESTAMP', expected: null },
+    { name: 'beyond Date range', value: 8640009504000000, label: 'TIMESTAMP', expected: null },
     // A shape mismatch (a bigint in a timestamp column) is not recovered.
-    expect(formatted(1709214312123n, 'TIMESTAMP')).toBeNull()
-    expect(formatted('2024-02-29T13:45:12Z', 'TIMESTAMP')).toBeNull()
-  })
+    { name: 'bigint payload mismatch', value: 1709214312123n, label: 'TIMESTAMP', expected: null },
+    {
+      name: 'string payload mismatch',
+      value: '2024-02-29T13:45:12Z',
+      label: 'TIMESTAMP',
+      expected: null,
+    },
+  ])(
+    'renders UTC ISO-like text at the delivered precision — $name',
+    ({ value, label, expected }) => {
+      expect(formatted(value, label)).toBe(expected)
+    },
+  )
 })
 
 describe('TIMESTAMP_NS — always raw: the transport cannot carry nanoseconds', () => {
-  it('keeps the cell raw when ms * 1000 IS integral — the precision is not representable', () => {
+  it.each<{ name: string; mode: 'temporal' | 'cell'; value: number; expected: string | null }>([
     // The reviewer's exact reproduction. A source `TIMESTAMP_NS` of
     // `1709214312123456001n` arrives as `1709214312123.456` ms, and the
     // multiplication itself rounds: `× 1000` is *exactly* `1709214312123456`.
@@ -161,77 +230,126 @@ describe('TIMESTAMP_NS — always raw: the transport cannot carry nanoseconds', 
     // `…12.123456Z`, silently dropping the trailing `001` ns and implying a µs
     // precision the transport discarded. Provenance decides instead: the
     // declared label says ns, the delivery says float ms — raw text stands.
-    expect(1709214312123.456 * 1000).toBe(1709214312123456)
-    expect(formatted(1709214312123.456, 'TIMESTAMP_NS')).toBeNull()
-    expect(formatCell(1709214312123.456, 'TIMESTAMP_NS')).toBe('1709214312123.456')
-  })
-
-  it('keeps every delivered ns payload raw — lossy, ms-exact and pre-1970 alike', () => {
+    {
+      name: 'formatter refuses ns even when ms * 1000 is integral',
+      mode: 'temporal',
+      value: 1709214312123.456,
+      expected: null,
+    },
+    {
+      name: 'cell keeps ms-exact float raw',
+      mode: 'cell',
+      value: 1709214312123.456,
+      expected: '1709214312123.456',
+    },
     // The observed lossy delivery (`…12.123456789` ns → `1709214312123.4568`).
-    expect(formatCell(1709214312123.4568, 'TIMESTAMP_NS')).toBe('1709214312123.4568')
+    {
+      name: 'cell keeps observed lossy delivery raw',
+      mode: 'cell',
+      value: 1709214312123.4568,
+      expected: '1709214312123.4568',
+    },
     // A millisecond-exact ns value (`…12.123` → `1709214312123`) is still not
     // formatted: nothing in the delivery proves the dropped ns digits were 0.
-    expect(formatCell(1709214312123, 'TIMESTAMP_NS')).toBe('1709214312123')
+    {
+      name: 'cell keeps millisecond-exact ns value raw',
+      mode: 'cell',
+      value: 1709214312123,
+      expected: '1709214312123',
+    },
     // `1969-12-31 23:59:59.999999999` → `-0.000001` ms, equally unreadable.
-    expect(formatCell(-0.000001, 'TIMESTAMP_NS')).toBe('-0.000001')
+    {
+      name: 'cell keeps pre-1970 ns payload raw',
+      mode: 'cell',
+      value: -0.000001,
+      expected: '-0.000001',
+    },
+  ])('keeps every delivered ns payload raw — $name', ({ mode, value, expected }) => {
+    const actual =
+      mode === 'temporal' ? formatted(value, 'TIMESTAMP_NS') : formatCell(value, 'TIMESTAMP_NS')
+    expect(actual).toBe(expected)
   })
 })
 
 describe('TIME — HH:mm:ss[.SSSSSS] from microseconds since midnight', () => {
-  it('renders the wall clock, never an instant and never a date', () => {
-    expect(formatted(49512123456n, 'TIME')).toBe('13:45:12.123456')
-    expect(formatted(0n, 'TIME')).toBe('00:00:00') // midnight
-    expect(formatted(500000n, 'TIME')).toBe('00:00:00.500000')
-    expect(formatted(86399999999n, 'TIME')).toBe('23:59:59.999999')
-    expect(formatted(45_296_000_000n, 'TIME')).toBe('12:34:56')
+  it.each<{ name: string; value: unknown; label: string; expected: string | null }>([
+    { name: 'µs payload', value: 49512123456n, label: 'TIME', expected: '13:45:12.123456' },
+    { name: 'midnight', value: 0n, label: 'TIME', expected: '00:00:00' },
+    { name: 'half second', value: 500000n, label: 'TIME', expected: '00:00:00.500000' },
+    { name: 'last µs of day', value: 86399999999n, label: 'TIME', expected: '23:59:59.999999' },
+    { name: 'whole second', value: 45296000000n, label: 'TIME', expected: '12:34:56' },
     // The zoned spelling carries the same µs payload (the offset is not in it).
-    expect(formatted(49512123456n, 'TIME WITH TIME ZONE')).toBe('13:45:12.123456')
-    expect(formatted(49512123456n, 'TIMETZ')).toBe('13:45:12.123456')
+    {
+      name: 'TIME WITH TIME ZONE',
+      value: 49512123456n,
+      label: 'TIME WITH TIME ZONE',
+      expected: '13:45:12.123456',
+    },
+    { name: 'TIMETZ', value: 49512123456n, label: 'TIMETZ', expected: '13:45:12.123456' },
     // A number µs payload (a defensive shape) reads the same.
-    expect(formatted(49512123456, 'TIME')).toBe('13:45:12.123456')
-  })
-
-  it('keeps the raw value outside a day or for a non-integral payload', () => {
-    expect(formatted(-1n, 'TIME')).toBeNull()
-    expect(formatted(86_400_000_000n, 'TIME')).toBeNull()
-    expect(formatted(86_400_000_000, 'TIME')).toBeNull()
-    expect(formatted(1.5, 'TIME')).toBeNull()
-    expect(formatted('13:45:12', 'TIME')).toBeNull()
-    expect(formatted(new Date('2026-01-02T03:04:05Z'), 'TIME')).toBeNull()
+    { name: 'number µs payload', value: 49512123456, label: 'TIME', expected: '13:45:12.123456' },
+    { name: 'negative payload stays raw', value: -1n, label: 'TIME', expected: null },
+    { name: 'exactly one day stays raw', value: 86400000000n, label: 'TIME', expected: null },
+    {
+      name: 'number payload at one day stays raw',
+      value: 86400000000,
+      label: 'TIME',
+      expected: null,
+    },
+    { name: 'non-integral payload stays raw', value: 1.5, label: 'TIME', expected: null },
+    { name: 'string payload stays raw', value: '13:45:12', label: 'TIME', expected: null },
+    {
+      name: 'Date payload stays raw',
+      value: new Date('2026-01-02T03:04:05Z'),
+      label: 'TIME',
+      expected: null,
+    },
+  ])('renders the wall clock or keeps the raw value — $name', ({ value, label, expected }) => {
+    expect(formatted(value, label)).toBe(expected)
   })
 })
 
 describe('non-temporal and edge families stay exactly where they were', () => {
-  it('leaves BIGINT/DECIMAL/DOUBLE/VARCHAR/BOOLEAN renders unchanged', () => {
+  it.each<{ name: string; value: unknown; type?: string; expected: string }>([
     // A BIGINT that *looks* like epoch ms is an ordinary integer.
-    expect(formatCell(1700000000000n, 'BIGINT')).toBe('1700000000000')
-    expect(formatCell(9007199254740993n, 'BIGINT')).toBe('9007199254740993')
-    expect(formatCell(1709251200.5, 'DOUBLE')).toBe('1709251200.5')
-    expect(formatCell('2024-02-29 13:45:12', 'VARCHAR')).toBe('2024-02-29 13:45:12')
-    expect(formatCell(true, 'BOOLEAN')).toBe('true')
-  })
-
-  it('leaves an untyped (SQL-pane) number raw — no declared type, no decode', () => {
-    expect(formatCell(1709214312123.456)).toBe('1709214312123.456')
-    expect(formatCell(49512123456n)).toBe('49512123456')
-    expect(formatCell(-0.001)).toBe('-0.001')
-  })
-
-  it('leaves INTERVAL on its existing summary path', () => {
-    expect(formatCell(new Uint8Array(8), 'INTERVAL')).toBe('<8 bytes>')
-  })
-
-  it('renders NULL in a temporal column as an empty cell', () => {
-    for (const label of ['DATE', 'TIMESTAMP', 'TIMESTAMP_NS', 'TIMESTAMP WITH TIME ZONE', 'TIME']) {
-      expect(formatCell(null, label), label).toBe('')
-      expect(formatCell(undefined, label), label).toBe('')
-    }
-  })
-
-  it('keeps the existing Date branch for a `Date` input (non-engine caller)', () => {
-    const value = new Date('2026-01-02T03:04:05.000Z')
-    expect(formatCell(value, 'TIMESTAMP')).toBe('2026-01-02T03:04:05.000Z')
-    expect(formatCell(value)).toBe('2026-01-02T03:04:05.000Z')
+    {
+      name: 'BIGINT epoch-ms-looking value',
+      value: 1700000000000n,
+      type: 'BIGINT',
+      expected: '1700000000000',
+    },
+    {
+      name: 'BIGINT above 2^53',
+      value: 9007199254740993n,
+      type: 'BIGINT',
+      expected: '9007199254740993',
+    },
+    { name: 'DOUBLE', value: 1709251200.5, type: 'DOUBLE', expected: '1709251200.5' },
+    {
+      name: 'VARCHAR',
+      value: '2024-02-29 13:45:12',
+      type: 'VARCHAR',
+      expected: '2024-02-29 13:45:12',
+    },
+    { name: 'BOOLEAN', value: true, type: 'BOOLEAN', expected: 'true' },
+    {
+      name: 'untyped timestamp-like number stays raw',
+      value: 1709214312123.456,
+      expected: '1709214312123.456',
+    },
+    { name: 'untyped bigint stays raw', value: 49512123456n, expected: '49512123456' },
+    { name: 'untyped negative number stays raw', value: -0.001, expected: '-0.001' },
+    // INTERVAL stays on its binary summary path.
+    { name: 'INTERVAL summary', value: new Uint8Array(8), type: 'INTERVAL', expected: '<8 bytes>' },
+    // Typed Date fallback for a non-engine caller.
+    {
+      name: 'Date input on TIMESTAMP keeps ISO text',
+      value: new Date('2026-01-02T03:04:05.000Z'),
+      type: 'TIMESTAMP',
+      expected: '2026-01-02T03:04:05.000Z',
+    },
+  ])('keeps non-temporal renders unchanged — $name', ({ value, type, expected }) => {
+    expect(formatCell(value, type)).toBe(expected)
   })
 
   it('renders temporal leaves inside a structure with the scalar display text (R-5)', () => {

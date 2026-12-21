@@ -29,6 +29,24 @@ function renderDialog(overrides: Partial<ExportDialogProps> = {}) {
   return props
 }
 
+const STAGED_ROWS: readonly {
+  readonly name: string
+  readonly activeOperationCount: number
+  readonly want: string | null
+}[] = [
+  { name: 'no staged operations', activeOperationCount: 0, want: null },
+  {
+    name: 'one staged operation',
+    activeOperationCount: 1,
+    want: 'Includes 1 staged change — review in History',
+  },
+  {
+    name: 'multiple staged operations',
+    activeOperationCount: 7,
+    want: 'Includes 7 staged changes — review in History',
+  },
+]
+
 describe('ExportDialog — copy-vs-rewrite wording (ADR 0012)', () => {
   it('says it writes a new file and that the opened file is not changed', () => {
     renderDialog()
@@ -38,23 +56,13 @@ describe('ExportDialog — copy-vs-rewrite wording (ADR 0012)', () => {
     expect(document.body.textContent ?? '').not.toMatch(/overwrit|in place|in-place/i)
   })
 
-  it('omits the staged-operation line when the active history prefix is empty', () => {
-    renderDialog({ activeOperationCount: 0 })
-    expect(screen.queryByTestId('export-staged-count')).toBeNull()
-  })
-
-  it('uses singular grammar for one staged operation', () => {
-    renderDialog({ activeOperationCount: 1 })
-    expect(screen.getByTestId('export-staged-count').textContent).toBe(
-      'Includes 1 staged change — review in History',
-    )
-  })
-
-  it('uses plural grammar for multiple staged operations', () => {
-    renderDialog({ activeOperationCount: 7 })
-    expect(screen.getByTestId('export-staged-count').textContent).toBe(
-      'Includes 7 staged changes — review in History',
-    )
+  it.each(STAGED_ROWS)('staged-operation line: $name', ({ activeOperationCount, want }) => {
+    renderDialog({ activeOperationCount })
+    if (want === null) {
+      expect(screen.queryByTestId('export-staged-count')).toBeNull()
+    } else {
+      expect(screen.getByTestId('export-staged-count').textContent).toBe(want)
+    }
   })
 
   it('describes the current edited view using the engine-backed row count', () => {
@@ -68,54 +76,120 @@ describe('ExportDialog — copy-vs-rewrite wording (ADR 0012)', () => {
       'no user-adjustable options',
     )
   })
-
-  it('says the export is the complete dataset, in natural order, without filters or sorting', () => {
-    renderDialog({ rowCount: 5 })
-    const note = screen.getByTestId('export-view-note').textContent ?? ''
-    expect(note).toContain('Whole edited dataset — filters not applied')
-    expect(note).toContain('All 5 rows')
-    expect(note).toContain('natural order')
-    expect(note).toContain('filters not applied')
-    expect(screen.queryByTestId('export-filtered-note')).toBeNull()
-  })
 })
 
-describe('ExportDialog — view-state copy describes filters and sorting separately (m4-5 fix round 2)', () => {
-  it('names the filtered subset when only a filter is active', () => {
-    // The grid may show a filtered subset while the export holds every row;
-    // the dialog must never let the two be conflated (m4-5 review finding).
-    renderDialog({ rowCount: 5, viewFiltered: true, viewSorted: false })
-    expect(screen.getByTestId('export-view-rows').textContent).toBe('5 rows')
-    const note = screen.getByTestId('export-filtered-note').textContent ?? ''
-    expect(note).toContain('filtered subset')
-    expect(note).toContain('contains every row')
-    expect(note).toMatch(/filters/)
+const SUBSET_ROWS: readonly {
+  readonly name: string
+  readonly viewFiltered: boolean
+  readonly viewSorted: boolean
+  readonly testId: 'export-view-note' | 'export-filtered-note'
+  readonly includes: readonly string[]
+  readonly excludes: readonly RegExp[]
+  readonly expectNoSubsetNote: boolean
+}[] = [
+  {
+    name: 'plain view',
+    viewFiltered: false,
+    viewSorted: false,
+    testId: 'export-view-note',
+    // The plain-view note pins the whole edited dataset claim once; a second
+    // 'filters not applied' assertion would be implied by the first.
+    includes: ['Whole edited dataset — filters not applied', 'All 5 rows', 'natural order'],
+    excludes: [],
+    expectNoSubsetNote: true,
+  },
+  {
+    name: 'filter-only view',
+    viewFiltered: true,
+    viewSorted: false,
+    testId: 'export-filtered-note',
+    includes: ['filtered subset', 'contains every row', 'filters'],
     // Filter-only: no claim about sorting.
-    expect(note).not.toMatch(/sort/i)
-    expect(document.body.textContent ?? '').not.toMatch(/overwrit|in place|in-place/i)
-  })
-
-  it('says the sorting is not applied — and never mentions filters — when only a sort is active', () => {
+    excludes: [/sort/i],
+    expectNoSubsetNote: false,
+  },
+  {
+    name: 'sort-only view',
+    viewFiltered: false,
+    viewSorted: true,
+    testId: 'export-filtered-note',
     // Round-2 pin: a sort-only view used to claim a "filtered/sorted
     // subset" and refer to active filters that do not exist.
-    renderDialog({ rowCount: 5, viewFiltered: false, viewSorted: true })
-    expect(screen.getByTestId('export-view-rows').textContent).toBe('5 rows')
-    const note = screen.getByTestId('export-filtered-note').textContent ?? ''
-    expect(note).toContain('sorted')
-    expect(note).toContain('not applied to the copy')
-    expect(note).toContain('contains every row')
-    expect(note).not.toMatch(/filter/i)
-    expect(document.body.textContent ?? '').not.toMatch(/overwrit|in place|in-place/i)
-  })
+    includes: ['sorted', 'not applied to the copy', 'contains every row'],
+    excludes: [/filter/i],
+    expectNoSubsetNote: false,
+  },
+  {
+    name: 'filtered and sorted view',
+    viewFiltered: true,
+    viewSorted: true,
+    testId: 'export-filtered-note',
+    includes: ['filtered/sorted subset', 'contains every row'],
+    excludes: [],
+    expectNoSubsetNote: false,
+  },
+]
 
-  it('names the filtered/sorted subset when both are active', () => {
-    renderDialog({ rowCount: 5, viewFiltered: true, viewSorted: true })
-    expect(screen.getByTestId('export-view-rows').textContent).toBe('5 rows')
-    const note = screen.getByTestId('export-filtered-note').textContent ?? ''
-    expect(note).toContain('filtered/sorted subset')
-    expect(note).toContain('contains every row')
-  })
+describe('ExportDialog — view-state copy describes filters and sorting separately (m4-5 fix round 2)', () => {
+  it.each(SUBSET_ROWS)(
+    'describes the $name accurately without conflation',
+    ({ viewFiltered, viewSorted, testId, includes, excludes, expectNoSubsetNote }) => {
+      // The grid may show a filtered subset while the export holds every row;
+      // the dialog must never let the two be conflated (m4-5 review finding).
+      renderDialog({ rowCount: 5, viewFiltered, viewSorted })
+      expect(screen.getByTestId('export-view-rows').textContent).toBe('5 rows')
+      const note = screen.getByTestId(testId).textContent ?? ''
+      for (const expected of includes) expect(note).toContain(expected)
+      for (const pattern of excludes) expect(note).not.toMatch(pattern)
+      if (expectNoSubsetNote) expect(screen.queryByTestId('export-filtered-note')).toBeNull()
+    },
+  )
 })
+
+const REOPEN_ROWS: readonly {
+  readonly name: string
+  readonly format: 'csv' | 'arrow'
+  readonly includes: readonly string[]
+  readonly excludes: readonly string[]
+}[] = [
+  {
+    name: 'csv (re-openable)',
+    format: 'csv',
+    includes: ['Open a data file', 'choose the file you wrote'],
+    excludes: [],
+  },
+  {
+    name: 'arrow (interchange stream)',
+    format: 'arrow',
+    includes: ['interchange format for other tools', '.parquet, .csv, .jsonl and .json'],
+    excludes: ['Open a data file', 'choose the file you wrote'],
+  },
+]
+
+const FAILURE_ROWS: readonly {
+  readonly name: string
+  readonly failing: 'writeCopy' | 'runEngineExport'
+  readonly detail: string
+}[] = [
+  {
+    name: 'scratch/save failure',
+    failing: 'writeCopy',
+    detail: 'scratch entry missing',
+  },
+  {
+    // The helper now aborts and re-throws the ORIGINAL failure; this pins the
+    // surface half of the matrix — no result line, no "saved" claim, controls
+    // usable again.
+    name: 'B03 writable write/close failure',
+    failing: 'writeCopy',
+    detail: 'the writable could not be closed',
+  },
+  {
+    name: 'engine export rejection',
+    failing: 'runEngineExport',
+    detail: 'COPY failed',
+  },
+]
 
 describe('ExportDialog — format selection state machine', () => {
   it('defaults to Parquet and passes the chosen format to the engine', async () => {
@@ -144,24 +218,17 @@ describe('ExportDialog — format selection state machine', () => {
     expect(screen.getByTestId('export-reopen-hint')).toBeTruthy()
   })
 
-  it('offers the re-open journey for csv, which the engine can read back', async () => {
-    renderDialog()
-    fireEvent.click(screen.getByTestId('export-format-csv'))
-    fireEvent.click(screen.getByTestId('export-confirm'))
-    const hint = await screen.findByTestId('export-reopen-hint')
-    expect(hint.textContent).toContain('Open a data file')
-  })
-
-  it('never promises a re-open for arrow — it is an interchange format for other tools', async () => {
-    renderDialog()
-    fireEvent.click(screen.getByTestId('export-format-arrow'))
-    fireEvent.click(screen.getByTestId('export-confirm'))
-    const hint = await screen.findByTestId('export-reopen-hint')
-    expect(hint.textContent).toContain('interchange format for other tools')
-    expect(hint.textContent).toContain('.parquet, .csv, .jsonl and .json')
-    expect(hint.textContent).not.toContain('Open a data file')
-    expect(hint.textContent).not.toContain('choose the file you wrote')
-  })
+  it.each(REOPEN_ROWS)(
+    'renders the re-open hint for $name honestly',
+    async ({ format, includes, excludes }) => {
+      renderDialog()
+      fireEvent.click(screen.getByTestId(`export-format-${format}`))
+      fireEvent.click(screen.getByTestId('export-confirm'))
+      const hint = await screen.findByTestId('export-reopen-hint')
+      for (const expected of includes) expect(hint.textContent).toContain(expected)
+      for (const unexpected of excludes) expect(hint.textContent).not.toContain(unexpected)
+    },
+  )
 })
 
 describe('ExportDialog — cancel and failure paths leave the app usable', () => {
@@ -176,47 +243,31 @@ describe('ExportDialog — cancel and failure paths leave the app usable', () =>
     expect((screen.getByTestId('export-confirm') as HTMLButtonElement).disabled).toBe(false)
   })
 
-  it('surfaces a scratch/save failure readably and keeps the controls usable', async () => {
-    renderDialog({
-      writeCopy: vi.fn(async () => {
-        throw new Error('scratch entry missing')
-      }),
-    })
-    fireEvent.click(screen.getByTestId('export-confirm'))
-    const error = await screen.findByTestId('export-error')
-    expect(error.textContent).toContain('Export failed: scratch entry missing')
-    expect(error.textContent).toContain('the opened file is unchanged')
-    expect((screen.getByTestId('export-confirm') as HTMLButtonElement).disabled).toBe(false)
-  })
-
-  it('B03: a writable write/close failure shows the error and no success line', async () => {
-    // The helper now aborts and re-throws the ORIGINAL failure; this pins the
-    // surface half of the matrix — no result line, no "saved" claim, controls
-    // usable again.
-    renderDialog({
-      writeCopy: vi.fn(async () => {
-        throw new Error('the writable could not be closed')
-      }),
-    })
-    fireEvent.click(screen.getByTestId('export-confirm'))
-    const error = await screen.findByTestId('export-error')
-    expect(error.textContent).toContain('Export failed: the writable could not be closed')
-    expect(screen.queryByTestId('export-result')).toBeNull()
-    expect(screen.queryByTestId('export-reopen-hint')).toBeNull()
-    expect((screen.getByTestId('export-confirm') as HTMLButtonElement).disabled).toBe(false)
-  })
-
-  it('surfaces an engine export rejection readably', async () => {
-    renderDialog({
-      runEngineExport: vi.fn(async () => {
-        throw new Error('COPY failed')
-      }),
-    })
-    fireEvent.click(screen.getByTestId('export-confirm'))
-    expect((await screen.findByTestId('export-error')).textContent).toContain(
-      'Export failed: COPY failed',
-    )
-  })
+  it.each(FAILURE_ROWS)(
+    'surfaces $name readably and keeps the controls usable',
+    async ({ failing, detail }) => {
+      const overrides: Partial<ExportDialogProps> =
+        failing === 'writeCopy'
+          ? {
+              writeCopy: vi.fn(async () => {
+                throw new Error(detail)
+              }),
+            }
+          : {
+              runEngineExport: vi.fn(async () => {
+                throw new Error(detail)
+              }),
+            }
+      renderDialog(overrides)
+      fireEvent.click(screen.getByTestId('export-confirm'))
+      const error = await screen.findByTestId('export-error')
+      expect(error.textContent).toContain(`Export failed: ${detail}`)
+      expect(error.textContent).toContain('the opened file is unchanged')
+      expect(screen.queryByTestId('export-result')).toBeNull()
+      expect(screen.queryByTestId('export-reopen-hint')).toBeNull()
+      expect((screen.getByTestId('export-confirm') as HTMLButtonElement).disabled).toBe(false)
+    },
+  )
 })
 
 describe('ExportDialog — same-source refusal (m4-5 fix round)', () => {

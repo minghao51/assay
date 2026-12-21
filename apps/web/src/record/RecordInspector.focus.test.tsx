@@ -253,21 +253,27 @@ describe('RecordInspector — explicit open focus contract (ux-a3)', () => {
   it('does not re-focus on an overlay reload, a model notification or an expansion', () => {
     const opener = addOpener()
     opener.focus()
-    const model = fakeModel([{ name: 'id', type: 'BIGINT' }], [1])
+    const pending = controllableModel([{ name: 'id', type: 'BIGINT' }], {
+      status: 'ready',
+      row: [1],
+      key: 'base:anchor#0',
+    })
     const request: RecordRequest = { rowIndex: 0, seq: 1, focusOnOpen: true }
-    const { rerender } = render(<Inspector model={model} request={request} />)
+    const { rerender } = render(<Inspector model={pending.model} request={request} />)
     expect(document.activeElement).toBe(inspector())
 
     // A value edit reloads the open snapshot: focus stays where the user put it.
     opener.focus()
     act(() => {
-      rerender(<Inspector model={model} request={request} overlayRevision={1} />)
+      rerender(<Inspector model={pending.model} request={request} overlayRevision={1} />)
     })
     expect(document.activeElement).toBe(opener)
 
-    // An unrelated model notification (another span landing) must not re-focus.
+    // An unrelated model notification (another span landing: the store version
+    // bumps and the panel re-renders through its subscription, a genuinely new
+    // render rather than the identical-props rerender above) must not re-focus.
     act(() => {
-      rerender(<Inspector model={model} request={request} overlayRevision={1} />)
+      pending.notify()
     })
     expect(document.activeElement).toBe(opener)
 
@@ -319,7 +325,29 @@ describe('RecordInspector — pending explicit open and focus retirement (ux-a3)
     expect(document.activeElement).toBe(elsewhere)
   })
 
-  it('drops a pending gesture that lands error, without stealing focus', () => {
+  it.each<{
+    name: string
+    settle: (pending: ControllableModel) => void
+  }>([
+    {
+      name: 'a pending gesture that lands error is dropped',
+      settle: (pending) => {
+        pending.setSlot({ status: 'error', message: 'row index 0 is outside the dataset' })
+        pending.notify()
+      },
+    },
+    {
+      name: 'the focus request retires when the epoch shifts before the row lands',
+      settle: (pending) => {
+        // An accepted sort starts a fresh epoch: the same index now names a
+        // different record, so the gesture is dropped — and no stale focus
+        // request survives to fire on a later open.
+        pending.setStructure({ sort: { column: 'a', direction: 'asc' } })
+        pending.setSlot({ status: 'ready', row: [42], key: 'base:anchor#0' })
+        pending.notify()
+      },
+    },
+  ])('drops the gesture without stealing focus: $name', ({ settle }) => {
     const opener = addOpener()
     opener.focus()
     const pending = controllableModel([{ name: 'a', type: 'BIGINT' }], { status: 'loading' })
@@ -331,30 +359,13 @@ describe('RecordInspector — pending explicit open and focus retirement (ux-a3)
         onClosed={onClosed}
       />,
     )
-
-    act(() => {
-      pending.setSlot({ status: 'error', message: 'row index 0 is outside the dataset' })
-      pending.notify()
-    })
-    expect(onClosed).toHaveBeenCalledTimes(1)
     expect(screen.queryByTestId('record-inspector')).toBeNull()
     expect(document.activeElement).toBe(opener)
-  })
 
-  it('retires the focus request when the epoch shifts before the row lands', () => {
-    const opener = addOpener()
-    opener.focus()
-    const pending = controllableModel([{ name: 'a', type: 'BIGINT' }], { status: 'loading' })
-    render(<Inspector model={pending.model} request={{ rowIndex: 0, seq: 1, focusOnOpen: true }} />)
-
-    // An accepted sort starts a fresh epoch: the same index now names a
-    // different record, so the gesture is dropped — and no stale focus request
-    // survives to fire on a later open.
     act(() => {
-      pending.setStructure({ sort: { column: 'a', direction: 'asc' } })
-      pending.setSlot({ status: 'ready', row: [42], key: 'base:anchor#0' })
-      pending.notify()
+      settle(pending)
     })
+    expect(onClosed).toHaveBeenCalledTimes(1)
     expect(screen.queryByTestId('record-inspector')).toBeNull()
     expect(document.activeElement).toBe(opener)
   })

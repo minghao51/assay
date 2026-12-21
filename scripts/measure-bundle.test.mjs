@@ -11,7 +11,7 @@
  * `files` allowlist matching, install size labelled separately, deterministic
  * numbers, and a helpful failure when dist/ is missing.
  */
-import { gzipSync } from 'node:zlib'
+import { constants as zlibConstants, brotliCompressSync, gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 import {
   allowlistMatcher,
@@ -21,7 +21,6 @@ import {
   buildMeasurements,
   checkBudgets,
   classifyAsset,
-  createFsDeps,
   formatBudgets,
   formatReport,
   main,
@@ -316,15 +315,14 @@ describe('measure-bundle — whole report', () => {
     expect(main([], missingDeps)).toBe(1)
   })
 
-  it('is deterministic and keeps gzip of the file own bytes', () => {
-    const first = JSON.stringify(buildMeasurements(deps()).report)
-    const second = JSON.stringify(buildMeasurements(deps()).report)
-    expect(second).toBe(first)
+  it('keeps raw, gzip and brotli of the file own bytes', () => {
     const bytes = Buffer.from('a'.repeat(1000), 'utf8')
     expect(measureBytes(bytes)).toEqual({
       raw: 1000,
       gzip: gzipSync(bytes, { level: 6 }).length,
-      brotli: expect.any(Number),
+      brotli: brotliCompressSync(bytes, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 6 },
+      }).length,
     })
   })
 
@@ -346,28 +344,90 @@ describe('measure-bundle — whole report', () => {
   })
 
   it('renders buckets, payload and install size in the text report', () => {
-    const text = formatReport(buildMeasurements(deps()).report)
+    const base = deps()
+    const withInstall = {
+      ...base,
+      exists: (relPath) => relPath === 'node_modules' || base.exists(relPath),
+      resolveInstalledDir: (name) =>
+        name === 'react' ? 'node_modules/.pnpm/react@19.3.0/node_modules/react' : null,
+      sumInstalledBytes: () => 178663,
+    }
+    const { report } = buildMeasurements(withInstall)
+    const text = formatReport(report)
     expect(text).toContain('static-entry')
     expect(text).toContain('lazy-wasm')
     expect(text).toContain('npm files allowlist: dist/**/*.js, dist/**/*.d.ts')
     expect(text).toContain('publishable packages')
     expect(text).toContain('Not claimed: tree-shaking')
+
+    // Bucket rows carry the measured byte totals, not just the bucket name.
+    const staticBucket = report.targets.web.buckets.find((bucket) => bucket.id === 'static-entry')
+    expect(staticBucket).toBeDefined()
+    const staticLine = text.split('\n').find((line) => line.trimStart().startsWith('static-entry '))
+    expect(staticLine).toBeDefined()
+    expect(staticLine).toContain(String(staticBucket.totals.raw))
+    expect(staticLine).toContain(String(staticBucket.totals.gzip))
+    expect(staticLine).toContain(String(staticBucket.totals.brotli))
+
+    // The CLI payload row carries its own numeric totals too.
+    const cliPayload = report.targets.cli.payload.total
+    const payloadLine = text.split('\n').find((line) => line.trimStart().startsWith('payload '))
+    expect(payloadLine).toBeDefined()
+    expect(payloadLine).toContain(String(cliPayload.raw))
+
+    // Install size is rendered as its own section when measured.
+    expect(text).toContain(
+      'install size — installed own-package bytes (install size, NOT bundle weight)',
+    )
+    const reactLine = text.split('\n').find((line) => line.trimStart().startsWith('react '))
+    expect(reactLine).toBeDefined()
+    expect(reactLine).toContain('178663')
   })
 })
 
 describe('measure-bundle — CLI surface', () => {
-  it('rejects unknown arguments with exit 2', () => {
-    expect(main(['--nope'], treeDeps({}))).toBe(2)
-  })
+  function runMain(args) {
+    const stdout = []
+    const stderr = []
+    const originalOut = process.stdout.write
+    const originalErr = process.stderr.write
+    process.stdout.write = (chunk) => {
+      stdout.push(String(chunk))
+      return true
+    }
+    process.stderr.write = (chunk) => {
+      stderr.push(String(chunk))
+      return true
+    }
+    let status
+    try {
+      status = main(args, treeDeps({}))
+    } finally {
+      process.stdout.write = originalOut
+      process.stderr.write = originalErr
+    }
+    return { status, stdout: stdout.join(''), stderr: stderr.join('') }
+  }
 
-  it('prints usage with exit 0 for --help', () => {
-    expect(main(['--help'], treeDeps({}))).toBe(0)
-  })
-
-  it('exposes repository-backed deps without reading anything', () => {
-    const deps = createFsDeps(process.cwd())
-    expect(typeof deps.readText).toBe('function')
-    expect(Array.isArray(deps.workspaceDirs)).toBe(true)
+  it.each([
+    {
+      name: 'rejects an unknown argument with exit 2',
+      args: ['--nope'],
+      status: 2,
+      stream: 'stderr',
+      contains: 'unknown argument: --nope',
+    },
+    {
+      name: 'prints usage with exit 0 for --help',
+      args: ['--help'],
+      status: 0,
+      stream: 'stdout',
+      contains: 'Usage: node scripts/measure-bundle.mjs',
+    },
+  ])('$name', ({ args, status, stream, contains }) => {
+    const result = runMain(args)
+    expect(result.status).toBe(status)
+    expect(result[stream]).toContain(contains)
   })
 })
 
@@ -382,12 +442,16 @@ describe('R-11 adopted budgets', () => {
   })
   const bucket = (target, id, raw) => ({ target, id, totals: { raw } })
 
-  it('reports every adopted bucket as within when it sits under its limit', () => {
-    // Derived from the adopted ceilings (a ratchet, doc 10 §12): retyping
-    // numbers here would fail every time a budget is deliberately re-based.
-    const under = (id) => BUDGETS.find((budget) => budget.id === id).limit - 1
-    const checks = checkBudgets(
-      report(
+  // Derived from the adopted ceilings (a ratchet, doc 10 §12): retyping numbers
+  // here would fail every time a budget is deliberately re-based.
+  const limitOf = (id) => BUDGETS.find((budget) => budget.id === id).limit
+  const under = (id) => limitOf(id) - 1
+  const budgetIds = ['static-entry', 'lazy-chunk', 'host-bundle', 'webview-script', 'cli-files']
+
+  it.each([
+    {
+      name: 'every bucket sits under its limit',
+      input: report(
         [
           bucket('web', 'static-entry', under('static-entry')),
           bucket('web', 'lazy-chunk', under('lazy-chunk')),
@@ -396,51 +460,37 @@ describe('R-11 adopted budgets', () => {
         ],
         under('cli-files'),
       ),
-    )
-    expect(checks.map((check) => check.verdict)).toEqual(Array(5).fill('within'))
-    expect(checks.map((check) => check.id)).toEqual([
-      'static-entry',
-      'lazy-chunk',
-      'host-bundle',
-      'webview-script',
-      'cli-files',
-    ])
-  })
-
-  it('treats exactly the limit as within, and one byte over as over', () => {
-    // Read the adopted ceilings rather than retyping them: a re-based budget
-    // (they are a ratchet, see doc 10 §12) must not break this boundary case.
-    const limit = (id) => BUDGETS.find((budget) => budget.id === id).limit
-    const atLimit = checkBudgets(
-      report(
+      expected: ['within', 'within', 'within', 'within', 'within'],
+    },
+    {
+      name: 'every bucket sits exactly at its limit',
+      input: report(
         [
-          bucket('web', 'static-entry', limit('static-entry')),
-          bucket('web', 'lazy-chunk', limit('lazy-chunk')),
-          bucket('desktop', 'host-bundle', limit('host-bundle')),
-          bucket('desktop', 'webview-script', limit('webview-script')),
+          bucket('web', 'static-entry', limitOf('static-entry')),
+          bucket('web', 'lazy-chunk', limitOf('lazy-chunk')),
+          bucket('desktop', 'host-bundle', limitOf('host-bundle')),
+          bucket('desktop', 'webview-script', limitOf('webview-script')),
         ],
-        limit('cli-files'),
+        limitOf('cli-files'),
       ),
-    )
-    expect(atLimit.every((check) => check.verdict === 'within')).toBe(true)
-
-    const over = checkBudgets(
-      report(
+      expected: ['within', 'within', 'within', 'within', 'within'],
+    },
+    {
+      name: 'one bucket is over its limit by one byte',
+      input: report(
         [
-          bucket('web', 'static-entry', limit('static-entry') + 1),
+          bucket('web', 'static-entry', limitOf('static-entry') + 1),
           bucket('web', 'lazy-chunk', 1),
           bucket('desktop', 'host-bundle', 1),
           bucket('desktop', 'webview-script', 1),
         ],
         1,
       ),
-    )
-    expect(over.find((check) => check.id === 'static-entry')?.verdict).toBe('over')
-  })
-
-  it('marks a bucket the build does not produce as absent, never as a pass', () => {
-    const checks = checkBudgets(
-      report(
+      expected: ['over', 'within', 'within', 'within', 'within'],
+    },
+    {
+      name: 'a bucket the build does not produce is absent',
+      input: report(
         [
           bucket('web', 'static-entry', 1),
           bucket('web', 'lazy-chunk', 1),
@@ -449,8 +499,12 @@ describe('R-11 adopted budgets', () => {
         ],
         1,
       ),
-    )
-    expect(checks.find((check) => check.id === 'webview-script')?.verdict).toBe('absent')
+      expected: ['within', 'within', 'within', 'absent', 'within'],
+    },
+  ])('checks budgets when $name', ({ input, expected }) => {
+    const checks = checkBudgets(input)
+    expect(checks.map((check) => check.id)).toEqual(budgetIds)
+    expect(checks.map((check) => check.verdict)).toEqual(expected)
   })
 
   it('keeps the wasm/worker artefacts out of the budget list', () => {

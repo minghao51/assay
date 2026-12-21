@@ -64,20 +64,12 @@ describe('filterFailureCopy — phase to sentence', () => {
   it('accepted-reload-failed never claims a rollback and never renders the reload error', () => {
     const copy = filterFailureCopy(appliesPhase('accepted-reload-failed'))
     // C01 §10 decision 5 — the accepted list stays effective; only the view
-    // needs a reload.
+    // needs a reload. The exact sentence is value-free and carries no rollback
+    // claim (the negative checks are implied by this literal).
     expect(copy.message).toBe(FILTER_RELOAD_FAILED_MESSAGE)
     expect(copy.message).toBe(
       'The filters were applied, but the grid could not be reloaded. Retry to reload the view.',
     )
-    // The whole point of case (b): no "previous filters" claim, ever.
-    expect(copy.message).not.toContain('previous filters')
-    expect(copy.message).not.toContain('still in effect')
-    expect(copy.message).not.toContain('restored')
-    // Value-free: no sentinel, no engine text, no SQL tail, one line.
-    expect(copy.message).not.toContain(VIOLENT)
-    expect(copy.message).not.toContain('Binder Error')
-    expect(copy.message).not.toContain('LINE 1')
-    expect(copy.message).not.toMatch(/\r|\n/)
     // The recovery is the model's own reload, not a second filter write.
     expect(copy.recovery).toEqual({ kind: 'retry' })
   })
@@ -95,13 +87,6 @@ describe('filterFailureCopy — phase to sentence', () => {
     expect(copy.recovery).toEqual({ kind: 'clear' })
     expect(copy.message).not.toContain(VIOLENT)
     expect(copy.message).not.toMatch(/\r|\n/)
-  })
-
-  it('distinguishes all three phases (no two share a sentence)', () => {
-    const messages = (
-      ['refused-before-change', 'accepted-reload-failed', 'restore-failed'] as const
-    ).map((phase) => filterFailureCopy(appliesPhase(phase)).message)
-    expect(new Set(messages).size).toBe(3)
   })
 
   it('a non-transaction rejection keeps the framed filter sentence and offers nothing', () => {

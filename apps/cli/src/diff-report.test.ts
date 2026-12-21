@@ -6,35 +6,20 @@
  * code and verdict share, and renderer byte-determinism. The full-pipeline
  * byte pins live in `diff.integration.test.ts`.
  */
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import type { ColumnDistributionDelta, DiffReport } from '@assay/diff'
 import { ROW_DIFF_SAMPLE_HARD_MAX } from '@assay/engine-duckdb/node'
 import type { EngineRowDiffResult } from '@assay/engine-duckdb/node'
 import {
   buildDiffRowDiffReport,
-  columnDeltaDiffers,
   columnDeltaLine,
   diffReportIdentical,
-  displayDiffRowKey,
-  divergentColumnDeltas,
-  exportDiffRowKey,
   renderHumanDiffReport,
   renderJsonDiffReport,
   schemaFindingLine,
 } from './report.js'
 import type { DiffCommandReport, DiffReportMeta } from './report.js'
 import { readCliVersion } from './version.js'
-
-// AR-C2 divergent-constant pin: force the `./node` seam's DIFF clamp and
-// VALIDATION clamp apart for this file. Both are 100 in production, so a pin
-// that interpolated the imported constant would survive a regression to the
-// validation constant; with the mock they disagree (137 vs 3) and the
-// renderer must name the DIFF value. Swapping the constant in
-// `diffTruncationLine` therefore fails the assertion below.
-vi.mock('@assay/engine-duckdb/node', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@assay/engine-duckdb/node')>()
-  return { ...actual, ROW_DIFF_SAMPLE_HARD_MAX: 137, VALIDATION_SAMPLE_HARD_MAX: 3 }
-})
 
 const emptyDiff: DiffReport = { schemaDrift: [], columnDeltas: [], issues: [] }
 
@@ -81,40 +66,21 @@ const META: DiffReportMeta = {
 }
 
 describe('diff report — pure helpers', () => {
-  it('columnDeltaDiffers is true only for a defined non-zero signal', () => {
-    expect(columnDeltaDiffers(numericDelta())).toBe(false)
-    expect(columnDeltaDiffers(numericDelta({ meanShiftStandardized: 0.5 }))).toBe(true)
-    expect(columnDeltaDiffers(numericDelta({ varianceShiftStandardized: null }))).toBe(false)
-    const categorical: ColumnDistributionDelta = {
-      column: 'region',
-      typeA: 'VARCHAR',
-      typeB: 'VARCHAR',
-      kindA: 'categorical',
-      kindB: 'categorical',
-      categorical: {
-        totalVariation: 0,
-        newCategories: [{ value: 'DE', count: 1 }],
-        vanishedCategories: [],
-      },
-    }
-    expect(columnDeltaDiffers(categorical)).toBe(true)
-  })
-
-  it('diffReportIdentical/divergentColumnDeltas are the single identity decision (q-4)', () => {
-    const zeroColumns = [numericDelta()]
-    expect(divergentColumnDeltas(zeroColumns)).toEqual([])
+  it('diffReportIdentical maps profile deltas and row-diff aspects into the identity decision (q-4)', () => {
     expect(
       diffReportIdentical({
-        diff: { schemaDrift: [], columnDeltas: zeroColumns, issues: [] },
+        diff: { schemaDrift: [], columnDeltas: [numericDelta()], issues: [] },
         rowDiff: buildDiffRowDiffReport(zeroRowDiff, true),
       }),
     ).toBe(true)
 
-    const divergent = [numericDelta({ meanShiftStandardized: 0.5 })]
-    expect(divergentColumnDeltas(divergent)).toHaveLength(1)
     expect(
       diffReportIdentical({
-        diff: { schemaDrift: [], columnDeltas: divergent, issues: [] },
+        diff: {
+          schemaDrift: [],
+          columnDeltas: [numericDelta({ meanShiftStandardized: 0.5 })],
+          issues: [],
+        },
         rowDiff: buildDiffRowDiffReport(zeroRowDiff, true),
       }),
     ).toBe(false)
@@ -137,15 +103,6 @@ describe('diff report — pure helpers', () => {
         ),
       }),
     ).toBe(false)
-  })
-
-  it('anchor-free row keys render the base and comparison forms', () => {
-    expect(displayDiffRowKey('base:#12')).toBe('base #12')
-    expect(displayDiffRowKey('b:3')).toBe('b #3')
-    expect(exportDiffRowKey('base:#12')).toBe('base:12')
-    expect(exportDiffRowKey('b:3')).toBe('b:3')
-    // An unparsable key degrades honestly, never a positional fake.
-    expect(displayDiffRowKey('mystery')).toBe('unknown row')
   })
 
   it('buildDiffRowDiffReport computes samplesComplete from count vs returned', () => {
@@ -224,10 +181,7 @@ describe('diff report — pure helpers', () => {
     ).toBe('tags — other -> other: no comparable metrics')
   })
 
-  it('the diff truncation clamp names ROW_DIFF_SAMPLE_HARD_MAX, not the validation constant (AR-C2)', () => {
-    // The mock above makes the two constants diverge (137 vs 3) so this pin
-    // cannot be satisfied by reading the validation clamp.
-    expect(ROW_DIFF_SAMPLE_HARD_MAX).toBe(137)
+  it('the diff truncation clamp names the row-diff hard max, not the effective limit (AR-C2)', () => {
     const report: DiffCommandReport = {
       diff: emptyDiff,
       rowDiff: buildDiffRowDiffReport(
@@ -243,39 +197,66 @@ describe('diff report — pure helpers', () => {
         true,
       ),
     }
+    // A non-colliding effective limit (80 != the 100 hard max) proves the
+    // clamp line names the constant, never `sampleLimitEffective`.
     const human = renderHumanDiffReport(report, {
       ...META,
       sampleLimitRequested: 500,
-      sampleLimitEffective: 100,
+      sampleLimitEffective: 80,
     })
-    expect(human).toContain('    … 119 more added rows not shown (sample limit 500 clamped to 137)')
-    expect(human).not.toContain('clamped to 3')
+    expect(human).toContain(
+      `    … 119 more added rows not shown (sample limit 500 clamped to ${String(ROW_DIFF_SAMPLE_HARD_MAX)})`,
+    )
+    expect(human).not.toContain('clamped to 80')
+    // Unclamped meta reports the requested limit without the clamp note.
+    const unclamped = renderHumanDiffReport(report, {
+      ...META,
+      sampleLimitRequested: 20,
+      sampleLimitEffective: 20,
+    })
+    expect(unclamped).toContain('    … 119 more added rows not shown (sample limit 20)')
+    expect(unclamped).not.toContain('clamped')
   })
 
-  it('renderers are byte-deterministic and carry the json verdict', () => {
+  it('carries the documented human verdict and JSON envelope fields', () => {
     const report: DiffCommandReport = {
       diff: emptyDiff,
       rowDiff: buildDiffRowDiffReport(zeroRowDiff, true),
     }
-    const humanFirst = renderHumanDiffReport(report, META)
-    const humanSecond = renderHumanDiffReport(report, META)
-    expect(humanSecond).toBe(humanFirst)
-    expect(humanFirst).toContain(
+    const human = renderHumanDiffReport(report, META)
+    expect(human).toContain(
       'verdict: IDENTICAL — no differences found (row diff ran on keys: id; schema/profile-level identity alone would not prove row identity)',
     )
 
-    const jsonFirst = renderJsonDiffReport(report, META)
-    const jsonSecond = renderJsonDiffReport(report, META)
-    expect(jsonSecond).toBe(jsonFirst)
-    const payload = JSON.parse(jsonFirst) as {
-      report: string
-      reportVersion: string
-      identical: boolean
-      keys: string[]
-    }
+    const payload = JSON.parse(renderJsonDiffReport(report, META)) as Record<string, unknown>
+    expect(Object.keys(payload)).toEqual([
+      'report',
+      'reportVersion',
+      'baseViewOnly',
+      'a',
+      'b',
+      'keys',
+      'keySource',
+      'inference',
+      'sampleLimitRequested',
+      'sampleLimitEffective',
+      'schemaDrift',
+      'columnDeltas',
+      'rowDiff',
+      'issues',
+      'identical',
+    ])
     expect(payload.report).toBe('assay-diff-report')
     expect(payload.reportVersion).toBe(readCliVersion())
-    expect(payload.identical).toBe(true)
+    expect(payload.baseViewOnly).toBe(true)
+    expect(payload.a).toEqual({ name: 'a.csv', format: 'csv' })
+    expect(payload.b).toEqual({ name: 'b.csv', format: 'csv' })
     expect(payload.keys).toEqual(['id'])
+    expect(payload.keySource).toBe('explicit')
+    expect(payload.inference).toBe(null)
+    expect(payload.sampleLimitRequested).toBe(20)
+    expect(payload.sampleLimitEffective).toBe(20)
+    expect(payload.identical).toBe(true)
+    expect(renderJsonDiffReport(report, META).endsWith('\n')).toBe(true)
   })
 })

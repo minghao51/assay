@@ -33,12 +33,25 @@ function renderSummary(ops: readonly EditOp[]): string {
 }
 
 describe('EditToolbar pending summary — CO-4 (ug-23) gloss', () => {
-  it('renders a row-uninsert as `undo row insert`, never `row expunge`', () => {
-    expect(renderSummary([uninsert])).toBe('1 pending change: 1 undo row insert.')
-  })
+  const rows: readonly {
+    readonly name: string
+    readonly ops: readonly EditOp[]
+    readonly expected: string
+  }[] = [
+    {
+      name: 'renders a row-uninsert as `undo row insert`, never `row expunge`',
+      ops: [uninsert],
+      expected: '1 pending change: 1 undo row insert.',
+    },
+    {
+      name: 'renders the plural form and never leaks overlay vocabulary into the toolbar',
+      ops: [uninsert, uninsert],
+      expected: '2 pending changes: 2 undo row inserts.',
+    },
+  ]
 
-  it('renders the plural form and never leaks overlay vocabulary into the toolbar', () => {
-    expect(renderSummary([uninsert, uninsert])).toBe('2 pending changes: 2 undo row inserts.')
+  it.each(rows)('$name', (row) => {
+    expect(renderSummary(row.ops), row.name).toBe(row.expected)
     // Whole toolbar surface, not just the summary span: the domain term must not
     // reappear anywhere in the editing line the user reads.
     expect(screen.getByTestId('edit-toolbar').textContent ?? '').not.toMatch(/expunge/i)

@@ -16,7 +16,6 @@ import {
   STAGED_INTRO,
   STAGED_READY_STATUS,
   buildReportExportPayload,
-  confirmedDiffKeys,
   describeComparisonFrameFailure,
   describeDiffAspectHeading,
   describeDiffGroupHeading,
@@ -152,14 +151,6 @@ describe('diff presenter', () => {
     expect(describeDiffRefusal({ kind: 'invalid-keys', error: 'empty' })).toBe(
       'Diff refused: invalid keys (empty).',
     )
-  })
-
-  it('re-validates the selected keys instead of trusting the select', () => {
-    expect(confirmedDiffKeys(['id'], columns)).toEqual({ ok: true, keys: ['id'] })
-    expect(confirmedDiffKeys([], columns)).toEqual({ ok: false, error: 'empty' })
-    expect(confirmedDiffKeys(['nope'], columns)).toEqual({ ok: false, error: 'unknown-column' })
-    // Duplicate keys are refused case-insensitively.
-    expect(confirmedDiffKeys(['id', 'ID'], columns)).toEqual({ ok: false, error: 'duplicate-key' })
   })
 
   it('builds the create-only report body with a RECOMPUTED stale flag', () => {

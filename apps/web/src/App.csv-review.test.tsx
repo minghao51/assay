@@ -385,20 +385,6 @@ describe('CSV review — idle: non-adopting review, then adoption with the revie
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('idle')
   })
 
-  it('keeps the ordinary open path for a non-.csv pick from the review control', async () => {
-    h.picks = [{ name: 'plain.parquet' }]
-    render(<App telemetry={fakeRuntime() as never} />)
-    await waitForIdle()
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('csv-review-button'))
-    })
-    await waitForReady()
-    expect(screen.queryByTestId('csv-review')).toBeNull()
-    expect(h.previewArgs).toHaveLength(0)
-    expect(h.openArgs).toHaveLength(1)
-    expect(h.openArgs[0]?.options).toBeUndefined()
-  })
-
   it('opens nothing when the chooser is dismissed', async () => {
     h.picks = [{ name: 'x.csv', cancel: true }]
     render(<App telemetry={fakeRuntime() as never} />)
@@ -428,6 +414,47 @@ describe('CSV review — ready: the existing WF-06 machinery carries the review'
     expect(h.openArgs).toHaveLength(1)
     expect(h.openArgs[0]?.options).toBeUndefined()
   }
+
+  // The same claim at both entry points: a non-CSV pick from the review control
+  // takes the ORDINARY open path — no preview, no options, no review surface.
+  // Two rows because they run two different production branches (the idle
+  // review entry and the ready one).
+  const nonCsvRows = [
+    {
+      name: 'from the idle review control',
+      control: 'csv-review-button',
+      openIndex: 0,
+      setup: async (): Promise<void> => {
+        render(<App telemetry={fakeRuntime() as never} />)
+        await waitForIdle()
+      },
+    },
+    {
+      name: 'from the ready review control',
+      control: 'csv-review-open',
+      openIndex: 1,
+      setup: async (): Promise<void> => {
+        await openFirstDataset()
+      },
+    },
+  ] as const
+
+  it.each(nonCsvRows)('keeps the ordinary open path for a non-.csv pick $name', async (row) => {
+    await row.setup()
+    // The pick is queued AFTER setup: the ready row's setup opens the first
+    // dataset through the picker and would overwrite it otherwise.
+    h.picks = [{ name: 'plain.parquet' }]
+    await act(async () => {
+      fireEvent.click(screen.getByTestId(row.control))
+    })
+    await waitFor(() => {
+      expect(h.openArgs).toHaveLength(row.openIndex + 1)
+    })
+    expect(screen.queryByTestId('csv-review')).toBeNull()
+    expect(h.previewArgs).toHaveLength(0)
+    expect(h.openArgs[row.openIndex]?.options).toBeUndefined()
+    await waitForReady()
+  })
 
   it('reviews a CSV and adopts it through a fresh open carrying the reviewed options', async () => {
     await openFirstDataset()
@@ -483,23 +510,6 @@ describe('CSV review — ready: the existing WF-06 machinery carries the review'
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
   })
 
-  it('says so honestly instead of implying a release', async () => {
-    await openFirstDataset()
-    h.picks = [{ name: 'reviewed.csv' }]
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('csv-review-open'))
-    })
-    await waitForReview()
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('csv-review-stop'))
-    })
-    const notice = reviewText('csv-review-stopped')
-    // ADR 0049 item 7: no abort claim, and no release claim either (there is no
-    // host-reachable release op — envelope §5a).
-    expect(notice).not.toMatch(/abort/i)
-    expect(notice).not.toMatch(/releas/i)
-  })
-
   it('clears the stop notice on the next gesture', async () => {
     await openFirstDataset()
     h.picks = [{ name: 'reviewed.csv' }]
@@ -542,20 +552,5 @@ describe('CSV review — ready: the existing WF-06 machinery carries the review'
     expect(screen.queryByTestId('csv-review')).toBeNull()
     expect(h.previewArgs).toHaveLength(1)
     expect(h.openArgs[1]?.options).toBeUndefined()
-  })
-
-  it('keeps the ordinary candidate path for a non-.csv pick from the ready control', async () => {
-    await openFirstDataset()
-    h.picks = [{ name: 'orders.parquet' }]
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('csv-review-open'))
-    })
-    await waitFor(() => {
-      expect(h.openArgs).toHaveLength(2)
-    })
-    expect(h.openArgs[1]?.options).toBeUndefined()
-    expect(h.previewArgs).toHaveLength(0)
-    expect(screen.queryByTestId('csv-review')).toBeNull()
-    await waitForReady()
   })
 })

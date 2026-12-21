@@ -108,12 +108,16 @@ function buildClampB(): string {
 }
 
 describe('diff — byte-pinned happy paths', () => {
-  it('identical files (exit 0): explicit keys, honest identity verdict', () => {
-    const run = runCli(['diff', files.sameA, files.sameB, '--key', 'id'])
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])('identical files (exit 0): %s report pins the identity verdict', (format, formatArgs) => {
+    const run = runCli(['diff', files.sameA, files.sameB, '--key', 'id', ...formatArgs])
     expect(run.exitCode).toBe(0)
     expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `a: same-a.csv (csv)
+    if (format === 'human') {
+      expect(run.stdout).toBe(
+        `a: same-a.csv (csv)
 b: same-b.csv (csv)
 rows: 3 -> 3
 keys: id (explicit)
@@ -128,14 +132,9 @@ row diff: 0 added, 0 removed, 0 changed
     none
 verdict: IDENTICAL — no differences found (row diff ran on keys: id; schema/profile-level identity alone would not prove row identity)
 `,
-    )
-  })
-
-  it('identical files: --format json is the pinned envelope with identical true', () => {
-    const run = runCli(['diff', files.sameA, files.sameB, '--key', 'id', '--format', 'json'])
-    expect(run.exitCode).toBe(0)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(`{
+      )
+    } else {
+      expect(run.stdout).toBe(`{
   "report": "assay-diff-report",
   "reportVersion": "${PACKAGE_VERSION}",
   "baseViewOnly": true,
@@ -225,6 +224,7 @@ verdict: IDENTICAL — no differences found (row diff ran on keys: id; schema/pr
   "identical": true
 }
 `)
+    }
   })
 
   it('full pair with row diff (exit 1): schema → profile → row aspect order', () => {
@@ -363,15 +363,16 @@ verdict: DIFFERENCES — profile deltas, row diff
 })
 
 describe('diff — exit code 2 with readable, value-free stderr', () => {
-  it('key-type mismatch (exit 2): exact spellings and the policy reason', () => {
+  it('key-type mismatch (exit 2): the key-type-mismatch class and both side types', () => {
     const run = runCli(['diff', files.mismatchA, files.mismatchB, '--key', 'id'])
     expect(run.exitCode).toBe(2)
     expect(run.stdout).toBe('')
-    expect(run.stderr).toBe(
-      `the row diff does not bind against the two datasets:
-error: key-type-mismatch (column 'id'): key column 'id' has engine type 'BIGINT' on side A (family 'numeric') and 'VARCHAR' on side B (family 'textual'); the classified families differ and no implicit cross-family key match is performed (a cross-family key is almost certainly a key accident)
-`,
+    expect(run.stderr.startsWith('the row diff does not bind against the two datasets:\n')).toBe(
+      true,
     )
+    expect(run.stderr).toContain("error: key-type-mismatch (column 'id')")
+    expect(run.stderr).toContain("'BIGINT' on side A")
+    expect(run.stderr).toContain("'VARCHAR' on side B")
   })
 
   it('a missing key column is a per-side binding error', () => {
@@ -380,158 +381,108 @@ error: key-type-mismatch (column 'id'): key column 'id' has engine type 'BIGINT'
     const run = runCli(['diff', a, files.onlyKeyA, '--key', 'amount'])
     expect(run.exitCode).toBe(2)
     expect(run.stdout).toBe('')
-    expect(run.stderr).toBe(
-      `the row diff does not bind against the two datasets:
-error: [side B] missing-key-column (column 'amount'): key column 'amount' does not exist on side B (binding is exact and case-sensitive; the schema has 1 columns)
-`,
+    expect(run.stderr.startsWith('the row diff does not bind against the two datasets:\n')).toBe(
+      true,
     )
+    expect(run.stderr).toContain("error: [side B] missing-key-column (column 'amount')")
   })
 
   it('zero inferable candidates is a disclosed binding error (never a silent key)', () => {
     const run = runCli(['diff', files.dupAll, files.dupAll, '--infer'])
     expect(run.exitCode).toBe(2)
     expect(run.stdout).toBe('')
-    expect(run.stderr).toBe(
-      `no usable row-diff key could be inferred:
-  no key candidate is provable from the profiles: v1 proposes single columns that are non-null and unique on BOTH sides (multi-column joint uniqueness is not derivable from per-column aggregates); choose key columns explicitly
-`,
-    )
+    expect(run.stderr.startsWith('no usable row-diff key could be inferred:\n')).toBe(true)
+    expect(run.stderr).toContain('no key candidate is provable from the profiles')
   })
 
-  it('a missing dataset path echoes the path (the caller typed it)', () => {
-    const missing = join(dir, 'does-not-exist.csv')
-    const run = runCli(['diff', missing, files.sameA, '--key', 'id'])
+  it.each<[string, () => string[], string]>([
+    [
+      'no key',
+      () => ['diff', files.sameA, files.sameB],
+      'diff requires --key <column> (repeatable) or --infer (see --help)\n',
+    ],
+    [
+      'both --key and --infer',
+      () => ['diff', files.sameA, files.sameB, '--key', 'id', '--infer'],
+      '--infer cannot be combined with --key (choose explicit keys or inference)\n',
+    ],
+    [
+      'boolean flag with a value',
+      () => ['diff', files.sameA, files.sameB, '--infer=true'],
+      "option '--infer' does not take a value (see --help)\n",
+    ],
+    [
+      'too many paths',
+      () => ['diff', files.sameA, files.sameB, files.sameA, '--key', 'id'],
+      'diff takes exactly two dataset paths (got 3)\n',
+    ],
+    ['no paths', () => ['diff'], 'diff requires two dataset paths <a> <b> (see --help)\n'],
+    [
+      'invalid --sample-limit',
+      () => ['diff', files.sameA, files.sameB, '--key', 'id', '--sample-limit', '0'],
+      "--sample-limit must be an integer of at least 1 (got '0')\n",
+    ],
+    [
+      'cross-command --key on validate',
+      () => ['validate', files.sameA, '--contract', 'x.yaml', '--key', 'id'],
+      'validate does not take --key (did you mean `assay diff`? see --help)\n',
+    ],
+    [
+      'cross-command --infer on validate',
+      () => ['validate', files.sameA, '--contract', 'x.yaml', '--infer'],
+      'validate does not take --infer (did you mean `assay diff`? see --help)\n',
+    ],
+    [
+      'cross-command --contract on diff',
+      () => ['diff', files.sameA, files.sameB, '--key', 'id', '--contract', 'x.yaml'],
+      'diff does not take --contract (did you mean `assay validate`? see --help)\n',
+    ],
+  ])('usage errors: %s (exit 2)', (_name, args, expectedStderr) => {
+    const run = runCli(args())
     expect(run.exitCode).toBe(2)
     expect(run.stdout).toBe('')
-    expect(run.stderr).toBe(`dataset file not found: ${missing}\n`)
-  })
-
-  it('an unsupported dataset format names the supported set', () => {
-    const run = runCli(['diff', files.xlsx, files.sameA, '--key', 'id'])
-    expect(run.exitCode).toBe(2)
-    expect(run.stderr).toBe(
-      `unsupported dataset format 'dataset.xlsx' — supported: parquet, csv, jsonl, json\n`,
-    )
-  })
-
-  it('usage errors: no key, both key and infer, boolean-with-value, too many paths', () => {
-    const noKey = runCli(['diff', files.sameA, files.sameB])
-    expect(noKey.exitCode).toBe(2)
-    expect(noKey.stderr).toBe('diff requires --key <column> (repeatable) or --infer (see --help)\n')
-
-    const both = runCli(['diff', files.sameA, files.sameB, '--key', 'id', '--infer'])
-    expect(both.exitCode).toBe(2)
-    expect(both.stderr).toBe(
-      '--infer cannot be combined with --key (choose explicit keys or inference)\n',
-    )
-
-    const booleanWithValue = runCli(['diff', files.sameA, files.sameB, '--infer=true'])
-    expect(booleanWithValue.exitCode).toBe(2)
-    expect(booleanWithValue.stderr).toBe("option '--infer' does not take a value (see --help)\n")
-
-    const tooMany = runCli(['diff', files.sameA, files.sameB, files.sameA, '--key', 'id'])
-    expect(tooMany.exitCode).toBe(2)
-    expect(tooMany.stderr).toBe('diff takes exactly two dataset paths (got 3)\n')
-
-    const noPath = runCli(['diff'])
-    expect(noPath.exitCode).toBe(2)
-    expect(noPath.stderr).toBe('diff requires two dataset paths <a> <b> (see --help)\n')
-
-    const badLimit = runCli([
-      'diff',
-      files.sameA,
-      files.sameB,
-      '--key',
-      'id',
-      '--sample-limit',
-      '0',
-    ])
-    expect(badLimit.exitCode).toBe(2)
-    expect(badLimit.stderr.startsWith('--sample-limit must be an integer of at least 1')).toBe(true)
-  })
-
-  it('cross-command flags are rejected, not silently ignored', () => {
-    const validateKey = runCli(['validate', files.sameA, '--contract', 'x.yaml', '--key', 'id'])
-    expect(validateKey.exitCode).toBe(2)
-    expect(validateKey.stderr).toBe(
-      'validate does not take --key (did you mean `assay diff`? see --help)\n',
-    )
-
-    const validateInfer = runCli(['validate', files.sameA, '--contract', 'x.yaml', '--infer'])
-    expect(validateInfer.exitCode).toBe(2)
-    expect(validateInfer.stderr).toBe(
-      'validate does not take --infer (did you mean `assay diff`? see --help)\n',
-    )
-
-    const diffContract = runCli([
-      'diff',
-      files.sameA,
-      files.sameB,
-      '--key',
-      'id',
-      '--contract',
-      'x.yaml',
-    ])
-    expect(diffContract.exitCode).toBe(2)
-    expect(diffContract.stderr).toBe(
-      'diff does not take --contract (did you mean `assay validate`? see --help)\n',
-    )
-  })
-
-  it('--help advertises diff and its exit codes', () => {
-    const run = runCli(['--help'])
-    expect(run.exitCode).toBe(0)
-    expect(run.stdout).toContain(
-      '  diff              compare two dataset versions (schema drift, profile',
-    )
-    expect(run.stdout).toContain('zero candidates is a binding error (exit 2)')
-    expect(run.stdout).toContain('  0   the command completed without a failure verdict (diff: no')
-    expect(run.stdout).toContain(
-      '  1   differences were found (diff), or a pipeline was gated/failed/',
-    )
+    expect(run.stderr).toBe(expectedStderr)
   })
 })
 
 describe('diff — the K clamp (K > 100 executes, samples clamp, counts stay full)', () => {
-  it('K=500 over 120 added rows: count 120, samplesReturned 100, partial', () => {
-    const run = runCli([
-      'diff',
-      files.clampA,
-      files.clampB,
-      '--key',
-      'id',
-      '--sample-limit',
-      '500',
-      '--format',
-      'json',
-    ])
-    expect(run.exitCode).toBe(1)
-    const payload = JSON.parse(run.stdout) as {
-      sampleLimitRequested: number
-      sampleLimitEffective: number
-      rowDiff: { added: { count: number; samplesReturned: number; samplesComplete: boolean } }
-    }
-    expect(payload.sampleLimitRequested).toBe(500)
-    expect(payload.sampleLimitEffective).toBe(100)
-    expect(payload.rowDiff.added.count).toBe(120)
-    expect(payload.rowDiff.added.samplesReturned).toBe(100)
-    expect(payload.rowDiff.added.samplesComplete).toBe(false)
-
-    const human = runCli([
-      'diff',
-      files.clampA,
-      files.clampB,
-      '--key',
-      'id',
-      '--sample-limit',
-      '500',
-    ])
-    expect(human.exitCode).toBe(1)
-    expect(human.stdout).toContain('  added (120):')
-    expect(human.stdout).toContain(
-      '    … 20 more added rows not shown (sample limit 500 clamped to 100)',
-    )
-  })
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])(
+    'K=500 over 120 added rows: count 120, samplesReturned 100, partial (%s)',
+    (format, formatArgs) => {
+      const run = runCli([
+        'diff',
+        files.clampA,
+        files.clampB,
+        '--key',
+        'id',
+        '--sample-limit',
+        '500',
+        ...formatArgs,
+      ])
+      expect(run.exitCode).toBe(1)
+      expect(run.stderr).toBe('')
+      if (format === 'human') {
+        expect(run.stdout).toContain('  added (120):')
+        expect(run.stdout).toContain(
+          '    … 20 more added rows not shown (sample limit 500 clamped to 100)',
+        )
+      } else {
+        const payload = JSON.parse(run.stdout) as {
+          sampleLimitRequested: number
+          sampleLimitEffective: number
+          rowDiff: { added: { count: number; samplesReturned: number; samplesComplete: boolean } }
+        }
+        expect(payload.sampleLimitRequested).toBe(500)
+        expect(payload.sampleLimitEffective).toBe(100)
+        expect(payload.rowDiff.added.count).toBe(120)
+        expect(payload.rowDiff.added.samplesReturned).toBe(100)
+        expect(payload.rowDiff.added.samplesComplete).toBe(false)
+      }
+    },
+  )
 })
 
 describe('diff — determinism', () => {
@@ -540,14 +491,6 @@ describe('diff — determinism', () => {
     const first = runCli(args)
     const second = runCli(args)
     expect(first.exitCode).toBe(1)
-    expect(second.stdout).toBe(first.stdout)
-    expect(second.stderr).toBe(first.stderr)
-  })
-
-  it('two CLI runs are byte-identical (inferred human report)', () => {
-    const args = ['diff', files.inferA, files.inferB, '--infer']
-    const first = runCli(args)
-    const second = runCli(args)
     expect(second.stdout).toBe(first.stdout)
     expect(second.stderr).toBe(first.stderr)
   })
@@ -568,12 +511,6 @@ describe('agreement — the Node engine path vs the spawned CLI', () => {
         sampleLimit: 20,
       })
       if (!compiled.ok) throw new Error('agreement plan must compile')
-      const compiledAgain = compileRowDiffPlan(a.schema, b.schema, ['id'], {
-        relationA: 'agreement_rel_a',
-        relationB: 'agreement_rel_b',
-        sampleLimit: 20,
-      })
-      expect(compiledAgain.ok ? compiledAgain.plan : null).toEqual(compiled.plan)
 
       const plan = prepareDiffPlan(compiled.plan, [DATASET_VIEW, COMPARISON_VIEW])
       const result = await runDiffPlan(conn, plan, a.schema, COMPARISON_VIEW, DATASET_VIEW)

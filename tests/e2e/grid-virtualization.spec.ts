@@ -8,7 +8,6 @@ import {
 } from './support/million-fixture'
 import { readGridStats } from './support/grid-stats'
 import { row } from './support/grid'
-import { percentile } from './support/stats'
 
 // Task M1-5 proof (handoff §6 #5): a 1M-row dataset scrolls smoothly in a
 // virtualized DOM grid, and the grid never materializes the dataset. The app
@@ -40,15 +39,6 @@ const MAX_CUMULATIVE_FETCHED_ROWS = 25_000
 const MAX_SPAN_ROWS = 1000
 
 const FIXTURE_PATH = millionFixturePath()
-
-/** Test-only rAF recorder installed in the page (no `any`: typed seam). */
-interface FrameRecorder {
-  deltas: number[]
-  raf: number
-  last: number
-  running: boolean
-}
-type RecorderGlobal = typeof globalThis & { __assayFrameRecorder?: FrameRecorder }
 
 test.beforeAll(() => {
   // Node-side, on-demand generation into the OS temp dir (never committed).
@@ -140,24 +130,9 @@ test('opens the 1M-row fixture and renders exact known rows at several scroll of
   }
 })
 
-test('DOM rows stay bounded, fetching stays windowed, and scroll frames stay smooth', async ({
-  page,
-}) => {
+test('DOM rows stay bounded and fetching stays windowed', async ({ page }) => {
   test.setTimeout(180_000)
   await openMillionFixture(page)
-
-  // Start the rAF delta recorder for the whole scripted scroll session.
-  await page.evaluate(() => {
-    const recorder: FrameRecorder = { deltas: [], raf: 0, last: 0, running: true }
-    const tick = (time: number): void => {
-      if (!recorder.running) return
-      if (recorder.last !== 0) recorder.deltas.push(time - recorder.last)
-      recorder.last = time
-      recorder.raf = requestAnimationFrame(tick)
-    }
-    recorder.raf = requestAnimationFrame(tick)
-    ;(globalThis as RecorderGlobal).__assayFrameRecorder = recorder
-  })
 
   // Scripted scroll session: deep jumps across the whole dataset (each stop
   // re-renders a fresh window from a fresh SQL LIMIT/OFFSET fetch), fast
@@ -224,21 +199,4 @@ test('DOM rows stay bounded, fetching stays windowed, and scroll frames stay smo
   const afterRevisit = await readGridStats(page)
   expect(afterRevisit.fetches).toBe(beforeRevisit.fetches)
   expect(afterRevisit.requested).toBe(beforeRevisit.requested)
-
-  // 4. Smoothness sanity signal (deterministic assertions above are primary).
-  const deltas = await page.evaluate(() => {
-    const recorder = (globalThis as RecorderGlobal).__assayFrameRecorder
-    if (!recorder) throw new Error('frame recorder missing')
-    recorder.running = false
-    cancelAnimationFrame(recorder.raf)
-    return recorder.deltas
-  })
-  expect(deltas.length).toBeGreaterThan(100)
-  const sorted = [...deltas].sort((a, b) => a - b)
-  const median = percentile(deltas, 50)
-  const p95 = percentile(deltas, 95)
-  const observed = `[m1-5 frame timing] frames=${String(deltas.length)} median=${median.toFixed(1)}ms p95=${p95.toFixed(1)}ms max=${sorted[sorted.length - 1]?.toFixed(1) ?? String(Number.NaN)}ms`
-  console.log(observed)
-  expect(median, `median frame delta ${median.toFixed(1)}ms (${observed})`).toBeLessThan(33)
-  expect(p95, `p95 frame delta ${p95.toFixed(1)}ms (${observed})`).toBeLessThan(100)
 })

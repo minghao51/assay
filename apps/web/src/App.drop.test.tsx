@@ -15,14 +15,17 @@ import type { ArrowTableLike } from './grid/provider'
  * 1. An idle drop of a `File` enters `openDataFile` itself: the engine sees
  *    the dropped file, the picker is NEVER invoked (`pickerCalls === 0`), and
  *    the normal opening → ready phase transition completes.
- * 2. Window-level `dragover`/`drop` always `preventDefault()` (the browser's
- *    default would navigate away), but a drop while opening/ready is inert:
- *    no new engine open, no picker, no phase change.
- * 3. A drop with no `File` (dragged text) shows readable inline copy, stays
- *    idle, and never reaches the engine.
+ * 2. A drop while opening/ready is inert: no new engine open, no picker, no
+ *    phase change (the e2e `drop-open` spec owns the drag/drop preventDefault
+ *    and ready-phase copy; this file pins the App-level no-second-open claim).
+ * 3. A drop with no `File` (dragged text) shows the App's classified notice
+ *    and never reaches the engine.
  * 4. A dropped unsupported file follows the same chain and lands in the
  *    existing classified `open-error` surface (no second error UI).
- * 5. The visible drop affordance renders on idle only and is real text.
+ *
+ * The idle-only drop affordance's text rendering lives in `App.shell.test.tsx`;
+ * its absence outside idle is pinned alongside the ready/opening/error rows
+ * here and in `App.open-status.test.tsx`.
  */
 
 const FAKE_HANDLE: EngineTableHandle = { kind: 'table', id: 't1' }
@@ -128,73 +131,68 @@ describe('ug-15 — idle drag-and-drop open', () => {
   it('opens a dropped File through openDataFile with no picker call', async () => {
     render(<App />)
 
-    // `dragover` must cancel the browser default that would navigate away.
-    const dragOver = createEvent.dragOver(window)
-    fireWindowEvent(dragOver)
-    expect(dragOver.defaultPrevented).toBe(true)
-
     const dropped = new File(['customer_id\n1\n'], 'dropped.csv', { type: 'text/csv' })
-    const drop = await dropFiles([dropped])
-    expect(drop.defaultPrevented).toBe(true)
+    await dropFiles([dropped])
 
     await screen.findByTestId('schema-section')
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
     // The SAME open chain consumed the dropped file; the picker never ran.
     expect(h.pickerCalls).toBe(0)
     expect(h.openCalls).toHaveLength(1)
     expect(h.openCalls[0]?.name).toBe('dropped.csv')
     expect(typeof h.openCalls[0]?.getFile).toBe('function')
-    // The idle-only affordance leaves with the idle screen.
-    expect(screen.queryByTestId('idle-drop-hint')).toBeNull()
   })
 
-  it('ignores a drop while ready: no new open and the phase is unchanged', async () => {
-    render(<App />)
-    await openThroughPicker()
-    expect(h.pickerCalls).toBe(1)
-    expect(h.openCalls).toHaveLength(1)
+  const inertDrops: Array<{
+    phase: 'ready' | 'opening'
+    drive: () => Promise<void>
+    readyCopy?: string
+  }> = [
+    {
+      phase: 'ready',
+      drive: async () => {
+        render(<App />)
+        await openThroughPicker()
+      },
+      readyCopy: 'Use Open a data file… to replace the current dataset',
+    },
+    {
+      phase: 'opening',
+      drive: async () => {
+        h.deferOpen = true
+        render(<App />)
+        await act(async () => {
+          fireEvent.click(screen.getByTestId('open-button'))
+        })
+      },
+    },
+  ]
 
-    const drop = createEvent.drop(window, {
-      dataTransfer: { files: [new File(['id\n2\n'], 'second.jsonl')] },
-    })
-    await act(async () => {
-      fireWindowEvent(drop)
-    })
+  it.each(inertDrops)(
+    'ignores a drop while $phase: no new open and the phase is unchanged',
+    async ({ phase, drive, readyCopy }) => {
+      await drive()
+      expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe(phase)
+      expect(h.pickerCalls).toBe(1)
+      expect(h.openCalls).toHaveLength(1)
 
-    expect(drop.defaultPrevented).toBe(true)
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
-    expect(h.pickerCalls).toBe(1)
-    expect(h.openCalls).toHaveLength(1)
-    expect(screen.queryByTestId('idle-drop-hint')).toBeNull()
-    expect(screen.getByTestId('open-status').textContent).toBe(
-      'Use Open a data file… to replace the current dataset',
-    )
-    expect(screen.getByTestId('schema-section')).toBeTruthy()
-  })
+      const drop = createEvent.drop(window, {
+        dataTransfer: { files: [new File(['id\n2\n'], 'second.jsonl')] },
+      })
+      await act(async () => {
+        fireWindowEvent(drop)
+      })
 
-  it('ignores a drop while opening and does not bump the open', async () => {
-    h.deferOpen = true
-    render(<App />)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('opening')
-    expect(h.openCalls).toHaveLength(1)
-
-    const drop = createEvent.drop(window, {
-      dataTransfer: { files: [new File(['id\n2\n'], 'second.jsonl')] },
-    })
-    await act(async () => {
-      fireWindowEvent(drop)
-    })
-
-    expect(drop.defaultPrevented).toBe(true)
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('opening')
-    // The dropped file was not parked and consumed as a second open.
-    expect(h.openCalls).toHaveLength(1)
-    expect(h.pickerCalls).toBe(1)
-    expect(screen.queryByTestId('idle-drop-hint')).toBeNull()
-  })
+      expect(drop.defaultPrevented).toBe(true)
+      expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe(phase)
+      // The dropped file was not parked and consumed as a second open.
+      expect(h.pickerCalls).toBe(1)
+      expect(h.openCalls).toHaveLength(1)
+      expect(screen.queryByTestId('idle-drop-hint')).toBeNull()
+      if (readyCopy !== undefined) {
+        expect(screen.getByTestId('open-status').textContent).toBe(readyCopy)
+      }
+    },
+  )
 
   it('ignores a drop dispatched synchronously in the same task as the opening click', async () => {
     // Reviewer round 1 pin. The click starts `openDataFile`, which flips to
@@ -241,13 +239,9 @@ describe('ug-15 — idle drag-and-drop open', () => {
 
   it('shows readable copy for a drop with no File and stays idle', async () => {
     render(<App />)
-    expect(screen.getByTestId('idle-drop-hint').textContent).toBe(
-      'Or drop a data file anywhere on this page',
-    )
 
-    const drop = await dropFiles([])
+    await dropFiles([])
 
-    expect(drop.defaultPrevented).toBe(true)
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('idle')
     expect(screen.getByTestId('drop-notice').textContent).toBe(
       'That drop did not include a file. Drop a .parquet, .csv, .jsonl or .json file to open it.',
@@ -255,7 +249,6 @@ describe('ug-15 — idle drag-and-drop open', () => {
     // A no-file drop never reaches the picker or the engine.
     expect(h.pickerCalls).toBe(0)
     expect(h.openCalls).toHaveLength(0)
-    expect(screen.getByTestId('idle-drop-hint')).toBeTruthy()
   })
 
   it('routes a dropped unsupported file into the existing classified open-error', async () => {
@@ -273,15 +266,10 @@ describe('ug-15 — idle drag-and-drop open', () => {
     const alert = await screen.findByTestId('open-error')
     expect(alert.getAttribute('role')).toBe('alert')
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('error')
-    expect(screen.getByTestId('open-error-cause').textContent).toBe(
-      'The file could not be opened. This file type is not supported — ' +
-        'open a .parquet, .csv, .jsonl or .json file.',
-    )
     // The drop took the same chain, not a second error surface.
     expect(screen.getAllByTestId('open-error')).toHaveLength(1)
     expect(h.pickerCalls).toBe(0)
     expect(h.openCalls).toHaveLength(1)
     expect(h.openCalls[0]?.name).toBe('notes.txt')
-    expect(screen.queryByTestId('idle-drop-hint')).toBeNull()
   })
 })

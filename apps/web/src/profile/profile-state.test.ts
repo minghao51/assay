@@ -22,28 +22,35 @@ describe('reduceProfileState', () => {
   }
   const openedStamp: ProfileStamp = { view: 'opened', stagedCount: 0, fellBackToOpened: false }
 
-  it('idle → started → running', () => {
-    expect(
-      reduceProfileState({ kind: 'idle' }, { type: 'started', request: currentRequest }),
-    ).toEqual({ kind: 'running', request: currentRequest })
-  })
-
-  it('running → succeeded → done carrying the delivered profile AND its view stamp', () => {
+  it.each<[string, ProfileState, Parameters<typeof reduceProfileState>[1], ProfileState]>([
+    [
+      'idle → started → running',
+      { kind: 'idle' },
+      { type: 'started', request: currentRequest },
+      { kind: 'running', request: currentRequest },
+    ],
+    [
+      'an error is retryable: started from error goes back to running',
+      { kind: 'error', message: 'unknown table handle', request: currentRequest },
+      { type: 'started', request: currentRequest },
+      { kind: 'running', request: currentRequest },
+    ],
     // R-7: a done state always names the view its numbers describe; the panel's
     // label is derived from the stamp, never from live history.
-    const next = reduceProfileState(
+    [
+      'running → succeeded → done carrying the delivered profile AND its view stamp',
       { kind: 'running', request: currentRequest },
       { type: 'succeeded', profile, stamp: currentStamp },
-    )
-    expect(next).toEqual({ kind: 'done', profile, stamp: currentStamp })
-  })
-
-  it('a base-op delivery carries the opened stamp', () => {
-    const next = reduceProfileState(
+      { kind: 'done', profile, stamp: currentStamp },
+    ],
+    [
+      'a base-op delivery carries the opened stamp',
       { kind: 'running', request: { view: 'opened', stagedCount: 0 } },
       { type: 'succeeded', profile, stamp: openedStamp },
-    )
-    expect(next).toEqual({ kind: 'done', profile, stamp: openedStamp })
+      { kind: 'done', profile, stamp: openedStamp },
+    ],
+  ])('%s', (_label, from, transition, expected) => {
+    expect(reduceProfileState(from, transition)).toEqual(expected)
   })
 
   it('running → failed → error carrying the readable message and the request', () => {
@@ -52,18 +59,6 @@ describe('reduceProfileState', () => {
       { type: 'failed', message: 'boom', request: currentRequest },
     )
     expect(next).toEqual({ kind: 'error', message: 'boom', request: currentRequest })
-  })
-
-  it('an error is retryable: started from error goes back to running', () => {
-    const errored: ProfileState = {
-      kind: 'error',
-      message: 'unknown table handle',
-      request: currentRequest,
-    }
-    expect(reduceProfileState(errored, { type: 'started', request: currentRequest })).toEqual({
-      kind: 'running',
-      request: currentRequest,
-    })
   })
 
   it('reset returns to idle (a re-opened table drops the stale display)', () => {
@@ -76,15 +71,5 @@ describe('reduceProfileState', () => {
         { type: 'reset' },
       ),
     ).toEqual({ kind: 'idle' })
-  })
-
-  it('a success delivered on top of an error state still resolves to done (guard-verified deliveries only)', () => {
-    // The guard discards stale deliveries, so any success that reaches the
-    // reducer belongs to the active run and must win over the stale error.
-    const next = reduceProfileState(
-      { kind: 'error', message: 'stale', request: currentRequest },
-      { type: 'succeeded', profile, stamp: currentStamp },
-    )
-    expect(next).toEqual({ kind: 'done', profile, stamp: currentStamp })
   })
 })

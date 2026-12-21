@@ -11,17 +11,16 @@ import {
 } from './emit'
 
 describe('CLI value-free outcome mappings (design §3, ADR 0025)', () => {
-  it('maps process.platform to the coarse os_family enum', () => {
-    expect(osFamilyFromPlatform('darwin')).toBe('macos')
-    expect(osFamilyFromPlatform('linux')).toBe('linux')
-    expect(osFamilyFromPlatform('win32')).toBe('windows')
-    expect(osFamilyFromPlatform('aix')).toBe('other')
-  })
-
-  it('maps the engine format union to format_kind', () => {
-    expect(formatKindFromEngineFormat('parquet')).toBe('parquet')
-    expect(formatKindFromEngineFormat('jsonl')).toBe('jsonl')
-    expect(formatKindFromEngineFormat('weird')).toBe('unknown')
+  it.each([
+    ['darwin', osFamilyFromPlatform, 'darwin', 'macos'],
+    ['linux', osFamilyFromPlatform, 'linux', 'linux'],
+    ['win32', osFamilyFromPlatform, 'win32', 'windows'],
+    ['aix', osFamilyFromPlatform, 'aix', 'other'],
+    ['parquet format', formatKindFromEngineFormat, 'parquet', 'parquet'],
+    ['jsonl format', formatKindFromEngineFormat, 'jsonl', 'jsonl'],
+    ['unknown format', formatKindFromEngineFormat, 'weird', 'unknown'],
+  ] as const)('maps %s to the closed value-free enum', (_name, map, input, expected) => {
+    expect(map(input)).toBe(expected)
   })
 
   it('classifies open failures into closed reason codes only', () => {
@@ -38,12 +37,15 @@ describe('CLI value-free outcome mappings (design §3, ADR 0025)', () => {
     expect(reasonFromCliError(new Error('something else'))).toBe('unknown')
   })
 
-  it('maps verdicts and durations', () => {
-    expect(validationOutcome(true)).toBe('pass')
-    expect(validationOutcome(false)).toBe('fail')
-    expect(diffOutcome(true)).toBe('no_differences')
-    expect(diffOutcome(false)).toBe('differences')
-    expect(durationSince(0, 10)).toBe('lt_50ms')
-    expect(durationSince(0, 31_000)).toBe('30s_plus')
+  it.each([
+    ['validationOutcome(true)', () => validationOutcome(true), 'pass'],
+    ['validationOutcome(false)', () => validationOutcome(false), 'fail'],
+    ['diffOutcome(true)', () => diffOutcome(true), 'no_differences'],
+    ['diffOutcome(false)', () => diffOutcome(false), 'differences'],
+    // Non-zero start: a reversed subtraction (start - finish) lands in a different bucket.
+    ['durationSince(10_000, 10_010)', () => durationSince(10_000, 10_010), 'lt_50ms'],
+    ['durationSince(1_000, 32_000)', () => durationSince(1_000, 32_000), '30s_plus'],
+  ] as const)('%s maps to %s', (_name, actual, expected) => {
+    expect(actual()).toBe(expected)
   })
 })

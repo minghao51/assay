@@ -5,8 +5,8 @@
  *
  * Pins the invariants the split must not lose:
  * - the grid editing adapter reads the controller's CURRENT snapshot,
- * - the dirty predicate reads the overlay AT THE HISTORY CURSOR (one recompute
- *   per published history object, not per cell query),
+ * - the dirty predicate reads the overlay AT THE HISTORY CURSOR (dirty after a
+ *   commit, clean again after undo, and a live insert dirty on every cell),
  * - the status line carries `role="alert"` exactly when the controller reports
  *   an error, and every render refreshes the grid's editing state.
  */
@@ -95,7 +95,7 @@ describe('dirty-history view (extracted presentation controller)', () => {
     })
   })
 
-  it('reads the overlay at the history cursor, memoized per published history', async () => {
+  it('reads the overlay at the history cursor, and marks an inserted (live) row dirty on every cell', async () => {
     const edits = controller()
     const view = new DirtyHistoryView({ base: BASE, controller: edits, grid: () => null })
     view.mountStatus()
@@ -115,18 +115,21 @@ describe('dirty-history view (extracted presentation controller)', () => {
       canUndo: false,
       canRedo: true,
     })
-  })
 
-  it('marks an inserted (live) row dirty on every cell', async () => {
-    const edits = controller()
-    const view = new DirtyHistoryView({ base: BASE, controller: edits, grid: () => null })
-    view.mountStatus()
-    await edits.insertRow()
-    const inserted = [...stateAtCursor(BASE, edits.currentHistory).inserts.values()].find(
+    // A live insert is a new row: every one of its cells reads dirty.
+    const insertedEdits = controller()
+    const insertedView = new DirtyHistoryView({
+      base: BASE,
+      controller: insertedEdits,
+      grid: () => null,
+    })
+    insertedView.mountStatus()
+    await insertedEdits.insertRow()
+    const inserted = [...stateAtCursor(BASE, insertedEdits.currentHistory).inserts.values()].find(
       (record) => record.live,
     )
     expect(inserted).toBeDefined()
-    expect(view.editing.isDirty(inserted!.id, 'id')).toBe(true)
-    expect(view.editing.isDirty(inserted!.id, 'value')).toBe(true)
+    expect(insertedView.editing.isDirty(inserted!.id, 'id')).toBe(true)
+    expect(insertedView.editing.isDirty(inserted!.id, 'value')).toBe(true)
   })
 })

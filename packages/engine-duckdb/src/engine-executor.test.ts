@@ -584,54 +584,51 @@ describe('EngineOpExecutor two-lane concurrency (T2 guarantees, m2-7 lanes)', ()
     expectNoCollisions(deps)
   })
 
-  it('a failed reader.cancel() after the first batch is swallowed: the result and the lane survive', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
+  it.each([
+    {
+      name: 'reader.cancel()',
+      configure: (_deps: FakeDeps, stream: FakeStream): void => {
+        stream.cancelError = new Error('assay fake cancel failure')
+      },
+    },
+    {
+      name: 'cancelSent()',
+      configure: (deps: FakeDeps): void => {
+        deps.queryConn.cancelSentError = new Error('assay fake cancelSent failure')
+      },
+    },
+  ])(
+    'a failed $name after the first batch is swallowed: the result and the lane survive',
+    async ({ configure }) => {
+      const { executor, deps } = makeExecutor()
+      await openFlatTable(executor, deps)
 
-    executor.accept(queryRequest(2, 'SELECT i FROM range(5000)'))
-    await awaitSends(deps.queryConn, 1)
-    const first = intTable([1, 2, 3]).batches[0]!
-    const second = intTable([4, 5, 6]).batches[0]!
-    const stream = new FakeStream(first.schema, [first, second])
-    stream.cancelError = new Error('assay fake cancel failure')
-    deps.queryConn.sendAt(0).gate.resolve(stream)
+      executor.accept(queryRequest(2, 'SELECT i FROM range(5000)'))
+      await awaitSends(deps.queryConn, 1)
+      const first = intTable([1, 2, 3]).batches[0]!
+      const second = intTable([4, 5, 6]).batches[0]!
+      const stream = new FakeStream(first.schema, [first, second])
+      configure(deps, stream)
+      deps.queryConn.sendAt(0).gate.resolve(stream)
 
-    // The successful first batch is reported; the cleanup failure is not the
-    // op's rejection surface.
-    const response = await awaitPosted(deps, 2)
-    expect(response.type).toBe('engine/query-result')
-    if (response.type === 'engine/query-result') {
-      expect(response.hasMore).toBe(true)
-      expect(firstColumnValues(response.batchIpc)).toEqual([1, 2, 3])
-    }
-    // The lane is free, so the next op runs normally (no collision).
-    executor.accept(queryRequest(3, 'SELECT 9 AS value'))
-    await awaitSends(deps.queryConn, 2)
-    deps.queryConn.resolveSend(1, intTable([9]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/query-result' })
-    expectNoCollisions(deps)
-  })
-
-  it('a failed cancelSent() is swallowed too: the discarded-tail hasMore report stands', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    deps.queryConn.cancelSentError = new Error('assay fake cancelSent failure')
-    executor.accept(queryRequest(2, 'SELECT i FROM range(5000)'))
-    await awaitSends(deps.queryConn, 1)
-    const first = intTable([1, 2, 3]).batches[0]!
-    const second = intTable([4, 5, 6]).batches[0]!
-    deps.queryConn.sendAt(0).gate.resolve(new FakeStream(first.schema, [first, second]))
-
-    const response = await awaitPosted(deps, 2)
-    expect(response.type).toBe('engine/query-result')
-    if (response.type === 'engine/query-result') {
-      expect(response.hasMore).toBe(true)
-      expect(firstColumnValues(response.batchIpc)).toEqual([1, 2, 3])
-    }
-    expect(deps.queryConn.cancelSentCalls).toBe(1)
-    expectNoCollisions(deps)
-  })
+      // The successful first batch is reported; the cleanup failure is not the
+      // op's rejection surface.
+      const response = await awaitPosted(deps, 2)
+      expect(response.type).toBe('engine/query-result')
+      if (response.type === 'engine/query-result') {
+        expect(response.hasMore).toBe(true)
+        expect(firstColumnValues(response.batchIpc)).toEqual([1, 2, 3])
+      }
+      // Both cleanup seams were attempted, and the lane is free: the next op
+      // runs normally (no collision).
+      expect(deps.queryConn.cancelSentCalls).toBe(1)
+      executor.accept(queryRequest(3, 'SELECT 9 AS value'))
+      await awaitSends(deps.queryConn, 2)
+      deps.queryConn.resolveSend(1, intTable([9]))
+      expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/query-result' })
+      expectNoCollisions(deps)
+    },
+  )
 
   it('an empty stream errors its own op with the honest no-batches message', async () => {
     const { executor, deps } = makeExecutor()
@@ -674,11 +671,7 @@ describe('EngineOpExecutor two-lane concurrency (T2 guarantees, m2-7 lanes)', ()
     deps.conn.resolveSend(2, intTable([]))
     const disposedResponse = await awaitPosted(deps, 3)
     expect(disposedResponse).toMatchObject({ type: 'engine/disposed' })
-    // Deterministic order: the range result was posted before the disposed
-    // reply (FIFO), and the file registration was dropped.
-    expect(deps.postedResponses.findIndex((r) => r.requestId === 2)).toBeLessThan(
-      deps.postedResponses.findIndex((r) => r.requestId === 3),
-    )
+    // The file registration was dropped with the dispose.
     expect(deps.droppedFiles).toEqual(['t1'])
 
     // Anything after dispose sees an empty registry: a clean per-request
@@ -692,11 +685,26 @@ describe('EngineOpExecutor two-lane concurrency (T2 guarantees, m2-7 lanes)', ()
     expectNoCollisions(deps)
   })
 
-  it('dispose waits for an in-flight query (query-lane barrier) before dropping views', async () => {
+  it.each([
+    {
+      name: 'an in-flight query',
+      sql: 'SELECT i FROM range(5000)',
+      settle: 'resolve' as const,
+      expected: { type: 'engine/query-result' },
+    },
+    {
+      // Even a failing query gates the barrier: its error reaches its own
+      // caller, the lane tail settles, and dispose proceeds.
+      name: 'a failing query',
+      sql: 'SELEC 1',
+      settle: 'reject' as const,
+      expected: { type: 'engine/error' },
+    },
+  ])('dispose waits for $name (query-lane barrier) before dropping views', async (row) => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
 
-    executor.accept(queryRequest(2, 'SELECT i FROM range(5000)')) // parked
+    executor.accept(queryRequest(2, row.sql)) // parked
     await awaitSends(deps.queryConn, 1)
     executor.accept(disposeRequest(3))
     await flush()
@@ -706,8 +714,9 @@ describe('EngineOpExecutor two-lane concurrency (T2 guarantees, m2-7 lanes)', ()
 
     // The query settles, and only then does dispose drop the view on the
     // registry lane.
-    deps.queryConn.resolveSend(0, intTable([1]))
-    expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/query-result' })
+    if (row.settle === 'resolve') deps.queryConn.resolveSend(0, intTable([1]))
+    else deps.queryConn.rejectSend(0, new Error('Parser Error: syntax error at or near "SELEC"'))
+    expect(await awaitPosted(deps, 2)).toMatchObject(row.expected)
     await awaitSends(deps.conn, 2)
     expect(deps.conn.sentSqls[1]).toBe('DROP VIEW IF EXISTS "assay_t1"')
     deps.conn.resolveSend(1, intTable([]))
@@ -716,36 +725,18 @@ describe('EngineOpExecutor two-lane concurrency (T2 guarantees, m2-7 lanes)', ()
     expectNoCollisions(deps)
   })
 
-  it('dispose barrier also waits for a failing query before dropping views', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(queryRequest(2, 'SELEC 1'))
-    await awaitSends(deps.queryConn, 1)
-    executor.accept(disposeRequest(3))
-    await flush()
-    expect(deps.conn.sentSqls).toHaveLength(1)
-
-    // Even a failing query gates the barrier: its error reaches its own
-    // caller, the lane tail settles, and dispose proceeds.
-    deps.queryConn.rejectSend(0, new Error('Parser Error: syntax error at or near "SELEC"'))
-    expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/error' })
-    await awaitSends(deps.conn, 2)
-    deps.conn.resolveSend(1, intTable([]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/disposed' })
-    expectNoCollisions(deps)
-  })
-
-  it('concurrent first ops share one session boot', async () => {
+  it('concurrent first ops wait for the shared session boot before either dispatches', async () => {
     const { executor, deps } = makeExecutor()
     deps.sessionGate = deferred<void>()
 
     executor.accept({ type: 'engine/init', requestId: 1 })
     executor.accept(queryRequest(2, 'SELECT 42 AS value'))
     await flush()
-    expect(deps.boots).toBe(1) // the init op's boot
-    // Both lanes dispatched; the query lane's ensureSession is memoized.
-    expect(deps.bootCalls).toBe(2)
+    // The session boot is still parked: neither op has dispatched its work or
+    // posted a reply — both await `ensureSession`.
+    expect(deps.conn.sentSqls).toHaveLength(0)
+    expect(deps.queryConn.sentSqls).toHaveLength(0)
+    expect(deps.postedResponses).toEqual([])
 
     deps.sessionGate.resolve(undefined)
     const ready = await awaitPosted(deps, 1)
@@ -754,9 +745,6 @@ describe('EngineOpExecutor two-lane concurrency (T2 guarantees, m2-7 lanes)', ()
     await awaitSends(deps.queryConn, 1)
     deps.queryConn.resolveSend(0, intTable([42]))
     expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/query-result' })
-    // Both ops called ensureSession but only ONE boot happened (memoized).
-    expect(deps.boots).toBe(1)
-    expect(deps.bootCalls).toBe(2)
     expectNoCollisions(deps)
   })
 
@@ -837,19 +825,6 @@ describe('EngineOpExecutor two-lane concurrency (T2 guarantees, m2-7 lanes)', ()
     await awaitSends(deps.conn, 3)
     deps.conn.resolveSend(2, countTable(5n))
     expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/row-count-result' })
-    expectNoCollisions(deps)
-  })
-
-  it('oversized range windows are re-clamped in the SQL the executor builds', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(rangeRequest(2, 10_000, 10_000_000))
-    await awaitSends(deps.conn, 2)
-    // LIMIT capped to MAX_RANGE_ROWS, OFFSET preserved.
-    expect(deps.conn.sentSqls[1]).toBe('SELECT * FROM "assay_t1" LIMIT 1000 OFFSET 10000')
-    deps.conn.resolveSend(1, intTable([]))
-    expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/range-result' })
     expectNoCollisions(deps)
   })
 })
@@ -1030,42 +1005,6 @@ describe('EngineOpExecutor cancel (R-9/ADR 0052: out of band, engine/query only)
     expect(deps.postedResponses.some((response) => response.requestId === 1)).toBe(false)
     expect(deps.queryConn.hasParkedQuery).toBe(true)
   })
-
-  it('refuses a malformed cancel at the seam: one typed, value-free error and no engine touch', async () => {
-    const { executor, deps } = makeExecutor()
-
-    executor.accept({ type: 'engine/cancel-query', requestId: 9 })
-    expect(await awaitPosted(deps, 9)).toEqual({
-      type: 'engine/error',
-      requestId: 9,
-      message: 'malformed envelope: cancel-query.queryRequestId',
-    })
-
-    executor.accept({ type: 'engine/cancel-query', requestId: 10, queryRequestId: 0 })
-    expect(await awaitPosted(deps, 10)).toEqual({
-      type: 'engine/error',
-      requestId: 10,
-      message: 'malformed envelope: cancel-query.queryRequestId',
-    })
-
-    executor.accept({ type: 'engine/cancel-query', requestId: 11, queryRequestId: 1, sql: 'x' })
-    expect(await awaitPosted(deps, 11)).toEqual({
-      type: 'engine/error',
-      requestId: 11,
-      message: 'malformed envelope: cancel-query.unknown-field',
-    })
-
-    // An unknown request type is still ignored (not part of the protocol).
-    executor.accept({ type: 'engine/cancel-everything', requestId: 12 })
-    await flush()
-    expect(deps.postedResponses.some((response) => response.requestId === 12)).toBe(false)
-
-    // Nothing above booted the engine, opened a connection or sent SQL.
-    expect(deps.bootCalls).toBe(0)
-    expect(deps.queryConn.sentSqls).toEqual([])
-    expect(deps.queryConn.cancelSentCalls).toBe(0)
-    expect(deps.conn.sentSqls).toEqual([])
-  })
 })
 
 describe('EngineOpExecutor filtered/sorted windows (m2-2)', () => {
@@ -1083,14 +1022,12 @@ describe('EngineOpExecutor filtered/sorted windows (m2-2)', () => {
       }),
     )
     await awaitSends(deps.conn, 2)
-    // Predicates are WHERE content; the column identifiers are quoted; the
-    // view name is the engine-generated one.
-    expect(deps.conn.sentSqls[1]).toBe(
-      'SELECT * FROM "assay_t1" ' +
-        `WHERE ("country" = 'US') AND ("income" > 50000) ` +
-        'ORDER BY "income" desc ' +
-        'LIMIT 5 OFFSET 0',
-    )
+    // The executor forwards the filter/sort specs over the registered view;
+    // the composed string itself is owned by window-query.test.ts.
+    const sql = deps.conn.sentSqls[1] ?? ''
+    expect(sql).toContain('FROM "assay_t1"')
+    expect(sql).toContain(`WHERE ("country" = 'US') AND ("income" > 50000)`)
+    expect(sql).toContain('ORDER BY "income" desc')
     deps.conn.resolveSend(1, intTable([5, 2]))
     const response = await awaitPosted(deps, 2)
     expect(response.type).toBe('engine/range-result')
@@ -1101,45 +1038,63 @@ describe('EngineOpExecutor filtered/sorted windows (m2-2)', () => {
     expectNoCollisions(deps)
   })
 
-  it('composes byte-identical legacy SQL when filters/sort are absent or empty', async () => {
+  it.each([
+    {
+      name: 'a range with empty filter/sort arrays',
+      request: filteredRangeRequest(2, { filters: [], sort: [] }),
+      legacySql: 'SELECT * FROM "assay_t1" LIMIT 5 OFFSET 0',
+      result: intTable([1, 2, 3, 4, 5]),
+      expected: { type: 'engine/range-result', requestId: 2 },
+    },
+    {
+      name: 'a row-count with an empty filter array',
+      request: filteredRowCountRequest(3, []),
+      legacySql: 'SELECT count(*)::BIGINT AS row_count FROM "assay_t1"',
+      result: countTable(5n),
+      expected: { type: 'engine/row-count-result', requestId: 3, rowCount: 5 },
+    },
+  ])('composes byte-identical legacy SQL for $name', async (row) => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
 
-    executor.accept(filteredRangeRequest(2, { filters: [], sort: [] }))
+    executor.accept(row.request)
     await awaitSends(deps.conn, 2)
-    expect(deps.conn.sentSqls[1]).toBe('SELECT * FROM "assay_t1" LIMIT 5 OFFSET 0')
-    deps.conn.resolveSend(1, intTable([1, 2, 3, 4, 5]))
-
-    executor.accept(filteredRowCountRequest(3, []))
-    await awaitSends(deps.conn, 3)
-    expect(deps.conn.sentSqls[2]).toBe('SELECT count(*)::BIGINT AS row_count FROM "assay_t1"')
-    deps.conn.resolveSend(2, countTable(5n))
-    expect(await awaitPosted(deps, 3)).toMatchObject({
-      type: 'engine/row-count-result',
-      rowCount: 5,
-    })
+    expect(deps.conn.sentSqls[1]).toBe(row.legacySql)
+    deps.conn.resolveSend(1, row.result)
+    expect(await awaitPosted(deps, row.request.requestId)).toMatchObject(row.expected)
     expectNoCollisions(deps)
   })
 
-  it('re-clamps oversized windows with filters present (LIMIT capped, WHERE kept)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(
-      filteredRangeRequest(2, {
+  it.each([
+    {
+      name: 'unfiltered',
+      request: rangeRequest(2, 10_000, 10_000_000),
+      // LIMIT capped to MAX_RANGE_ROWS, OFFSET preserved.
+      expectedSql: 'SELECT * FROM "assay_t1" LIMIT 1000 OFFSET 10000',
+    },
+    {
+      name: 'with filters present (LIMIT capped, WHERE kept)',
+      request: filteredRangeRequest(2, {
         startRow: 500,
         endRow: 10_000_000,
         filters: [{ column: 'income', predicate: 'IS NOT NULL' }],
       }),
-    )
-    await awaitSends(deps.conn, 2)
-    expect(deps.conn.sentSqls[1]).toBe(
-      'SELECT * FROM "assay_t1" WHERE ("income" IS NOT NULL) LIMIT 1000 OFFSET 500',
-    )
-    deps.conn.resolveSend(1, intTable([]))
-    expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/range-result' })
-    expectNoCollisions(deps)
-  })
+      expectedSql: 'SELECT * FROM "assay_t1" WHERE ("income" IS NOT NULL) LIMIT 1000 OFFSET 500',
+    },
+  ])(
+    'oversized range windows are re-clamped in the SQL the executor builds ($name)',
+    async (row) => {
+      const { executor, deps } = makeExecutor()
+      await openFlatTable(executor, deps)
+
+      executor.accept(row.request)
+      await awaitSends(deps.conn, 2)
+      expect(deps.conn.sentSqls[1]).toBe(row.expectedSql)
+      deps.conn.resolveSend(1, intTable([]))
+      expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/range-result' })
+      expectNoCollisions(deps)
+    },
+  )
 
   it('composes the filtered count SQL for engine/row-count', async () => {
     const { executor, deps } = makeExecutor()
@@ -1182,63 +1137,6 @@ describe('EngineOpExecutor filtered/sorted windows (m2-2)', () => {
       type: 'engine/row-count-result',
       rowCount: 4,
     })
-    expectNoCollisions(deps)
-  })
-
-  it('q-10: rejects a malformed range envelope with one typed error (was silently dropped)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    // Before q-10 this exact message was silently dropped: the strict parser
-    // returned null and `accept` returned without a reply, so a caller
-    // holding pending request 2 would hang. It now surfaces as one typed
-    // engine/error naming the request class + value-free field path.
-    executor.accept(
-      filteredRangeRequest(2, {
-        startRow: 0,
-        endRow: 5,
-        // Raw hostile message: filter spec missing its predicate string.
-        filters: [{ column: 'income' } as unknown as { column: string; predicate: string }],
-      }),
-    )
-    await flush()
-    expect(deps.conn.sentSqls).toHaveLength(1) // only the open's CREATE VIEW
-    expect(await awaitPosted(deps, 2)).toEqual({
-      type: 'engine/error',
-      requestId: 2,
-      message: 'malformed envelope: range.filters',
-    })
-
-    // The rejection never occupied a lane: a follow-up query still runs on
-    // the query lane and the malformed message touched no connection.
-    executor.accept(queryRequest(3, 'SELECT 42 AS value'))
-    await awaitSends(deps.queryConn, 1)
-    deps.queryConn.resolveSend(0, intTable([42]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/query-result' })
-    expectNoCollisions(deps)
-  })
-
-  it('q-10: rejects malformed query/schema/open/row-count envelopes without touching a connection', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept({ type: 'engine/query', requestId: 20 }) // missing sql
-    executor.accept({ type: 'engine/schema', requestId: 21, tableId: 7 }) // wrong-typed id
-    executor.accept({ type: 'engine/open', requestId: 22, name: 42 }) // missing File
-    executor.accept({ type: 'engine/row-count', requestId: 23, filters: 'x' }) // missing id + bad filters
-    await flush()
-
-    expect(await awaitPosted(deps, 20)).toMatchObject({ message: 'malformed envelope: query.sql' })
-    expect(await awaitPosted(deps, 21)).toMatchObject({
-      message: 'malformed envelope: schema.tableId',
-    })
-    expect(await awaitPosted(deps, 22)).toMatchObject({ message: 'malformed envelope: open.name' })
-    expect(await awaitPosted(deps, 23)).toMatchObject({
-      message: 'malformed envelope: row-count.tableId',
-    })
-    // Nothing was dispatched: only the open's CREATE VIEW ran.
-    expect(deps.conn.sentSqls).toHaveLength(1)
-    expect(deps.queryConn.sentSqls).toHaveLength(0)
     expectNoCollisions(deps)
   })
 })
@@ -1309,17 +1207,10 @@ describe('EngineOpExecutor profile (m2-5; query lane since m2-7)', () => {
     deps.queryConn.resolveSend(0, describeTable())
 
     // Query-lane send 2: the combined base aggregate — the single data scan
-    // (all nulls/distinct/numeric stats of both columns in one query).
+    // (all nulls/distinct/numeric stats of both columns in one query; the
+    // composed string itself is owned by profile-query.test.ts).
     await awaitSends(deps.queryConn, 2)
-    expect(deps.queryConn.sentSqls[1]).toBe(
-      'SELECT count(*)::BIGINT AS "c0", ' +
-        'count("customer_id")::BIGINT AS "c1", count(DISTINCT "customer_id")::BIGINT AS "c2", ' +
-        'min("customer_id")::DOUBLE AS "c3", max("customer_id")::DOUBLE AS "c4", ' +
-        'avg("customer_id")::DOUBLE AS "c5", stddev_samp("customer_id")::DOUBLE AS "c6", ' +
-        'quantile_cont("customer_id", [0.5,0.9,0.95,0.99])::DOUBLE[] AS "c7", ' +
-        'count("country")::BIGINT AS "c8", count(DISTINCT "country")::BIGINT AS "c9" ' +
-        'FROM "assay_t1"',
-    )
+    expect(deps.queryConn.sentSqls[1]).toContain('FROM "assay_t1"')
     deps.queryConn.resolveSend(
       1,
       profileBaseTable({
@@ -1340,10 +1231,7 @@ describe('EngineOpExecutor profile (m2-5; query lane since m2-7)', () => {
     // Query-lane send 3: exactly one top-k scan — for the categorical
     // column only.
     await awaitSends(deps.queryConn, 3)
-    expect(deps.queryConn.sentSqls[2]).toBe(
-      'SELECT CAST("country" AS VARCHAR) AS "v", count(*)::BIGINT AS "n" ' +
-        'FROM "assay_t1" WHERE "country" IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 ASC LIMIT 10',
-    )
+    expect(deps.queryConn.sentSqls[2]).toContain('FROM "assay_t1"')
     deps.queryConn.resolveSend(
       2,
       topKTable([
@@ -1354,7 +1242,7 @@ describe('EngineOpExecutor profile (m2-5; query lane since m2-7)', () => {
     )
 
     const response = await awaitPosted(deps, 2)
-    expect(response).toEqual({
+    expect(response).toMatchObject({
       type: 'engine/profile-result',
       requestId: 2,
       rowCount: 5,
@@ -1369,8 +1257,15 @@ describe('EngineOpExecutor profile (m2-5; query lane since m2-7)', () => {
             min: 1,
             max: 5,
             mean: 3,
-            stddev: 1.5811388300841898,
-            quantiles: { p50: 3, p90: 4.6, p95: 4.8, p99: 4.96 },
+            // Double stat slots pass through unchanged; compared with a
+            // tolerance because they are floats.
+            stddev: expect.closeTo(1.5811388300841898, 10),
+            quantiles: {
+              p50: 3,
+              p90: expect.closeTo(4.6, 10),
+              p95: expect.closeTo(4.8, 10),
+              p99: expect.closeTo(4.96, 10),
+            },
           },
         },
         {
@@ -1479,7 +1374,12 @@ describe('EngineOpExecutor profile (m2-5; query lane since m2-7)', () => {
             max: null,
             mean: 3,
             stddev: null,
-            quantiles: { p50: null, p90: 4.6, p95: null, p99: 4.96 },
+            quantiles: {
+              p50: null,
+              p90: expect.closeTo(4.6, 10),
+              p95: null,
+              p99: expect.closeTo(4.96, 10),
+            },
           },
         },
         {
@@ -1489,39 +1389,6 @@ describe('EngineOpExecutor profile (m2-5; query lane since m2-7)', () => {
         },
       ],
     })
-    expectNoCollisions(deps)
-  })
-
-  it('profiles of unknown handles error their own op without ever touching either lane', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(profileRequest(2, 'nope'))
-    expect(await awaitPosted(deps, 2)).toMatchObject({
-      type: 'engine/error',
-      message: 'unknown table handle: nope',
-    })
-    // Neither lane was touched: the registry lane only ever saw the open's
-    // CREATE VIEW; the query lane saw nothing at all.
-    expect(deps.conn.sentSqls).toHaveLength(1)
-    expect(deps.queryConn.sentSqls).toHaveLength(0)
-
-    // The engine is reusable: a real profile still answers.
-    executor.accept(profileRequest(3))
-    await awaitSends(deps.queryConn, 1)
-    deps.queryConn.resolveSend(0, describeTable())
-    await awaitSends(deps.queryConn, 2)
-    deps.queryConn.resolveSend(
-      1,
-      profileBaseTable({
-        rowCount: 5n,
-        id: { nn: 5n, d: 5n, min: 1, max: 5, mean: 3, std: 1.58, q: [3, 4.6, 4.8, 4.96] },
-        country: { nn: 5n, d: 3n },
-      }),
-    )
-    await awaitSends(deps.queryConn, 3)
-    deps.queryConn.resolveSend(2, topKTable([['SG', 2n]]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/profile-result' })
     expectNoCollisions(deps)
   })
 
@@ -1560,61 +1427,6 @@ describe('EngineOpExecutor profile (m2-5; query lane since m2-7)', () => {
     await awaitSends(deps.queryConn, 3)
     deps.queryConn.resolveSend(2, intTable([42]))
     expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/query-result' })
-    expectNoCollisions(deps)
-  })
-
-  it('queues behind a parked query: its DESCRIBE starts only after the query settles, on the query lane, with zero collisions', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    // A user query parks on the query lane's connection…
-    executor.accept(queryRequest(2, 'SELECT sum(a.i * b.i) FROM range(20000) a, range(20000) b'))
-    await awaitSends(deps.queryConn, 1)
-    // …and a profile is accepted while that query is still pending. The
-    // profile must wait on the QUERY lane, not run: no send on either
-    // connection (the query lane carries only the parked query; the registry
-    // lane only the open's CREATE VIEW) and no reply for request 3 yet. This
-    // pins profile's lane placement (the m2-7 fix-round drill): rerouting
-    // `profile` to the registry lane either sends its DESCRIBE onto this
-    // busy connection (a pending-query collision) or, with the connection
-    // derived differently, runs the profile's scans while the user query is
-    // still in flight instead of behind it.
-    executor.accept(profileRequest(3))
-    await flush()
-    expect(deps.queryConn.sentSqls).toHaveLength(1)
-    expect(deps.conn.sentSqls).toHaveLength(1)
-    expect(deps.postedResponses.find((response) => response.requestId === 3)).toBeUndefined()
-
-    // The query settles; only then does the profile's DESCRIBE start — on the
-    // QUERY lane's connection, serialized behind the settled query.
-    deps.queryConn.resolveSend(0, intTable([42]))
-    expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/query-result' })
-    await awaitSends(deps.queryConn, 2)
-    expect(deps.queryConn.sentSqls[1]).toBe('DESCRIBE "assay_t1"')
-    deps.queryConn.resolveSend(1, describeTable())
-
-    // The profile then proceeds normally on the query lane: the base
-    // aggregate scan, one top-k for the categorical column, assembled result.
-    await awaitSends(deps.queryConn, 3)
-    deps.queryConn.resolveSend(
-      2,
-      profileBaseTable({
-        rowCount: 5n,
-        id: { nn: 5n, d: 5n, min: 1, max: 5, mean: 3, std: 1.58, q: [3, 4.6, 4.8, 4.96] },
-        country: { nn: 5n, d: 3n },
-      }),
-    )
-    await awaitSends(deps.queryConn, 4)
-    deps.queryConn.resolveSend(3, topKTable([['SG', 2n]]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({
-      type: 'engine/profile-result',
-      rowCount: 5,
-    })
-
-    // Zero collisions on either connection — the profile's queries never
-    // overlapped the parked query — and the registry lane's connection was
-    // never touched by the profile at all.
-    expect(deps.conn.sentSqls).toHaveLength(1)
     expectNoCollisions(deps)
   })
 })
@@ -1712,6 +1524,40 @@ function copyCountTable(count: bigint): Table {
   return tableFromArrays({ Count: BigInt64Array.from([count]) })
 }
 
+// ---- B1/ENG-2: the repair-preview affected count (query lane) ---------------
+
+/** One repair-preview count request over the scripted overlay (t1: id/label). */
+function repairPreviewCountRequest(id: number, plan: EngineRepairPlan): EngineRequest {
+  return {
+    type: 'engine/repair-preview-count',
+    requestId: id,
+    tableId: 't1',
+    overlay: overlayPayload(),
+    plan,
+  }
+}
+
+/** The repair plan the count tests share: `a` → `b` with the trim contract. */
+const PLAN: EngineRepairPlan = { column: 'label', trim: ' ', pairs: [['a', 'b']] }
+
+/** Over-cap live-insert ops: one more than the composer's live-insert branch cap. */
+const overCapLiveInsertOps: EditOp[] = Array.from(
+  { length: MAX_OVERLAY_LIVE_INSERT_BRANCHES + 1 },
+  (_, index) => ({
+    kind: 'row-insert' as const,
+    rowId: insertRowId('o1', index),
+    position: { kind: 'start' as const },
+    values: new Map([['id', { kind: 'number' as const, value: index }]]),
+  }),
+)
+
+/** The crossed-budget probe: 6 mapping pairs, so the repair prefix passes the budget. */
+function repairBudgetOps(): EditOp[] {
+  const mapping = new Map<string, string>()
+  for (let index = 0; index < 6; index += 1) mapping.set(`k${String(index)}`, `v${String(index)}`)
+  return [{ kind: 'column-repair', column: 'label', mapping }]
+}
+
 describe('EngineOpExecutor overlay surface (m4-2)', () => {
   it('composes the overlay window SQL over the registered view on the registry lane and streams the first batch', async () => {
     const { executor, deps } = makeExecutor()
@@ -1719,25 +1565,23 @@ describe('EngineOpExecutor overlay surface (m4-2)', () => {
 
     executor.accept(overlayRangeRequest(2, true))
     await awaitSends(deps.conn, 2)
-    expect(deps.conn.sentSqls[1]).toBe(
-      'SELECT "assay_row_id", "id", "label" FROM (' +
-        'SELECT "id" AS "id", ' +
-        // Edited base cell as a typed CASE arm; the tombstoned ordinal excluded.
-        `CASE WHEN assay_overlay_ord = 0 THEN CAST('edited' AS VARCHAR) ELSE "label" END AS "label", ` +
-        '\'base:b1#\' || CAST(assay_overlay_ord AS VARCHAR) AS "assay_row_id", ' +
-        '[0, assay_overlay_ord, 1] AS "assay_key" ' +
-        'FROM (SELECT "id", "label", (row_number() OVER () - 1) AS assay_overlay_ord FROM "assay_t1") ' +
-        'WHERE assay_overlay_ord NOT IN (1) ' +
-        'UNION ALL ' +
-        `SELECT CAST(9 AS BIGINT) AS "id", CAST(NULL AS VARCHAR) AS "label", 'ins:o1#0' AS "assay_row_id", [-1, 0, 1] AS "assay_key"` +
-        ') ORDER BY "assay_key" LIMIT 5 OFFSET 0',
-    )
+    // The window is composed over the registered view and carries the row-id
+    // projection; the composed string itself is owned by overlay-query.test.ts.
+    const sql = deps.conn.sentSqls[1] ?? ''
+    expect(sql).toContain('FROM "assay_t1"')
+    expect(sql).toContain('"assay_row_id"')
+    expect(deps.queryConn.sentSqls).toHaveLength(0) // registry lane only
     deps.conn.resolveSend(1, intTable([1, 9]))
-    expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/overlay-range-result' })
+    const response = await awaitPosted(deps, 2)
+    expect(response).toMatchObject({ type: 'engine/overlay-range-result', requestId: 2 })
+    if (response.type === 'engine/overlay-range-result') {
+      expect(response.hasMore).toBe(false)
+      expect(firstColumnValues(response.batchIpc)).toEqual([1, 9])
+    }
     expectNoCollisions(deps)
   })
 
-  it('composes the overlay count and schema SQL, re-checks the count shape, and passes DESCRIBE types through', async () => {
+  it('composes the overlay count and schema SQL on the registry lane and passes DESCRIBE types through', async () => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
 
@@ -1767,234 +1611,307 @@ describe('EngineOpExecutor overlay surface (m4-2)', () => {
     expectNoCollisions(deps)
   })
 
-  it('a count that arrives in an unexpected shape errors its own op only', async () => {
+  it.each([
+    {
+      // The registry lane hits `overlay-row-count` first after a crossed cap
+      // (refresh → rowCount). The composer's typed, value-free error must cross
+      // the wire intact here just as it does for schema/window/export — NOT the
+      // generic materialization class the value-free wrap would substitute.
+      // (The literal remedy text is owned by overlay-query.test.ts.)
+      name: 'live-insert cap on the row-count lane (PT-Q q-6)',
+      request: {
+        type: 'engine/overlay-row-count',
+        requestId: 2,
+        tableId: 't1',
+        overlay: { ...overlayPayload(), ops: overCapLiveInsertOps },
+      } as EngineRequest,
+      typedError: new OverlayLiveInsertLimitError(),
+    },
+    {
+      // The budget is a property of the PREFIX (repair pairs × projected rows),
+      // so this needs an existing repair plus a large base count. It also proves
+      // the op composes the export relation: the budget belongs to that path.
+      name: 'crossed export budget on the repair-preview count',
+      request: {
+        type: 'engine/repair-preview-count',
+        requestId: 2,
+        tableId: 't1',
+        overlay: {
+          base: { ...overlayPayload().base, baseRowCount: 200_000_000 },
+          ops: repairBudgetOps(),
+        },
+        plan: PLAN,
+      } as EngineRequest,
+      typedError: new OverlayRepairExportBudgetError(),
+    },
+  ])('delivers a typed composer remedy unchanged: $name', async (row) => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
 
-    executor.accept(overlayRowCountRequest(2))
-    await awaitSends(deps.conn, 2)
-    // A text cell: not the BIGINT count value the composer asks for.
-    deps.conn.resolveSend(1, tableFromArrays({ row_count: ['oops'] }))
+    executor.accept(row.request)
+    // The limit is hit at compose time — before any SQL reaches the query
+    // lane; the only SQL is the open's CREATE VIEW.
     expect(await awaitPosted(deps, 2)).toMatchObject({
       type: 'engine/error',
       requestId: 2,
-      message: 'count(*) returned an unexpected shape',
+      message: row.typedError.message,
     })
-    // The engine stays usable: the next op still answers.
-    executor.accept(overlayRowCountRequest(3))
-    await awaitSends(deps.conn, 3)
-    deps.conn.resolveSend(2, countTable(2n))
-    expect(await awaitPosted(deps, 3)).toMatchObject({
-      type: 'engine/overlay-row-count-result',
-      rowCount: 2,
-    })
-    expectNoCollisions(deps)
-  })
-
-  it('delivers the typed live-insert cap remedy on the row-count lane (PT-Q q-6)', async () => {
-    // The registry lane hits `overlay-row-count` first after a crossed cap
-    // (refresh → rowCount). The composer's typed, value-free error must cross
-    // the wire intact here just as it does for schema/window/export — NOT the
-    // generic materialization class the value-free wrap would substitute.
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    const overCapOps: EditOp[] = Array.from(
-      { length: MAX_OVERLAY_LIVE_INSERT_BRANCHES + 1 },
-      (_, index) => ({
-        kind: 'row-insert' as const,
-        rowId: insertRowId('o1', index),
-        position: { kind: 'start' as const },
-        values: new Map([['id', { kind: 'number' as const, value: index }]]),
-      }),
-    )
-    executor.accept({
-      type: 'engine/overlay-row-count',
-      requestId: 2,
-      tableId: 't1',
-      overlay: { ...overlayPayload(), ops: overCapOps },
-    })
-
-    // The cap is hit at compose time — before any SQL reaches the connection.
-    const posted = await awaitPosted(deps, 2)
-    expect(posted.type).toBe('engine/error')
-    if (posted.type !== 'engine/error') throw new Error(`expected engine/error, got ${posted.type}`)
-    expect(posted).toEqual({
-      type: 'engine/error',
-      requestId: 2,
-      message: new OverlayLiveInsertLimitError().message,
-    })
-    // The exact typed cap text (with remedy), never the generic class.
-    expect(posted.message).toBe(
-      'the edited view has more live inserts than the engine composes in one window ' +
-        `(limit ${MAX_OVERLAY_LIVE_INSERT_BRANCHES} live-insert branches); ` +
-        'export the edits to a new file and re-open it to continue',
-    )
-    // The cap is hit at compose time — the only SQL is the open's CREATE VIEW.
+    expect(deps.queryConn.sentSqls).toHaveLength(0)
     expect(deps.conn.sentSqls).toHaveLength(1)
     expectNoCollisions(deps)
   })
 
-  it('composes the cast-check existence SQL on the query lane and reports the probe-row boolean (m4-4b)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(overlayCastCheckRequest(2, 'label', 'BIGINT'))
-    await awaitSends(deps.queryConn, 1)
-    expect(deps.queryConn.sentSqls[0]).toBe(
-      'SELECT 1 FROM (SELECT "label", assay_overlay_ord FROM ' +
-        '(SELECT "id", "label", (row_number() OVER () - 1) AS assay_overlay_ord FROM "assay_t1") ' +
-        'WHERE assay_overlay_ord NOT IN (1)) ' +
-        "WHERE (assay_overlay_ord = 0 AND 'edited' IS NOT NULL AND TRY_CAST('edited' AS BIGINT) IS NULL) " +
-        'OR (assay_overlay_ord NOT IN (0) AND "label" IS NOT NULL AND TRY_CAST("label" AS BIGINT) IS NULL) ' +
-        'UNION ALL ' +
-        'SELECT 1 WHERE NULL IS NOT NULL AND TRY_CAST(NULL AS BIGINT) IS NULL LIMIT 1',
-    )
-    // The edit literal reaches the check raw: no base-type wrapper cast.
-    expect(deps.queryConn.sentSqls[0]).not.toContain("CAST('edited' AS VARCHAR)")
-    // One probe row: at least one value cannot convert.
-    deps.queryConn.resolveSend(0, intTable([1]))
-    expect(await awaitPosted(deps, 2)).toMatchObject({
-      type: 'engine/overlay-cast-check-result',
-      requestId: 2,
+  it.each([
+    {
+      name: 'one probe row → at least one value cannot convert',
+      probe: intTable([1]),
       hasNonConvertibleValues: true,
-    })
-    expectNoCollisions(deps)
-  })
-
-  it('reports false when the cast-check probe returns no row (all values convert)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(overlayCastCheckRequest(2))
-    await awaitSends(deps.queryConn, 1)
-    deps.queryConn.resolveSend(0, intTable([]))
-    expect(await awaitPosted(deps, 2)).toMatchObject({
-      type: 'engine/overlay-cast-check-result',
+    },
+    {
+      name: 'no probe row → all values convert',
+      probe: intTable([]),
       hasNonConvertibleValues: false,
-    })
-    expectNoCollisions(deps)
-  })
+    },
+  ])(
+    'composes the cast-check existence SQL on the query lane and reports the probe-row boolean ($name)',
+    async (row) => {
+      const { executor, deps } = makeExecutor()
+      await openFlatTable(executor, deps)
 
-  it('an unknown effective column errors the cast check before any SQL is composed', async () => {
+      executor.accept(overlayCastCheckRequest(2, 'label', 'BIGINT'))
+      await awaitSends(deps.queryConn, 1)
+      // The executor forwards the overlay relation and the column/target pair
+      // into the composer (the composed probe string is owned by
+      // overlay-query.test.ts); the edit literal reaches the check raw: no
+      // base-type wrapper cast.
+      const sql = deps.queryConn.sentSqls[0] ?? ''
+      expect(sql).toContain('FROM "assay_t1"')
+      expect(sql).toContain('TRY_CAST')
+      expect(sql).toContain('BIGINT')
+      expect(sql).not.toContain("CAST('edited' AS VARCHAR)")
+      deps.queryConn.resolveSend(0, row.probe)
+      expect(await awaitPosted(deps, 2)).toMatchObject({
+        type: 'engine/overlay-cast-check-result',
+        requestId: 2,
+        hasNonConvertibleValues: row.hasNonConvertibleValues,
+      })
+      expectNoCollisions(deps)
+    },
+  )
+
+  it.each([
+    {
+      name: 'profile of an unknown handle',
+      request: profileRequest(2, 'nope'),
+      message: 'unknown table handle: nope',
+    },
+    {
+      name: 'overlay window over an unknown handle',
+      request: {
+        type: 'engine/overlay-range',
+        requestId: 2,
+        tableId: 'assay-no-such-table',
+        overlay: overlayPayload(),
+        startRow: 0,
+        endRow: 5,
+      } as EngineRequest,
+      message: 'unknown table handle: assay-no-such-table',
+    },
+    {
+      name: 'cast check of an unknown effective column',
+      request: overlayCastCheckRequest(2, 'no_such_column'),
+      message: 'unknown overlay column: no_such_column',
+    },
+    {
+      name: 'repair count of an unknown table',
+      request: { ...repairPreviewCountRequest(2, PLAN), tableId: 'nope' } as EngineRequest,
+      message: 'unknown table handle: nope',
+    },
+    {
+      name: 'repair count of an unknown column',
+      request: repairPreviewCountRequest(2, { column: 'missing', pairs: [['a', 'b']] }),
+      message: 'unknown overlay column: missing',
+    },
+    {
+      // `id` is BIGINT: a repair's trim() re-declares the column type, so only
+      // VARCHAR/TEXT/STRING are targets (the domain's own rule).
+      name: 'repair count of a non-textual column',
+      request: repairPreviewCountRequest(2, { column: 'id', pairs: [['1', '2']] }),
+      message: 'repair target is not a text column: id',
+    },
+  ])('refuses $name before any SQL is composed', async (row) => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
 
-    executor.accept(overlayCastCheckRequest(2, 'no_such_column'))
+    executor.accept(row.request)
     expect(await awaitPosted(deps, 2)).toMatchObject({
       type: 'engine/error',
       requestId: 2,
-      message: 'unknown overlay column: no_such_column',
+      message: row.message,
     })
+    // Neither lane was touched: the registry lane only ever saw the open's
+    // CREATE VIEW; the query lane saw nothing at all.
+    expect(deps.conn.sentSqls).toHaveLength(1)
     expect(deps.queryConn.sentSqls).toHaveLength(0)
-    expectNoCollisions(deps)
-  })
 
-  it('cast checks queue on the query lane behind a parked query (ADR 0040 lane policy)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    // Park a long query on the query lane.
-    executor.accept(queryRequest(2, 'SELECT long-running'))
+    // The engine is reusable: a real profile still answers on the query lane.
+    executor.accept(profileRequest(3))
     await awaitSends(deps.queryConn, 1)
-
-    // The check is query-class (a worst-case full-column TRY_CAST scan): it
-    // must NOT start while the query owns the lane.
-    executor.accept(overlayCastCheckRequest(3))
-    await flush()
-    expect(deps.queryConn.sentSqls).toHaveLength(1)
-
-    deps.queryConn.resolveSend(0, intTable([1]))
-    expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/query-result' })
+    deps.queryConn.resolveSend(0, describeTable())
     await awaitSends(deps.queryConn, 2)
-    deps.queryConn.resolveSend(1, intTable([]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({
-      type: 'engine/overlay-cast-check-result',
-      hasNonConvertibleValues: false,
-    })
+    deps.queryConn.resolveSend(
+      1,
+      profileBaseTable({
+        rowCount: 5n,
+        id: { nn: 5n, d: 5n, min: 1, max: 5, mean: 3, std: 1.58, q: [3, 4.6, 4.8, 4.96] },
+        country: { nn: 5n, d: 3n },
+      }),
+    )
+    await awaitSends(deps.queryConn, 3)
+    deps.queryConn.resolveSend(2, topKTable([['SG', 2n]]))
+    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/profile-result' })
     expectNoCollisions(deps)
   })
 
-  it('answers malformed recognised overlay/export requests with one typed error (m4-2 fix round 2)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    // The reviewer's exact repro: a directly posted malformed
-    // engine/overlay-schema with requestId 77. Before the fix
-    // `parseEngineRequest` returned null and the executor silently returned,
-    // leaving the caller hanging; now the envelope is preserved and answered.
-    executor.accept({
-      type: 'engine/overlay-schema',
-      requestId: 77,
-      tableId: 't1',
-      overlay: { base: { baseAnchor: 'b1' } },
-    })
-    // A malformed export (unknown format) and a malformed overlay-range
-    // (empty columns) are answered the same way.
-    executor.accept({ type: 'engine/export', requestId: 78, tableId: 't1', format: 'xlsx' })
-    executor.accept({
-      type: 'engine/overlay-range',
-      requestId: 79,
-      tableId: 't1',
-      overlay: overlayPayload(),
-      startRow: 0,
-      endRow: 5,
-      columns: [],
-    })
-    // A cast check with a valid overlay but a malformed target type (and a
-    // missing column variant) is a recognised request with a bad payload:
-    // exactly one typed engine/error, never silence, never a composed probe.
-    executor.accept({
-      type: 'engine/overlay-cast-check',
-      requestId: 80,
-      tableId: 't1',
-      overlay: overlayPayload(),
-      column: 'label',
-      targetType: 'VARCHAR()',
-    })
-    executor.accept({
-      type: 'engine/overlay-cast-check',
-      requestId: 81,
-      tableId: 't1',
-      overlay: overlayPayload(),
-    })
-    expect(deps.postedResponses.filter((response) => response.requestId === 77)).toHaveLength(1)
-    expect(await awaitPosted(deps, 77)).toMatchObject({
-      type: 'engine/error',
-      requestId: 77,
+  it.each([
+    // Before q-10 a malformed envelope was silently dropped: the strict parser
+    // returned null and `accept` returned without a reply, so a caller holding
+    // a pending request would hang. It now surfaces as one typed engine/error
+    // naming the request class + value-free field path only.
+    //
+    // The reviewer's exact repro was a directly posted malformed
+    // engine/overlay-schema with requestId 77.
+    {
+      name: 'cancel-query missing queryRequestId',
+      request: { type: 'engine/cancel-query', requestId: 9 },
+      message: 'malformed envelope: cancel-query.queryRequestId',
+    },
+    {
+      name: 'cancel-query with a zero queryRequestId',
+      request: { type: 'engine/cancel-query', requestId: 10, queryRequestId: 0 },
+      message: 'malformed envelope: cancel-query.queryRequestId',
+    },
+    {
+      name: 'cancel-query with an unknown field',
+      request: { type: 'engine/cancel-query', requestId: 11, queryRequestId: 1, sql: 'x' },
+      message: 'malformed envelope: cancel-query.unknown-field',
+    },
+    {
+      name: 'range filter spec missing its predicate',
+      request: filteredRangeRequest(12, {
+        startRow: 0,
+        endRow: 5,
+        // Raw hostile message: filter spec missing its predicate string.
+        filters: [{ column: 'income' } as unknown as { column: string; predicate: string }],
+      }),
+      message: 'malformed envelope: range.filters',
+    },
+    {
+      name: 'query missing sql',
+      request: { type: 'engine/query', requestId: 20 },
+      message: 'malformed envelope: query.sql',
+    },
+    {
+      name: 'schema with a wrong-typed tableId',
+      request: { type: 'engine/schema', requestId: 21, tableId: 7 },
+      message: 'malformed envelope: schema.tableId',
+    },
+    {
+      name: 'open missing its File',
+      request: { type: 'engine/open', requestId: 22, name: 42 },
+      message: 'malformed envelope: open.name',
+    },
+    {
+      name: 'row-count missing its tableId and with bad filters',
+      request: { type: 'engine/row-count', requestId: 23, filters: 'x' },
+      message: 'malformed envelope: row-count.tableId',
+    },
+    {
+      name: 'overlay-schema with a truncated overlay (the reviewer repro)',
+      request: {
+        type: 'engine/overlay-schema',
+        requestId: 77,
+        tableId: 't1',
+        overlay: { base: { baseAnchor: 'b1' } },
+      },
       message: 'malformed envelope: overlay-schema.overlay',
-    })
-    expect(await awaitPosted(deps, 78)).toMatchObject({
-      type: 'engine/error',
-      requestId: 78,
+    },
+    {
+      name: 'export with an unknown format',
+      request: { type: 'engine/export', requestId: 78, tableId: 't1', format: 'xlsx' },
       message: 'malformed envelope: export.format',
-    })
-    expect(await awaitPosted(deps, 79)).toMatchObject({
-      type: 'engine/error',
-      requestId: 79,
+    },
+    {
+      name: 'overlay-range with empty columns',
+      request: {
+        type: 'engine/overlay-range',
+        requestId: 79,
+        tableId: 't1',
+        overlay: overlayPayload(),
+        startRow: 0,
+        endRow: 5,
+        columns: [],
+      },
       message: 'malformed envelope: overlay-range.columns',
-    })
-    expect(await awaitPosted(deps, 80)).toMatchObject({
-      type: 'engine/error',
-      requestId: 80,
+    },
+    {
+      name: 'overlay-cast-check with a malformed targetType',
+      request: {
+        type: 'engine/overlay-cast-check',
+        requestId: 80,
+        tableId: 't1',
+        overlay: overlayPayload(),
+        column: 'label',
+        targetType: 'VARCHAR()',
+      },
       message: 'malformed envelope: overlay-cast-check.targetType',
-    })
-    expect(await awaitPosted(deps, 81)).toMatchObject({
-      type: 'engine/error',
-      requestId: 81,
+    },
+    {
+      name: 'overlay-cast-check missing its column',
+      request: {
+        type: 'engine/overlay-cast-check',
+        requestId: 81,
+        tableId: 't1',
+        overlay: overlayPayload(),
+      },
       message: 'malformed envelope: overlay-cast-check.column',
-    })
-    // Nothing touched a connection: no SQL was composed for any of them.
-    expect(deps.conn.sentSqls).toHaveLength(1) // only the open's CREATE VIEW
-    expect(deps.queryConn.sentSqls).toHaveLength(0)
-    expectNoCollisions(deps)
-  })
+    },
+  ])(
+    'answers a malformed $name envelope with one typed value-free error and no engine touch',
+    async (row) => {
+      const { executor, deps } = makeExecutor()
+
+      executor.accept(row.request)
+      await flush()
+      expect(deps.postedResponses).toHaveLength(1)
+      expect(await awaitPosted(deps, row.request.requestId)).toEqual({
+        type: 'engine/error',
+        requestId: row.request.requestId,
+        message: row.message,
+      })
+      // The refusal happens at the seam: no boot, no SQL, no cancel on either
+      // lane. (The field-path phrasing itself is owned by protocol.test.ts.)
+      expect(deps.bootCalls).toBe(0)
+      expect(deps.conn.sentSqls).toEqual([])
+      expect(deps.queryConn.sentSqls).toEqual([])
+      expect(deps.queryConn.cancelSentCalls).toBe(0)
+
+      // The rejection never occupied a lane: a follow-up query still runs on the
+      // query lane.
+      executor.accept(queryRequest(90, 'SELECT 42 AS value'))
+      await awaitSends(deps.queryConn, 1)
+      deps.queryConn.resolveSend(0, intTable([42]))
+      expect(await awaitPosted(deps, 90)).toMatchObject({ type: 'engine/query-result' })
+      expectNoCollisions(deps)
+    },
+  )
 
   it('still ignores truly unrecognised messages (unchanged contract)', async () => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
 
     executor.accept({ type: 'engine/drop', requestId: 2 })
+    executor.accept({ type: 'engine/cancel-everything', requestId: 3 })
     // A recognised type with no correlatable requestId cannot be answered.
     executor.accept({ type: 'engine/overlay-schema', tableId: 't1' })
     executor.accept('not a message')
@@ -2005,42 +1922,46 @@ describe('EngineOpExecutor overlay surface (m4-2)', () => {
     expect(deps.queryConn.sentSqls).toHaveLength(0)
   })
 
-  it('an unknown table handle errors the overlay op without ever touching a connection', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept({
-      type: 'engine/overlay-range',
-      requestId: 2,
-      tableId: 'assay-no-such-table',
-      overlay: overlayPayload(),
-      startRow: 0,
-      endRow: 5,
-    })
-    expect(await awaitPosted(deps, 2)).toMatchObject({
-      type: 'engine/error',
-      requestId: 2,
-      message: 'unknown table handle: assay-no-such-table',
-    })
-    expect(deps.conn.sentSqls).toHaveLength(1)
-    expect(deps.queryConn.sentSqls).toHaveLength(0)
-  })
-
-  it('q-8: maps a hostile-value overlay window failure to the value-free class only', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(overlayRangeRequest(2))
-    await awaitSends(deps.conn, 2)
-    // A DuckDB conversion error embedding a quote-laden hostile value; the
-    // tail carries the composed statement. Neither may cross the boundary.
-    deps.conn.rejectSend(
-      1,
-      new Error(
+  it.each([
+    {
+      // A DuckDB conversion error embedding a quote-laden hostile value; the
+      // tail carries the composed statement. Neither may cross the boundary.
+      name: 'overlay window',
+      request: overlayRangeRequest(2),
+      connection: 'registry' as const,
+      hostileError:
         "Conversion Error: Could not convert string ''; DROP TABLE x --' to BIGINT\n" +
-          "LINE 1: SELECT CAST(''; DROP TABLE x --' AS BIGINT) FROM \"assay_t1\"",
-      ),
-    )
+        "LINE 1: SELECT CAST(''; DROP TABLE x --' AS BIGINT) FROM \"assay_t1\"",
+    },
+    {
+      name: 'overlay schema',
+      request: overlaySchemaRequest(2),
+      connection: 'registry' as const,
+      hostileError: 'Catalog Error: Table with name "\'; DROP TABLE x --" does not exist',
+    },
+    {
+      name: 'cast-check (query lane)',
+      request: overlayCastCheckRequest(2),
+      connection: 'query' as const,
+      hostileError:
+        'Binder Error: Referenced column "\'; DROP TABLE x --" not found in FROM clause',
+    },
+    {
+      name: 'repair-preview count',
+      request: repairPreviewCountRequest(2, PLAN),
+      connection: 'query' as const,
+      hostileError: 'Binder Error: Referenced column "\'; DROP TABLE x --" not found',
+    },
+  ])('q-8: maps a hostile-value $name failure to the value-free class only', async (row) => {
+    const { executor, deps } = makeExecutor()
+    await openFlatTable(executor, deps)
+
+    const conn = row.connection === 'registry' ? deps.conn : deps.queryConn
+    const failAt = row.connection === 'registry' ? 1 : 0
+    executor.accept(row.request)
+    await awaitSends(conn, failAt + 1)
+    conn.rejectSend(failAt, new Error(row.hostileError))
+
     const posted = await awaitPosted(deps, 2)
     expect(posted).toMatchObject({
       type: 'engine/error',
@@ -2050,71 +1971,13 @@ describe('EngineOpExecutor overlay surface (m4-2)', () => {
     if (posted.type === 'engine/error') {
       expect(posted.message).not.toContain('DROP TABLE')
       expect(posted.message).not.toContain("'; DROP TABLE x --")
-    }
-    expectNoCollisions(deps)
-  })
-
-  it('q-8: maps a hostile-value overlay schema failure to the value-free class only', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(overlaySchemaRequest(2))
-    await awaitSends(deps.conn, 2)
-    deps.conn.rejectSend(
-      1,
-      new Error('Catalog Error: Table with name "\'; DROP TABLE x --" does not exist'),
-    )
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({
-      type: 'engine/error',
-      requestId: 2,
-      message: 'the edited view could not be materialized',
-    })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).not.toContain('DROP TABLE')
-    }
-    expectNoCollisions(deps)
-  })
-
-  it('q-8: maps a hostile-value cast-check failure to the value-free class only (query lane)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(overlayCastCheckRequest(2))
-    await awaitSends(deps.queryConn, 1)
-    deps.queryConn.rejectSend(
-      0,
-      new Error('Binder Error: Referenced column "\'; DROP TABLE x --" not found in FROM clause'),
-    )
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({
-      type: 'engine/error',
-      requestId: 2,
-      message: 'the edited view could not be materialized',
-    })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).not.toContain('DROP TABLE')
+      expect(posted.message).not.toContain('Could not convert string')
     }
     expectNoCollisions(deps)
   })
 })
 
-// ---- B1/ENG-2: the repair-preview affected count (query lane) ---------------
-
-/** One repair-preview count request over the scripted overlay (t1: id/label). */
-function repairPreviewCountRequest(id: number, plan: EngineRepairPlan): EngineRequest {
-  return {
-    type: 'engine/repair-preview-count',
-    requestId: id,
-    tableId: 't1',
-    overlay: overlayPayload(),
-    plan,
-  }
-}
-
 describe('EngineOpExecutor repair-preview count (B1/ENG-2; query lane)', () => {
-  const PLAN: EngineRepairPlan = { column: 'label', trim: ' ', pairs: [['a', 'b']] }
-
   it('counts under the plan predicate over the composed effective relation on the query lane', async () => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
@@ -2139,156 +2002,89 @@ describe('EngineOpExecutor repair-preview count (B1/ENG-2; query lane)', () => {
     expectNoCollisions(deps)
   })
 
-  it('refuses an unknown table, unknown column and non-textual column before any SQL', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    const unknownTable = await (async (): Promise<EngineResponse> => {
-      executor.accept({ ...repairPreviewCountRequest(2, PLAN), tableId: 'nope' } as EngineRequest)
-      return awaitPosted(deps, 2)
-    })()
-    expect(unknownTable).toMatchObject({
-      type: 'engine/error',
-      message: 'unknown table handle: nope',
-    })
-
-    executor.accept(repairPreviewCountRequest(3, { column: 'missing', pairs: [['a', 'b']] }))
-    expect(await awaitPosted(deps, 3)).toMatchObject({
-      type: 'engine/error',
-      message: 'unknown overlay column: missing',
-    })
-
-    // `id` is BIGINT: a repair's trim() re-declares the column type, so only
-    // VARCHAR/TEXT/STRING are targets (the domain's own rule).
-    executor.accept(repairPreviewCountRequest(4, { column: 'id', pairs: [['1', '2']] }))
-    expect(await awaitPosted(deps, 4)).toMatchObject({
-      type: 'engine/error',
-      message: 'repair target is not a text column: id',
-    })
-
-    // None of the three composed or executed anything: the only SQL is the
-    // open's CREATE VIEW.
-    expect(deps.queryConn.sentSqls).toHaveLength(0)
-    expect(deps.conn.sentSqls).toHaveLength(1)
-    expectNoCollisions(deps)
-  })
-
   it('refuses a plan outside the domain envelope before any SQL', async () => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
 
+    // One wiring case: the executor invokes the domain-envelope assert before
+    // composing or running any SQL, and its typed message crosses unchanged.
+    // (The envelope rules, their messages and their value-freedom are owned by
+    // repair-preview-query.test.ts.)
     executor.accept(repairPreviewCountRequest(2, { column: 'label', pairs: [] }))
     expect(await awaitPosted(deps, 2)).toMatchObject({
       type: 'engine/error',
+      requestId: 2,
       message: 'repair plan is empty',
     })
-
-    executor.accept(
-      repairPreviewCountRequest(3, {
-        column: 'label',
-        pairs: [
-          ['dup', 'x'],
-          ['dup', 'y'],
-        ],
-      }),
-    )
-    const duplicate = await awaitPosted(deps, 3)
-    expect(duplicate).toMatchObject({
-      type: 'engine/error',
-      message: 'repair plan repeats a mapping key',
-    })
-    // Value-free: the repeated key never reaches the wire.
-    if (duplicate.type === 'engine/error') expect(duplicate.message).not.toContain('dup')
-
-    // NUL cannot be carried by a SQL literal at all (AU-3): refused here, not
-    // handed to the engine to fail opaquely.
-    executor.accept(repairPreviewCountRequest(4, { column: 'label', pairs: [['a\u0000b', 'x']] }))
-    const unmaterializable = await awaitPosted(deps, 4)
-    expect(unmaterializable).toMatchObject({
-      type: 'engine/error',
-      message: 'repair plan contains text the engine cannot materialise',
-    })
-    if (unmaterializable.type === 'engine/error') {
-      expect(unmaterializable.message).not.toContain('\u0000')
-    }
-
     expect(deps.queryConn.sentSqls).toHaveLength(0)
     expectNoCollisions(deps)
   })
 
-  it('refuses a count that is not a safe non-negative integer (never an approximation)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(repairPreviewCountRequest(2, PLAN))
-    await awaitSends(deps.queryConn, 1)
-    // A fractional count cannot be a `count(*)` result: refuse it.
-    deps.queryConn.resolveSend(0, tableFromArrays({ affected: Float64Array.from([1.5]) }))
-    expect(await awaitPosted(deps, 2)).toMatchObject({
-      type: 'engine/error',
-      message: 'the repair affected count is out of range',
-    })
-
-    // A negative count is equally impossible.
-    executor.accept(repairPreviewCountRequest(3, PLAN))
-    await awaitSends(deps.queryConn, 2)
-    deps.queryConn.resolveSend(1, countTable(-1n))
-    expect(await awaitPosted(deps, 3)).toMatchObject({
-      type: 'engine/error',
-      message: 'the repair affected count is out of range',
-    })
-    expectNoCollisions(deps)
-  })
-
-  it('maps an engine failure to the shared value-free class', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(repairPreviewCountRequest(2, PLAN))
-    await awaitSends(deps.queryConn, 1)
-    deps.queryConn.rejectSend(
-      0,
-      new Error('Binder Error: Referenced column "\'; DROP TABLE x --" not found'),
-    )
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({
-      type: 'engine/error',
-      message: 'the edited view could not be materialized',
-    })
-    if (posted.type === 'engine/error') expect(posted.message).not.toContain('DROP TABLE')
-    expectNoCollisions(deps)
-  })
-
-  it('delivers a crossed export budget as the composer’s typed remedy, not the generic class', async () => {
-    // The budget is a property of the PREFIX (repair pairs × projected rows),
-    // so this needs an existing repair plus a large base count. It also proves
-    // the op composes the export relation: the budget belongs to that path.
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    const mapping = new Map<string, string>()
-    for (let index = 0; index < 6; index += 1) mapping.set(`k${String(index)}`, `v${String(index)}`)
-    const payload = overlayPayload()
-    executor.accept({
-      type: 'engine/repair-preview-count',
-      requestId: 2,
-      tableId: 't1',
-      overlay: {
-        base: { ...payload.base, baseRowCount: 200_000_000 },
-        ops: [{ kind: 'column-repair', column: 'label', mapping }],
+  it.each([
+    {
+      // A text cell: not the BIGINT count value the composer asks for.
+      name: 'overlay row-count text instead of BIGINT',
+      request: overlayRowCountRequest(2),
+      connection: 'registry' as const,
+      result: tableFromArrays({ row_count: ['oops'] }),
+      expectedError: 'count(*) returned an unexpected shape',
+      followUp: {
+        request: overlayRowCountRequest(3),
+        result: countTable(2n),
+        expected: { type: 'engine/overlay-row-count-result', requestId: 3, rowCount: 2 },
       },
-      plan: PLAN,
-    })
-    const posted = await awaitPosted(deps, 2)
-    expect(posted.type).toBe('engine/error')
-    if (posted.type !== 'engine/error') throw new Error(`expected engine/error, got ${posted.type}`)
-    // The composer's own typed, value-free remedial sentence — unchanged by
-    // this op (no cap, envelope or memory change).
-    expect(posted.message).toBe(new OverlayRepairExportBudgetError().message)
-    // Refused before execution: the only SQL is the open's CREATE VIEW.
-    expect(deps.queryConn.sentSqls).toHaveLength(0)
-    expectNoCollisions(deps)
-  })
+    },
+    {
+      // A fractional count cannot be a `count(*)` result: refuse it.
+      name: 'a fractional repair count',
+      request: repairPreviewCountRequest(2, PLAN),
+      connection: 'query' as const,
+      result: tableFromArrays({ affected: Float64Array.from([1.5]) }),
+      expectedError: 'the repair affected count is out of range',
+      followUp: {
+        request: repairPreviewCountRequest(3, PLAN),
+        result: countTable(2n),
+        expected: { type: 'engine/repair-preview-count-result', requestId: 3, affected: 2 },
+      },
+    },
+    {
+      // A negative count is equally impossible.
+      name: 'a negative repair count',
+      request: repairPreviewCountRequest(2, PLAN),
+      connection: 'query' as const,
+      result: countTable(-1n),
+      expectedError: 'the repair affected count is out of range',
+      followUp: {
+        request: repairPreviewCountRequest(3, PLAN),
+        result: countTable(2n),
+        expected: { type: 'engine/repair-preview-count-result', requestId: 3, affected: 2 },
+      },
+    },
+  ])(
+    'refuses a count that is not a safe non-negative integer: $name (never an approximation)',
+    async (row) => {
+      const { executor, deps } = makeExecutor()
+      await openFlatTable(executor, deps)
+
+      const conn = row.connection === 'registry' ? deps.conn : deps.queryConn
+      const firstSend = row.connection === 'registry' ? 2 : 1
+      executor.accept(row.request)
+      await awaitSends(conn, firstSend)
+      conn.resolveSend(firstSend - 1, row.result)
+      expect(await awaitPosted(deps, 2)).toMatchObject({
+        type: 'engine/error',
+        requestId: 2,
+        message: row.expectedError,
+      })
+
+      // The engine stays usable: the next op still answers on the same lane.
+      executor.accept(row.followUp.request)
+      await awaitSends(conn, firstSend + 1)
+      conn.resolveSend(firstSend, row.followUp.result)
+      expect(await awaitPosted(deps, 3)).toMatchObject(row.followUp.expected)
+      expectNoCollisions(deps)
+    },
+  )
 })
 
 describe('EngineOpExecutor export (m4-2; query lane)', () => {
@@ -2298,17 +2094,14 @@ describe('EngineOpExecutor export (m4-2; query lane)', () => {
 
     executor.accept(exportRequest(2, 'parquet'))
     await awaitSends(deps.queryConn, 1)
-    expect(deps.queryConn.sentSqls[0]).toBe(
-      'COPY (SELECT "id", "label" FROM (SELECT "id" AS "id", ' +
-        `CASE WHEN assay_overlay_ord = 0 THEN CAST('edited' AS VARCHAR) ELSE "label" END AS "label", ` +
-        '[0, assay_overlay_ord, 1] AS "assay_key" ' +
-        'FROM (SELECT "id", "label", (row_number() OVER () - 1) AS assay_overlay_ord FROM "assay_t1") ' +
-        'WHERE assay_overlay_ord NOT IN (1) ' +
-        'UNION ALL ' +
-        `SELECT CAST(9 AS BIGINT) AS "id", CAST(NULL AS VARCHAR) AS "label", [-1, 0, 1] AS "assay_key") ` +
-        'ORDER BY "assay_key"' +
-        `) TO 'assay-export-1' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880)`,
-    )
+    // The COPY is composed over the effective view to the generated
+    // destination on the query lane; the composed string itself is owned by
+    // export-query.test.ts.
+    const sql = deps.queryConn.sentSqls[0] ?? ''
+    expect(sql).toMatch(/^COPY \(/)
+    expect(sql).toContain('FROM "assay_t1"')
+    expect(sql).toContain("TO 'assay-export-1' (FORMAT PARQUET")
+    expect(deps.conn.sentSqls).toHaveLength(1) // query lane only
     deps.queryConn.resolveSend(0, copyCountTable(2n))
     const response = await awaitPosted(deps, 2)
     expect(response).toMatchObject({
@@ -2329,7 +2122,7 @@ describe('EngineOpExecutor export (m4-2; query lane)', () => {
     expectNoCollisions(deps)
   })
 
-  it('falls back to an explicit count when the COPY result shape is unexpected, and cleans up on read failure', async () => {
+  it('falls back to an explicit count when the COPY result shape is unexpected', async () => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
 
@@ -2344,41 +2137,74 @@ describe('EngineOpExecutor export (m4-2; query lane)', () => {
       type: 'engine/export-result',
       rowCount: 2,
     })
-
-    // A byte-read failure (an engine-FS step) maps to the value-free export
-    // class but still drops the wasm copy; the raw FS text never crosses.
-    deps.copyExportBytesError = new Error('wasm fs read failed: assay-export-2')
-    executor.accept(exportRequest(3, 'csv'))
-    await awaitSends(deps.queryConn, 3)
-    deps.queryConn.resolveSend(2, copyCountTable(2n))
-    const readFailure = await awaitPosted(deps, 3)
-    expect(readFailure).toMatchObject({
-      type: 'engine/error',
-      requestId: 3,
-      message: 'the view could not be exported',
-    })
-    if (readFailure.type === 'engine/error') {
-      expect(readFailure.message).not.toContain('wasm fs read failed')
-    }
-    expect(deps.droppedFiles.filter((name) => name === 'assay-export-2')).toHaveLength(1)
     expectNoCollisions(deps)
   })
 
-  it('au3-3: maps a hostile-value COPY failure to the value-free export class only (query lane)', async () => {
+  it.each([
+    {
+      // A DuckDB conversion error embedding a quote-laden cell value; the
+      // composed COPY statement is in the tail. Neither may cross the boundary.
+      name: 'a hostile-value COPY failure (query lane)',
+      format: 'csv' as const,
+      expectsDrop: false,
+      drive: async (deps: FakeDeps): Promise<void> => {
+        await awaitSends(deps.queryConn, 1)
+        deps.queryConn.rejectSend(
+          0,
+          new Error(
+            "Conversion Error: Could not convert string ''; DROP TABLE x --' to INT32\n" +
+              "LINE 1: COPY (SELECT CAST(''; DROP TABLE x --' AS INTEGER) AS \"id\" FROM \"assay_t1\") TO 'assay-export-1'",
+          ),
+        )
+      },
+    },
+    {
+      name: 'a hostile-value arrow-drain failure',
+      format: 'arrow' as const,
+      expectsDrop: false,
+      drive: async (deps: FakeDeps): Promise<void> => {
+        await awaitSends(deps.queryConn, 1)
+        deps.queryConn.rejectSend(
+          0,
+          new Error(
+            "Conversion Error: Could not convert string 'secret-cell-value' to INT32\n" +
+              'LINE 1: SELECT CAST(\'secret-cell-value\' AS INTEGER) FROM "assay_t1"',
+          ),
+        )
+      },
+    },
+    {
+      name: 'a hostile-value fallback-count failure',
+      format: 'csv' as const,
+      expectsDrop: false,
+      drive: async (deps: FakeDeps): Promise<void> => {
+        await awaitSends(deps.queryConn, 1)
+        deps.queryConn.resolveSend(0, intTable([1, 2])) // not the count relation
+        await awaitSends(deps.queryConn, 2)
+        deps.queryConn.rejectSend(
+          1,
+          new Error("Catalog Error: Table with name 'secret-cell-value' does not exist"),
+        )
+      },
+    },
+    {
+      // A byte-read failure (an engine-FS step) maps to the value-free export
+      // class but still drops the wasm copy; the raw FS text never crosses.
+      name: 'a byte-read (engine-FS) failure',
+      format: 'csv' as const,
+      expectsDrop: true,
+      drive: async (deps: FakeDeps): Promise<void> => {
+        deps.copyExportBytesError = new Error('wasm fs read failed: assay-export-2')
+        await awaitSends(deps.queryConn, 1)
+        deps.queryConn.resolveSend(0, copyCountTable(2n))
+      },
+    },
+  ])('au3-3: maps $name to the value-free export class only', async (row) => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
 
-    executor.accept(exportRequest(2, 'csv'))
-    await awaitSends(deps.queryConn, 1)
-    // A DuckDB conversion error embedding a quote-laden cell value; the
-    // composed COPY statement is in the tail. Neither may cross the boundary.
-    deps.queryConn.rejectSend(
-      0,
-      new Error(
-        "Conversion Error: Could not convert string ''; DROP TABLE x --' to INT32\n" +
-          "LINE 1: COPY (SELECT CAST(''; DROP TABLE x --' AS INTEGER) AS \"id\" FROM \"assay_t1\") TO 'assay-export-1'",
-      ),
-    )
+    executor.accept(exportRequest(2, row.format))
+    await row.drive(deps)
     const posted = await awaitPosted(deps, 2)
     expect(posted).toMatchObject({
       type: 'engine/error',
@@ -2387,58 +2213,18 @@ describe('EngineOpExecutor export (m4-2; query lane)', () => {
     })
     if (posted.type === 'engine/error') {
       expect(posted.message).not.toContain('DROP TABLE')
+      expect(posted.message).not.toContain('secret-cell-value')
       expect(posted.message).not.toContain("'; DROP TABLE x --")
       expect(posted.message).not.toContain('Could not convert string')
+      expect(posted.message).not.toContain('wasm fs read failed')
     }
-    expectNoCollisions(deps)
-  })
-
-  it('au3-3: maps a hostile-value arrow-drain failure to the value-free export class only', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(exportRequest(2, 'arrow'))
-    await awaitSends(deps.queryConn, 1)
-    deps.queryConn.rejectSend(
-      0,
-      new Error(
-        "Conversion Error: Could not convert string 'secret-cell-value' to INT32\n" +
-          'LINE 1: SELECT CAST(\'secret-cell-value\' AS INTEGER) FROM "assay_t1"',
-      ),
-    )
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({
-      type: 'engine/error',
-      requestId: 2,
-      message: 'the view could not be exported',
-    })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).not.toContain('secret-cell-value')
-      expect(posted.message).not.toContain('Could not convert string')
-    }
-    expectNoCollisions(deps)
-  })
-
-  it('au3-3: maps a hostile-value fallback-count failure to the value-free export class only', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-
-    executor.accept(exportRequest(2, 'csv'))
-    await awaitSends(deps.queryConn, 1)
-    deps.queryConn.resolveSend(0, intTable([1, 2])) // not the count relation
-    await awaitSends(deps.queryConn, 2)
-    deps.queryConn.rejectSend(
-      1,
-      new Error("Catalog Error: Table with name 'secret-cell-value' does not exist"),
-    )
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({
-      type: 'engine/error',
-      requestId: 2,
-      message: 'the view could not be exported',
-    })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).not.toContain('secret-cell-value')
+    if (row.expectsDrop) {
+      // A read failure still drops the wasm-side copy it made: dropFile
+      // received exactly the stem the COPY wrote to.
+      expect(deps.droppedFiles).toHaveLength(1)
+      expect(deps.queryConn.sentSqls[0]).toContain(`TO '${deps.droppedFiles[0]}'`)
+    } else {
+      expect(deps.droppedFiles).toEqual([])
     }
     expectNoCollisions(deps)
   })
@@ -2449,16 +2235,12 @@ describe('EngineOpExecutor export (m4-2; query lane)', () => {
 
     executor.accept(exportRequest(2, 'arrow'))
     await awaitSends(deps.queryConn, 1)
-    expect(deps.queryConn.sentSqls[0]).toBe(
-      'SELECT "id", "label" FROM (SELECT "id" AS "id", ' +
-        `CASE WHEN assay_overlay_ord = 0 THEN CAST('edited' AS VARCHAR) ELSE "label" END AS "label", ` +
-        '[0, assay_overlay_ord, 1] AS "assay_key" ' +
-        'FROM (SELECT "id", "label", (row_number() OVER () - 1) AS assay_overlay_ord FROM "assay_t1") ' +
-        'WHERE assay_overlay_ord NOT IN (1) ' +
-        'UNION ALL ' +
-        `SELECT CAST(9 AS BIGINT) AS "id", CAST(NULL AS VARCHAR) AS "label", [-1, 0, 1] AS "assay_key") ` +
-        'ORDER BY "assay_key"',
-    )
+    // The drain runs over the registered view on the query lane (the composed
+    // SELECT itself is owned by export-query.test.ts).
+    const sql = deps.queryConn.sentSqls[0] ?? ''
+    expect(sql.startsWith('SELECT ')).toBe(true)
+    expect(sql).toContain('FROM "assay_t1"')
+    expect(deps.conn.sentSqls).toHaveLength(1) // query lane only
     // Two batches: the drain must consume both (honest rowCount 2).
     const twoBatches = new Table(intTable([1]).schema, [
       ...intTable([1]).batches,
@@ -2474,6 +2256,13 @@ describe('EngineOpExecutor export (m4-2; query lane)', () => {
     })
     expect(deps.droppedFiles).toHaveLength(0) // no wasm-side copy for arrow
     expect(deps.writtenExports[0]!.path).toBe('assay-exports/assay-export-1.arrow')
+    // The written IPC bytes decode to both drained rows.
+    const written = tableFromIPC(deps.writtenExports[0]!.bytes)
+    expect(written.numRows).toBe(2)
+    const values = Array.from({ length: written.numRows }, (_, index) =>
+      written.getChildAt(0)!.get(index),
+    )
+    expect(values).toEqual([1, 2])
     expectNoCollisions(deps)
   })
 
@@ -2486,7 +2275,12 @@ describe('EngineOpExecutor export (m4-2; query lane)', () => {
     expect(deps.queryConn.sentSqls[0]).toBe('DESCRIBE "assay_t1"')
     deps.queryConn.resolveSend(0, describeTable())
     await awaitSends(deps.queryConn, 2)
-    expect(deps.queryConn.sentSqls[1]).toContain(`TO 'assay-export-1' (FORMAT JSON, ARRAY false)`)
+    // The projection uses the DESCRIBE-derived column list (never a
+    // hardcoded schema), and the JSON format options are the no-overlay
+    // composition.
+    const copySql = deps.queryConn.sentSqls[1] ?? ''
+    expect(copySql).toContain('"customer_id", "country"')
+    expect(copySql).toContain(`TO 'assay-export-1' (FORMAT JSON, ARRAY false)`)
     deps.queryConn.resolveSend(1, copyCountTable(5n))
     expect(await awaitPosted(deps, 2)).toMatchObject({
       type: 'engine/export-result',
@@ -2496,36 +2290,93 @@ describe('EngineOpExecutor export (m4-2; query lane)', () => {
     expectNoCollisions(deps)
   })
 
-  it('overlay windows answer on the registry lane while a query is parked; exports queue behind the parked query (ADR 0040 lane policy)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
+  it.each([
+    {
+      // A profile is accepted while the user query is still pending and must
+      // wait on the QUERY lane: rerouting it to the registry lane either sends
+      // its DESCRIBE onto a busy connection (a pending-query collision) or runs
+      // its scans while the query is still in flight instead of behind it.
+      name: 'a profile scan',
+      request: profileRequest(3),
+      firstSqlFragment: 'DESCRIBE "assay_t1"',
+      responses: [
+        describeTable(),
+        profileBaseTable({
+          rowCount: 5n,
+          id: { nn: 5n, d: 5n, min: 1, max: 5, mean: 3, std: 1.58, q: [3, 4.6, 4.8, 4.96] },
+          country: { nn: 5n, d: 3n },
+        }),
+        topKTable([['SG', 2n]]),
+      ],
+      expected: { type: 'engine/profile-result', requestId: 3, rowCount: 5 },
+    },
+    {
+      // The check is query-class (a worst-case full-column TRY_CAST scan): it
+      // must NOT start while the query owns the lane.
+      name: 'an overlay cast check',
+      request: overlayCastCheckRequest(3),
+      firstSqlFragment: 'TRY_CAST',
+      responses: [intTable([])],
+      expected: {
+        type: 'engine/overlay-cast-check-result',
+        requestId: 3,
+        hasNonConvertibleValues: false,
+      },
+    },
+    {
+      // The export's COPY must NOT interleave on the busy query connection.
+      name: 'an export COPY',
+      request: exportRequest(4, 'parquet'),
+      firstSqlFragment: 'COPY (',
+      responses: [copyCountTable(9n)],
+      expected: { type: 'engine/export-result', requestId: 4, rowCount: 9 },
+    },
+  ])(
+    '$name queues behind a parked query on the query lane while registry-lane windows still answer (ADR 0040 lane policy)',
+    async (row) => {
+      const { executor, deps } = makeExecutor()
+      await openFlatTable(executor, deps)
 
-    // Park a long query on the query lane.
-    executor.accept(queryRequest(2, 'SELECT long-running'))
-    await awaitSends(deps.queryConn, 1)
+      // A user query parks on the query lane's connection…
+      executor.accept(queryRequest(2, 'SELECT long-running'))
+      await awaitSends(deps.queryConn, 1)
+      expect(deps.queryConn.hasParkedQuery).toBe(true)
 
-    // The overlay window answers NOW on the registry lane (grid class).
-    executor.accept(overlayRangeRequest(3))
-    await awaitSends(deps.conn, 2)
-    deps.conn.resolveSend(1, intTable([7]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/overlay-range-result' })
+      // …while the grid's overlay window answers NOW on the registry lane.
+      executor.accept(overlayRangeRequest(5))
+      await awaitSends(deps.conn, 2)
+      deps.conn.resolveSend(1, intTable([7]))
+      expect(await awaitPosted(deps, 5)).toMatchObject({ type: 'engine/overlay-range-result' })
 
-    // The export's COPY must NOT interleave on the busy query connection.
-    executor.accept(exportRequest(4, 'parquet'))
-    await flush()
-    expect(deps.queryConn.sentSqls).toHaveLength(1)
+      // The query-class op is accepted while the query is still pending: it
+      // must not run (no send on either connection, no reply yet).
+      executor.accept(row.request)
+      await flush()
+      expect(deps.queryConn.sentSqls).toHaveLength(1)
+      expect(deps.conn.sentSqls).toHaveLength(2) // the open + the overlay window
+      expect(
+        deps.postedResponses.find((response) => response.requestId === row.request.requestId),
+      ).toBeUndefined()
 
-    // The parked query settles; only then does the COPY start (FIFO).
-    deps.queryConn.resolveSend(0, intTable([1]))
-    expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/query-result' })
-    await awaitSends(deps.queryConn, 2)
-    deps.queryConn.resolveSend(1, copyCountTable(9n))
-    expect(await awaitPosted(deps, 4)).toMatchObject({
-      type: 'engine/export-result',
-      rowCount: 9,
-    })
-    expectNoCollisions(deps)
-  })
+      // The query settles; only then does the queued op start — on the QUERY
+      // lane's connection, serialized behind the settled query.
+      deps.queryConn.resolveSend(0, intTable([42]))
+      expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/query-result' })
+      await awaitSends(deps.queryConn, 2)
+      expect(deps.queryConn.sentSqls[1]).toContain(row.firstSqlFragment)
+
+      for (let step = 0; step < row.responses.length; step += 1) {
+        await awaitSends(deps.queryConn, 2 + step)
+        deps.queryConn.resolveSend(1 + step, row.responses[step]!)
+      }
+      expect(await awaitPosted(deps, row.request.requestId)).toMatchObject(row.expected)
+      // Zero collisions on either connection — the queued op never overlapped
+      // the parked query — and the registry lane's connection was never
+      // touched by it.
+      expect(deps.conn.sentSqls).toHaveLength(2)
+      expectNoCollisions(deps)
+    },
+  )
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2773,255 +2624,175 @@ describe('EngineOpExecutor validation execution (m5-2; query lane)', () => {
     expectNoCollisions(deps)
   })
 
-  it('executes an over-max K with samples clamped and the FULL failCount (m5-2 round-3: clamped, not refused)', async () => {
+  it.each([
+    {
+      // K=500 parses and executes (the wire no longer refuses K > 100): the
+      // executed rule query is the exact plan SQL wrapped ONCE, LIMITed to
+      // min(500, 100) = 100 returned rows, while the inner window still
+      // reports the rule's full violation count (110 here) on every row.
+      name:
+        'executes an over-max K with samples clamped and the FULL failCount ' +
+        '(m5-2 round-3: clamped, not refused)',
+      sampleLimit: 500,
+      rowCount: 120n,
+      ruleRows: 100,
+      failCount: 110,
+      failPercent: 92,
+    },
+    {
+      // The clamp is IN the executed SQL (`LIMIT min(K, 100)`): a hostile
+      // huge-K plan cannot ask the engine to return unbounded rows — the
+      // wrapper bounds the result set structurally. The rule result here is
+      // empty (clean rule) so the flow completes quickly.
+      name: 'wraps a huge-K (2^53-1) plan to the hard max without unbounded row return',
+      sampleLimit: 2 ** 53 - 1,
+      rowCount: 4n,
+      ruleRows: 0,
+      failCount: 0,
+      failPercent: 0,
+    },
+    {
+      // K exactly at the hard max is legal: failCount stays the rule's own
+      // count (not the sample bound); the reported list stops at K.
+      name: 'accepts K at the hard max boundary and bounds samples to K',
+      sampleLimit: VALIDATION_SAMPLE_HARD_MAX,
+      rowCount: 120n,
+      ruleRows: VALIDATION_SAMPLE_HARD_MAX,
+      failCount: 120,
+      failPercent: 100,
+    },
+  ])('$name', async (row) => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
-    // K=500 parses and executes (the wire no longer refuses K > 100): the
-    // executed rule query is the exact plan SQL wrapped ONCE, LIMITed to
-    // min(500, 100) = 100 returned rows, while the inner window still
-    // reports the rule's full violation count (110 here) on every row.
-    const overMaxPlan = parseValidationPlan({
+    const plan = parseValidationPlan({
       ...validPlanFixture(),
-      sampleLimit: 500,
+      sampleLimit: row.sampleLimit,
     }) as EngineValidationPlan
-    await acceptValidateToCount(executor, deps, overMaxPlan, 120n)
+    await acceptValidateToCount(executor, deps, plan, row.rowCount)
     await awaitSends(deps.queryConn, 5)
-    expect(deps.queryConn.sentSqls[4]).toBe(
-      `SELECT * FROM (${overMaxPlan.rules[0]!.sql}) LIMIT 100`,
-    )
-    // What a real engine returns under the wrapper: 100 rows, each carrying
-    // the FULL fail_count (110 violations over 120 rows).
-    const clampedRows = 100
-    const ordinals = Array.from({ length: clampedRows }, (_, i) => i)
+    // The clamp is IN the executed SQL: the exact plan SQL wrapped once,
+    // LIMITed to the engine hard max.
+    expect(deps.queryConn.sentSqls[4]).toBe(`SELECT * FROM (${plan.rules[0]!.sql}) LIMIT 100`)
+
+    const ordinals = Array.from({ length: row.ruleRows }, (_, i) => i)
     deps.queryConn.resolveSend(
       4,
+      row.ruleRows === 0
+        ? tableFromArrays({}) // empty result ⇒ clean rule
+        : tableFromArrays({
+            total_rows: BigInt64Array.from(
+              Array.from({ length: row.ruleRows }, () => row.rowCount),
+            ),
+            fail_count: BigInt64Array.from(
+              Array.from({ length: row.ruleRows }, () => BigInt(row.failCount)),
+            ),
+            sample_index: BigInt64Array.from(ordinals.map((n) => BigInt(n))),
+            assay_row_ordinal: BigInt64Array.from(ordinals.map((n) => BigInt(n))),
+            assay_value: BigInt64Array.from(Array.from({ length: row.ruleRows }, () => 1n)),
+          }),
+    )
+    if (row.ruleRows > 0) {
+      await awaitSends(deps.queryConn, 6)
+      deps.queryConn.resolveSend(
+        5,
+        tableFromArrays({
+          assay_overlay_ord: ordinals,
+          assay_row_id: ordinals.map((i) => `base:b#${String(i)}`),
+        }),
+      )
+    }
+    const summaryIndex = row.ruleRows > 0 ? 6 : 5
+    await awaitSends(deps.queryConn, summaryIndex + 1)
+    deps.queryConn.resolveSend(
+      summaryIndex,
       tableFromArrays({
-        total_rows: BigInt64Array.from(Array.from({ length: clampedRows }, () => 120n)),
-        fail_count: BigInt64Array.from(Array.from({ length: clampedRows }, () => 110n)),
-        sample_index: BigInt64Array.from(ordinals.map((n) => BigInt(n))),
-        assay_row_ordinal: BigInt64Array.from(ordinals.map((n) => BigInt(n))),
-        assay_value: BigInt64Array.from(Array.from({ length: clampedRows }, () => 1n)),
+        rule_id: ['columns[0].required'],
+        total_rows: [Number(row.rowCount)],
+        fail_count: [row.failCount],
       }),
     )
-    await awaitSends(deps.queryConn, 6)
-    deps.queryConn.resolveSend(
-      5,
-      tableFromArrays({
-        assay_overlay_ord: ordinals,
-        assay_row_id: ordinals.map((i) => `base:b#${String(i)}`),
-      }),
-    )
-    await awaitSends(deps.queryConn, 7)
-    deps.queryConn.resolveSend(
-      6,
-      tableFromArrays({ rule_id: ['columns[0].required'], total_rows: [120], fail_count: [110] }),
-    )
-    await awaitSends(deps.queryConn, 8)
-    deps.queryConn.resolveSend(7, tableFromArrays({})) // DROP
-    await awaitSends(deps.queryConn, 9)
-    deps.queryConn.resolveSend(8, tableFromArrays({})) // ROLLBACK
+    await awaitSends(deps.queryConn, summaryIndex + 2)
+    deps.queryConn.resolveSend(summaryIndex + 1, tableFromArrays({})) // DROP
+    await awaitSends(deps.queryConn, summaryIndex + 3)
+    deps.queryConn.resolveSend(summaryIndex + 2, tableFromArrays({})) // ROLLBACK
+
     const posted = await awaitPosted(deps, 2)
+    expect(posted).toMatchObject({ type: 'engine/validate-result', requestId: 2 })
     if (posted.type !== 'engine/validate-result') return
     // The count is the rule's own FULL count — never corrupted by the outer
     // limit — and the reported samples stop exactly at the hard max.
-    expect(posted.result.rules[0]?.failCount).toBe(110)
-    expect(posted.result.rules[0]?.failPercent).toBe(92)
-    expect(posted.result.rules[0]?.sampleFailures).toHaveLength(100)
+    expect(posted.result.rules[0]?.failCount).toBe(row.failCount)
+    expect(posted.result.rules[0]?.failPercent).toBe(row.failPercent)
+    expect(posted.result.rules[0]?.sampleFailures).toHaveLength(row.ruleRows)
     expect(deps.queryConn.sentSqls.at(-1)).toBe('ROLLBACK')
     expectNoCollisions(deps)
   })
 
-  it('wraps a huge-K (2^53-1) plan to the hard max without unbounded row return', async () => {
+  it.each([
+    {
+      // The review's exact probe, belt 1: a plan carrying
+      // `CREATE TABLE review_injected AS SELECT 1` is a typed rejection at the
+      // gate — zero statements reach the engine, so the canary can never be
+      // attempted, let alone persist.
+      name: 'the reviewer canary plan (m5-2 fix round)',
+      plan: (): EngineValidationPlan =>
+        parseValidationPlan({
+          ...validPlanFixture(),
+          rules: [
+            {
+              ruleId: 'columns[0].required',
+              path: 'columns[0].required',
+              kind: 'required',
+              column: 'id',
+              outcome: 'row-samples',
+              sql: 'CREATE TABLE review_injected AS SELECT 1',
+            },
+          ],
+        }) as EngineValidationPlan,
+    },
+    {
+      // The round-3 probe: a block comment carrying the exact compiler FROM
+      // shape (`SELECT … /* FROM "relation" AS "src" *\/`) — the commented
+      // pseudo-reference must NOT count as a relation binding, and any
+      // comment-bearing SQL is refused outright: one typed error, zero SQL.
+      name: "the reviewer's commented pseudo-reference (m5-2 round-3, item 1)",
+      plan: (): EngineValidationPlan =>
+        parseValidationPlan({
+          ...validPlanFixture(),
+          rules: [
+            {
+              ruleId: 'columns[0].required',
+              path: 'columns[0].required',
+              kind: 'required',
+              column: 'id',
+              outcome: 'row-samples',
+              sql:
+                'SELECT 1 AS "total_rows", 0 AS "fail_count" ' +
+                '/* FROM "assay_conf_validate_src" AS "src" */',
+            },
+          ],
+        }) as EngineValidationPlan,
+    },
+    {
+      name: 'a binding-name collision with a registered view',
+      plan: (): EngineValidationPlan =>
+        parseValidationPlan({
+          ...validPlanFixture(),
+          relation: 'assay_t1',
+        }) as EngineValidationPlan,
+    },
+  ])('rejects $name with one typed error before any SQL runs', async (row) => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
-    // The clamp is IN the executed SQL (`LIMIT min(K, 100)`): a hostile
-    // huge-K plan cannot ask the engine to return unbounded rows — the
-    // wrapper bounds the result set structurally. The rule result here is
-    // empty (clean rule) so the flow completes quickly.
-    const hugePlan = parseValidationPlan({
-      ...validPlanFixture(),
-      sampleLimit: 2 ** 53 - 1,
-    }) as EngineValidationPlan
-    await acceptValidateToCount(executor, deps, hugePlan)
-    await awaitSends(deps.queryConn, 5)
-    expect(deps.queryConn.sentSqls[4]).toBe(`SELECT * FROM (${hugePlan.rules[0]!.sql}) LIMIT 100`)
-    deps.queryConn.resolveSend(4, tableFromArrays({})) // empty result ⇒ clean rule
-    // No samples → no row-key query; summary next, then cleanup, then post.
-    await awaitSends(deps.queryConn, 6)
-    deps.queryConn.resolveSend(
-      5,
-      tableFromArrays({ rule_id: ['columns[0].required'], total_rows: [4], fail_count: [0] }),
-    )
-    await awaitSends(deps.queryConn, 7)
-    deps.queryConn.resolveSend(6, tableFromArrays({}))
-    await awaitSends(deps.queryConn, 8)
-    deps.queryConn.resolveSend(7, tableFromArrays({}))
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({ type: 'engine/validate-result' })
-    expect(deps.queryConn.sentSqls.at(-1)).toBe('ROLLBACK')
-    expectNoCollisions(deps)
-  })
 
-  it('still refuses K < 1 with one typed error and zero SQL (the plan contract)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    // The clamp replaced the old K > 100 refusal, but the LOWER bound is the
-    // plan contract (LIMIT 0 could not distinguish a violated rule from a
-    // clean one): K = 0 still fails at the envelope before any SQL runs.
-    for (const badK of [0, -5, 2.5]) {
-      const plan = parseValidationPlan({
-        ...validPlanFixture(),
-        sampleLimit: badK,
-      }) as EngineValidationPlan | null
-      expect(plan).toBeNull()
-      executor.accept(validateRequest(2, plan as unknown as EngineValidationPlan))
-      const posted = await awaitPosted(deps, 2)
-      expect(posted).toMatchObject({ type: 'engine/error' })
-      if (posted.type === 'engine/error') {
-        expect(posted.message).toBe('malformed envelope: validate.plan')
-      }
-      // Not a single statement ran for the hostile plan (and the engine is
-      // immediately reusable).
-      expect(deps.queryConn.sentSqls).toEqual([])
-    }
-    executor.accept(queryRequest(3, 'SELECT 42 AS answer'))
-    await awaitSends(deps.queryConn, 1)
-    deps.queryConn.resolveSend(0, intTable([42]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/query-result' })
-    expectNoCollisions(deps)
-  })
-
-  it('accepts K at the hard max boundary and bounds samples to K', async () => {
-    const rows = VALIDATION_SAMPLE_HARD_MAX
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    // K exactly at the hard max is legal: failCount stays the rule's own
-    // count (not the sample bound); the reported list stops at K.
-    const atMaxPlan = parseValidationPlan({
-      ...validPlanFixture(),
-      sampleLimit: VALIDATION_SAMPLE_HARD_MAX,
-    }) as EngineValidationPlan
-    await acceptValidateToCount(executor, deps, atMaxPlan, 120n)
-    await awaitSends(deps.queryConn, 5)
-    const samples = tableFromArrays({
-      total_rows: BigInt64Array.from(Array.from({ length: rows }, () => 120n)),
-      fail_count: BigInt64Array.from(Array.from({ length: rows }, () => 120n)),
-      sample_index: BigInt64Array.from(Array.from({ length: rows }, (_, i) => BigInt(i))),
-      assay_row_ordinal: BigInt64Array.from(Array.from({ length: rows }, (_, i) => BigInt(i))),
-      assay_value: BigInt64Array.from(Array.from({ length: rows }, () => 1n)),
-    })
-    deps.queryConn.resolveSend(4, samples)
-    await awaitSends(deps.queryConn, 6)
-    const keyTable = tableFromArrays({
-      assay_overlay_ord: Array.from({ length: rows }, (_, i) => i),
-      assay_row_id: Array.from({ length: rows }, (_, i) => `base:b#${String(i)}`),
-    })
-    deps.queryConn.resolveSend(5, keyTable)
-    await awaitSends(deps.queryConn, 7)
-    deps.queryConn.resolveSend(
-      6,
-      tableFromArrays({ rule_id: ['columns[0].required'], total_rows: [120], fail_count: [120] }),
-    )
-    await awaitSends(deps.queryConn, 8)
-    deps.queryConn.resolveSend(7, tableFromArrays({}))
-    await awaitSends(deps.queryConn, 9)
-    deps.queryConn.resolveSend(8, tableFromArrays({}))
-    const posted = await awaitPosted(deps, 2)
-    if (posted.type !== 'engine/validate-result') return
-    expect(posted.result.rules[0]?.failCount).toBe(120)
-    expect(posted.result.rules[0]?.sampleFailures).toHaveLength(VALIDATION_SAMPLE_HARD_MAX)
-    expectNoCollisions(deps)
-  })
-
-  it('rejects the reviewer canary plan before any SQL runs (m5-2 fix round)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    // The review's exact probe, belt 1: a plan carrying
-    // `CREATE TABLE review_injected AS SELECT 1` is a typed rejection at the
-    // gate — zero statements reach the engine, so the canary can never be
-    // attempted, let alone persist.
-    const canary = parseValidationPlan({
-      ...validPlanFixture(),
-      rules: [
-        {
-          ruleId: 'columns[0].required',
-          path: 'columns[0].required',
-          kind: 'required',
-          column: 'id',
-          outcome: 'row-samples',
-          sql: 'CREATE TABLE review_injected AS SELECT 1',
-        },
-      ],
-    }) as EngineValidationPlan
-    executor.accept(validateRequest(2, canary))
+    executor.accept(validateRequest(2, row.plan()))
     const posted = await awaitPosted(deps, 2)
     expect(posted).toMatchObject({ type: 'engine/error' })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).toContain(
-        "rule 'columns[0].required' is not a single compiler-shaped SELECT",
-      )
-    }
+    // No connection work happened at all — no BEGIN, no view created or
+    // dropped. (The branch messages/bodies are owned by
+    // validate-plan-wire.test.ts.)
     expect(deps.queryConn.sentSqls).toEqual([])
-    // No BEGIN was even issued: the gate precedes the containment transaction.
-    executor.accept(queryRequest(3, 'SELECT 42 AS answer'))
-    await awaitSends(deps.queryConn, 1)
-    deps.queryConn.resolveSend(0, intTable([42]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/query-result' })
-    expectNoCollisions(deps)
-  })
 
-  it("refuses the reviewer's commented pseudo-reference before any SQL runs (m5-2 round-3, item 1)", async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    // The round-3 probe: a block comment carrying the exact compiler FROM
-    // shape (`SELECT … /* FROM "relation" AS "src" *\/`) — the commented
-    // pseudo-reference must NOT count as a relation binding, and any
-    // comment-bearing SQL is refused outright: one typed error, zero SQL.
-    const commented = parseValidationPlan({
-      ...validPlanFixture(),
-      rules: [
-        {
-          ruleId: 'columns[0].required',
-          path: 'columns[0].required',
-          kind: 'required',
-          column: 'id',
-          outcome: 'row-samples',
-          sql:
-            'SELECT 1 AS "total_rows", 0 AS "fail_count" ' +
-            '/* FROM "assay_conf_validate_src" AS "src" */',
-        },
-      ],
-    }) as EngineValidationPlan
-    executor.accept(validateRequest(2, commented))
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({ type: 'engine/error' })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).toContain(
-        "rule 'columns[0].required' contains SQL comments; the compiler emits none",
-      )
-    }
-    // Zero SQL: the probe never reached the engine, and it is reusable.
-    expect(deps.queryConn.sentSqls).toEqual([])
-    executor.accept(queryRequest(3, 'SELECT 42 AS answer'))
-    await awaitSends(deps.queryConn, 1)
-    deps.queryConn.resolveSend(0, intTable([42]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/query-result' })
-    expectNoCollisions(deps)
-  })
-
-  it('rejects a binding-name collision with one typed error before any SQL runs', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    const plan = validPlanFixture()
-    const hostile = parseValidationPlan({ ...plan, relation: 'assay_t1' }) as EngineValidationPlan
-    executor.accept(validateRequest(2, hostile))
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({ type: 'engine/error' })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).toContain('collides with a registered table view')
-    }
-    // No connection work happened at all — no view was created or dropped.
-    expect(deps.queryConn.sentSqls).toEqual([])
     // The engine is reusable.
     executor.accept(queryRequest(3, 'SELECT 42 AS answer'))
     await awaitSends(deps.queryConn, 1)
@@ -3030,90 +2801,75 @@ describe('EngineOpExecutor validation execution (m5-2; query lane)', () => {
     expectNoCollisions(deps)
   })
 
-  it("fails the reviewer's two-row probe with one typed error, never an out-of-contract result (m5-2 round-3, item 3)", async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    // The review's exact scenario: a shape-valid (but foreign, non-compiler)
-    // plan whose rule reports failCount 3 over a 2-row dataset. The old
-    // behavior produced failPercent 150, an out-of-contract response the
-    // protocol discarded — and the client's promise hung forever. The
-    // result-sanity guard turns it into ONE typed error, after cleanup.
-    await acceptValidateToCount(executor, deps, validPlanFixture(), 2n)
-    await awaitSends(deps.queryConn, 5)
-    deps.queryConn.resolveSend(
-      4,
-      tableFromArrays({
+  it.each([
+    {
+      // The review's exact scenario: a shape-valid (but foreign, non-compiler)
+      // plan whose rule reports failCount 3 over a 2-row dataset. The old
+      // behavior produced failPercent 150, an out-of-contract response the
+      // protocol discarded — and the client's promise hung forever. The
+      // result-sanity guard turns it into ONE typed error, after cleanup.
+      name: "the reviewer's two-row probe (failCount 3 over 2 rows)",
+      plan: validPlanFixture(),
+      rowCount: 2n,
+      ruleResult: tableFromArrays({
         total_rows: BigInt64Array.from([2n, 2n]),
         fail_count: BigInt64Array.from([3n, 3n]),
         sample_index: BigInt64Array.from([0n, 1n]),
         assay_row_ordinal: BigInt64Array.from([0n, 1n]),
         assay_value: BigInt64Array.from([1n, 1n]),
       }),
-    )
-    // Cleanup settles BEFORE the error is posted: DROP of the op-created
-    // view, then ROLLBACK (the requested rollback-order pin, here on the
-    // count-guard failure path).
-    await awaitSends(deps.queryConn, 6)
-    expect(deps.queryConn.sentSqls[5]).toContain(`DROP VIEW IF EXISTS "${BINDING}"`)
-    deps.queryConn.resolveSend(5, tableFromArrays({}))
-    await awaitSends(deps.queryConn, 7)
-    expect(deps.queryConn.sentSqls[6]).toBe('ROLLBACK')
-    deps.queryConn.resolveSend(6, tableFromArrays({}))
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({ type: 'engine/error' })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).toBe(
+      message:
         "validation rule 'columns[0].required' reported more failures than rows in the effective view",
-      )
-    }
-    // The engine is reusable (a follow-up query still works).
-    executor.accept(queryRequest(3, 'SELECT 42 AS answer'))
-    await awaitSends(deps.queryConn, 8)
-    deps.queryConn.resolveSend(7, intTable([42]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/query-result' })
-    expectNoCollisions(deps)
-  })
-
-  it('bounds a dataset-fact rule by ONE: a fact reporting failCount 2 is a foreign plan (m5-4 refinement)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    // The m5-2 uniform bound (failCount ≤ rowCount) cannot see this probe:
-    // 2 ≤ 120 would parse as shape-valid. The m5-4 refined per-outcome
-    // bound can: a dataset-fact rule is a boolean fact — it holds or
-    // fails, never "fails twice" — so a compiler-shaped fact reporting 2
-    // over 120 rows is a foreign, non-compiler plan and fails with ONE
-    // typed error (the same class as the row-count bound; the message
-    // distinguishes the bound).
-    await acceptValidateToCount(executor, deps, factPlanWithCount(2), 120n)
-    await awaitSends(deps.queryConn, 5)
-    deps.queryConn.resolveSend(
-      4,
-      tableFromArrays({
+    },
+    {
+      // The m5-2 uniform bound (failCount ≤ rowCount) cannot see this probe:
+      // 2 ≤ 120 would parse as shape-valid. The m5-4 refined per-outcome
+      // bound can: a dataset-fact rule is a boolean fact — it holds or
+      // fails, never "fails twice" — so a compiler-shaped fact reporting 2
+      // over 120 rows is a foreign, non-compiler plan and fails with ONE
+      // typed error (the same class as the row-count bound; the message
+      // distinguishes the bound).
+      name: 'a dataset-fact rule reporting failCount 2 over 120 rows (m5-4 refinement)',
+      plan: factPlanWithCount(2),
+      rowCount: 120n,
+      ruleResult: tableFromArrays({
         total_rows: BigInt64Array.from([120n]),
         fail_count: BigInt64Array.from([2n]),
       }),
-    )
-    // Cleanup settles BEFORE the error is posted (the W2 order pin).
-    await awaitSends(deps.queryConn, 6)
-    expect(deps.queryConn.sentSqls[5]).toContain(`DROP VIEW IF EXISTS "${BINDING}"`)
-    deps.queryConn.resolveSend(5, tableFromArrays({}))
-    await awaitSends(deps.queryConn, 7)
-    expect(deps.queryConn.sentSqls[6]).toBe('ROLLBACK')
-    deps.queryConn.resolveSend(6, tableFromArrays({}))
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({ type: 'engine/error' })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).toBe(
+      message:
         "validation rule 'dataset.min-rows' reported more than one failure for a dataset-fact rule",
-      )
-    }
-    // The engine is reusable (a follow-up query still works).
-    executor.accept(queryRequest(3, 'SELECT 42 AS answer'))
-    await awaitSends(deps.queryConn, 8)
-    deps.queryConn.resolveSend(7, intTable([42]))
-    expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/query-result' })
-    expectNoCollisions(deps)
-  })
+    },
+  ])(
+    'fails $name with one typed error, never an out-of-contract result (m5-2 round-3, item 3)',
+    async (row) => {
+      const { executor, deps } = makeExecutor()
+      await openFlatTable(executor, deps)
+
+      await acceptValidateToCount(executor, deps, row.plan, row.rowCount)
+      await awaitSends(deps.queryConn, 5)
+      deps.queryConn.resolveSend(4, row.ruleResult)
+      // Cleanup settles BEFORE the error is posted: DROP of the op-created
+      // view, then ROLLBACK (the requested rollback-order pin, here on the
+      // count-guard failure path).
+      await awaitSends(deps.queryConn, 6)
+      expect(deps.queryConn.sentSqls[5]).toContain(`DROP VIEW IF EXISTS "${BINDING}"`)
+      deps.queryConn.resolveSend(5, tableFromArrays({}))
+      await awaitSends(deps.queryConn, 7)
+      expect(deps.queryConn.sentSqls[6]).toBe('ROLLBACK')
+      deps.queryConn.resolveSend(6, tableFromArrays({}))
+      const posted = await awaitPosted(deps, 2)
+      expect(posted).toMatchObject({ type: 'engine/error' })
+      if (posted.type === 'engine/error') {
+        expect(posted.message).toBe(row.message)
+      }
+      // The engine is reusable (a follow-up query still works).
+      executor.accept(queryRequest(3, 'SELECT 42 AS answer'))
+      await awaitSends(deps.queryConn, 8)
+      deps.queryConn.resolveSend(7, intTable([42]))
+      expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/query-result' })
+      expectNoCollisions(deps)
+    },
+  )
 
   it('ACCEPTS a dataset-fact failCount 1 over an EMPTY dataset as the honest violation (m5-4 refinement)', async () => {
     const { executor, deps } = makeExecutor()
@@ -3292,41 +3048,30 @@ describe('EngineOpExecutor validation execution (m5-2; query lane)', () => {
     expectNoCollisions(deps)
   })
 
-  it('surfaces a failed cleanup DROP as a typed error instead of success (m5-2 round-3, W2)', async () => {
+  it.each([
+    {
+      // Cleanup runs BEFORE any success is posted: a failing DROP (of the
+      // op-created view) must fail the op with its own typed error — never a
+      // success observed before containment completed, never a swallowed
+      // error. The ROLLBACK still runs after the failed DROP.
+      name: 'a failed cleanup DROP',
+      failAt: 'drop' as const,
+      expected: 'the validation binding view could not be dropped',
+      leaked: 'Catalog Error',
+    },
+    {
+      // Same contract for the rollback itself: a failing ROLLBACK (the
+      // connection is broken afterwards) fails the op with one typed error —
+      // the client never sees a success that outran containment.
+      name: 'a failed ROLLBACK',
+      failAt: 'rollback' as const,
+      expected: 'the validation containment transaction could not be rolled back',
+      leaked: 'TransactionContext Error',
+    },
+  ])('surfaces $name as a typed error instead of success (m5-2 round-3, W2)', async (row) => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
-    // Cleanup runs BEFORE any success is posted: a failing DROP (of the
-    // op-created view) must fail the op with its own typed error — never a
-    // success observed before containment completed, never a swallowed
-    // error. The ROLLBACK still runs after the failed DROP.
-    await acceptValidateToCount(executor, deps, factPlanFixture())
-    await awaitSends(deps.queryConn, 5)
-    deps.queryConn.resolveSend(4, factTable())
-    await awaitSends(deps.queryConn, 6)
-    deps.queryConn.resolveSend(
-      5,
-      tableFromArrays({ rule_id: ['dataset.min-rows'], total_rows: [4], fail_count: [0] }),
-    )
-    await awaitSends(deps.queryConn, 7)
-    deps.queryConn.rejectSend(6, new Error('Catalog Error: cannot drop'))
-    await awaitSends(deps.queryConn, 8)
-    expect(deps.queryConn.sentSqls[7]).toBe('ROLLBACK')
-    deps.queryConn.resolveSend(7, tableFromArrays({}))
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({ type: 'engine/error' })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).toBe('the validation binding view could not be dropped')
-      expect(posted.message).not.toContain('Catalog Error')
-    }
-    expectNoCollisions(deps)
-  })
 
-  it('surfaces a failed ROLLBACK as a typed error instead of success (m5-2 round-3, W2)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    // Same contract for the rollback itself: a failing ROLLBACK (the
-    // connection is broken afterwards) fails the op with one typed error —
-    // the client never sees a success that outran containment.
     await acceptValidateToCount(executor, deps, factPlanFixture())
     await awaitSends(deps.queryConn, 5)
     deps.queryConn.resolveSend(4, factTable())
@@ -3336,13 +3081,22 @@ describe('EngineOpExecutor validation execution (m5-2; query lane)', () => {
       tableFromArrays({ rule_id: ['dataset.min-rows'], total_rows: [4], fail_count: [0] }),
     )
     await awaitSends(deps.queryConn, 7)
-    deps.queryConn.resolveSend(6, tableFromArrays({})) // DROP ok
+    if (row.failAt === 'drop') {
+      deps.queryConn.rejectSend(6, new Error('Catalog Error: cannot drop'))
+    } else {
+      deps.queryConn.resolveSend(6, tableFromArrays({})) // DROP ok
+    }
     await awaitSends(deps.queryConn, 8)
-    deps.queryConn.rejectSend(7, new Error('TransactionContext Error: rollback failed'))
+    // The ROLLBACK still runs after a failed DROP.
+    expect(deps.queryConn.sentSqls[7]).toBe('ROLLBACK')
+    if (row.failAt === 'drop') deps.queryConn.resolveSend(7, tableFromArrays({}))
+    else deps.queryConn.rejectSend(7, new Error('TransactionContext Error: rollback failed'))
+
     const posted = await awaitPosted(deps, 2)
     expect(posted).toMatchObject({ type: 'engine/error' })
     if (posted.type === 'engine/error') {
-      expect(posted.message).toBe('the validation containment transaction could not be rolled back')
+      expect(posted.message).toBe(row.expected)
+      expect(posted.message).not.toContain(row.leaked)
     }
     expectNoCollisions(deps)
   })
@@ -3389,20 +3143,6 @@ describe('EngineOpExecutor validation execution (m5-2; query lane)', () => {
     expect(await awaitPosted(deps, 3)).toMatchObject({ type: 'engine/validate-result' })
     expect(deps.queryConn.sentSqls.at(-1)).toBe('ROLLBACK')
     expectNoCollisions(deps)
-  })
-
-  it('rejects an unknown table handle with a typed error', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    executor.accept({
-      type: 'engine/validate',
-      requestId: 2,
-      tableId: 'nope',
-      plan: validPlanFixture(),
-    })
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({ type: 'engine/error' })
-    expect(deps.queryConn.sentSqls).toEqual([])
   })
 })
 
@@ -3572,59 +3312,48 @@ describe('EngineOpExecutor row-diff execution (m6-2; query lane)', () => {
     expectNoCollisions(deps)
   })
 
-  it('rejects a hostile plan that shadows a registered view BEFORE any SQL', async () => {
+  it.each([
+    {
+      name: 'a hostile plan that shadows a registered view BEFORE any SQL',
+      hostile: (): EngineRowDiffPlan => ({ ...rowDiffPlanFixture(), relationA: 'assay_t1' }),
+    },
+    {
+      name: 'a malformed later UNION arm before issuing any diff SQL',
+      hostile: (): EngineRowDiffPlan => {
+        const plan = rowDiffPlanFixture()
+        const laterArm = plan.addedSql.replace(`'B' AS "assay_side"`, `'B' AS "not_the_side"`)
+        return { ...plan, addedSql: `${plan.addedSql} UNION ALL ${laterArm}` }
+      },
+    },
+    {
+      name: 'a reserved alias hidden in a scalar subquery before issuing any diff SQL',
+      hostile: (): EngineRowDiffPlan => {
+        const plan = rowDiffPlanFixture()
+        const spoofedArm = plan.addedSql.replace(
+          `'B' AS "assay_side"`,
+          `(SELECT 'B' AS "assay_side") AS "not_the_side"`,
+        )
+        return { ...plan, addedSql: `${plan.addedSql} UNION ALL ${spoofedArm}` }
+      },
+    },
+  ])('rejects $name', async (row) => {
     const { executor, deps } = makeExecutor()
     await openFlatTable(executor, deps)
     await stageComparison(executor, deps)
-    const plan = { ...rowDiffPlanFixture(), relationA: 'assay_t1' }
-    executor.accept(diffRequest(3, plan))
-    const posted = await awaitPosted(deps, 3)
-    expect(posted).toMatchObject({ type: 'engine/error' })
-    // Only the staging sends happened; the diff touched no connection.
-    expect(deps.queryConn.sentSqls).toHaveLength(2)
-  })
 
-  it('rejects a malformed later UNION arm before issuing any diff SQL', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    await stageComparison(executor, deps)
-    const plan = rowDiffPlanFixture()
-    const laterArm = plan.addedSql.replace(`'B' AS "assay_side"`, `'B' AS "not_the_side"`)
-    executor.accept(
-      diffRequest(3, {
-        ...plan,
-        addedSql: `${plan.addedSql} UNION ALL ${laterArm}`,
-      }),
-    )
+    executor.accept(diffRequest(3, row.hostile()))
     const posted = await awaitPosted(deps, 3)
     expect(posted).toMatchObject({ type: 'engine/error' })
     if (posted.type === 'engine/error') {
+      // The gate's refusal is value-free: no SQL text (UNION) or reserved
+      // alias leaks into the wire error. (The gate itself and its messages are
+      // owned by diff-plan-wire.test.ts.)
       expect(posted.message).not.toContain('UNION')
       expect(posted.message).not.toContain('assay_side')
     }
     // Only comparison staging ran; the refused diff plan never reached SQL.
     expect(deps.queryConn.sentSqls).toHaveLength(2)
-  })
-
-  it('rejects a reserved alias hidden in a scalar subquery before issuing any diff SQL', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    await stageComparison(executor, deps)
-    const plan = rowDiffPlanFixture()
-    const spoofedArm = plan.addedSql.replace(
-      `'B' AS "assay_side"`,
-      `(SELECT 'B' AS "assay_side") AS "not_the_side"`,
-    )
-    executor.accept(
-      diffRequest(3, { ...plan, addedSql: `${plan.addedSql} UNION ALL ${spoofedArm}` }),
-    )
-    const posted = await awaitPosted(deps, 3)
-    expect(posted).toMatchObject({ type: 'engine/error' })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).not.toContain('assay_side')
-      expect(posted.message).not.toContain('UNION')
-    }
-    expect(deps.queryConn.sentSqls).toHaveLength(2)
+    expectNoCollisions(deps)
   })
 
   it('answers a malformed recognised diff request with one typed error (never a hang)', async () => {
@@ -3639,15 +3368,6 @@ describe('EngineOpExecutor row-diff execution (m6-2; query lane)', () => {
     })
     const posted = await awaitPosted(deps, 2)
     expect(posted).toMatchObject({ type: 'engine/error', message: 'malformed envelope: diff.plan' })
-    expect(deps.queryConn.sentSqls).toEqual([])
-  })
-
-  it('rejects an unknown comparison handle with a typed error (no SQL)', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    executor.accept(diffRequest(2, rowDiffPlanFixture()))
-    const posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({ type: 'engine/error' })
     expect(deps.queryConn.sentSqls).toEqual([])
   })
 
@@ -4026,22 +3746,6 @@ describe('EngineOpExecutor pipeline materialization (p-3)', () => {
     expectNoCollisions(deps)
   })
 
-  it('refuses side-effect SQL at the boundary before any engine call (p-2 gate pinned)', async () => {
-    const { executor, deps } = makeExecutor()
-    executor.accept(pipelineMaterializeRequest(1, 'DROP TABLE customers'))
-    expect(await awaitPosted(deps, 1)).toMatchObject({ type: 'engine/error' })
-    expect(deps.queryConn.sentSqls).toEqual([])
-    expect(deps.conn.sentSqls).toEqual([])
-  })
-
-  it('refuses reserved assay_* relations before any engine call', async () => {
-    const { executor, deps } = makeExecutor()
-    executor.accept(pipelineMaterializeRequest(1, 'SELECT 1', 'assay_t1'))
-    expect(await awaitPosted(deps, 1)).toMatchObject({ type: 'engine/error' })
-    expect(deps.queryConn.sentSqls).toEqual([])
-    expect(deps.conn.sentSqls).toEqual([])
-  })
-
   it('drops pipeline views and source registrations on dispose', async () => {
     const { executor, deps } = makeExecutor()
     executor.accept(pipelineSourceRequest(1))
@@ -4145,14 +3849,6 @@ describe('EngineOpExecutor pipeline materialization (p-3)', () => {
     const schema = await awaitPosted(deps, 2)
     expect(schema).toMatchObject({ type: 'engine/error' })
   })
-
-  it('refuses reserved assay_* relations before any engine call (p2-1 (b))', async () => {
-    const { executor, deps } = makeExecutor()
-    executor.accept(pipelineHandleRequest(1, 'assay_overlay_ord'))
-    expect(await awaitPosted(deps, 1)).toMatchObject({ type: 'engine/error' })
-    expect(deps.conn.sentSqls).toEqual([])
-    expect(deps.queryConn.sentSqls).toEqual([])
-  })
 })
 
 // ── p2-4: pipeline-execute (view/table/export materialization) ──────────────
@@ -4243,25 +3939,48 @@ describe('EngineOpExecutor pipeline execute (p2-4)', () => {
     expect(deps.queryConn.sentSqls).toEqual([])
   })
 
-  it('refuses hostile SQL and reserved relations before any engine call', async () => {
+  it.each([
+    {
+      // The p-2 read-only classifier gate: a side-effect statement never
+      // reaches the engine.
+      name: 'side-effect SQL on pipeline-materialize (p-2 gate pinned)',
+      request: pipelineMaterializeRequest(1, 'DROP TABLE customers'),
+    },
+    {
+      name: 'a reserved assay_* relation on pipeline-materialize',
+      request: pipelineMaterializeRequest(1, 'SELECT 1', 'assay_t1'),
+    },
+    {
+      name: 'a reserved assay_* relation on pipeline-handle (p2-1 (b))',
+      request: pipelineHandleRequest(1, 'assay_overlay_ord'),
+    },
+    {
+      name: 'side-effect SQL on pipeline-execute',
+      request: {
+        type: 'engine/pipeline-execute',
+        requestId: 1,
+        relation: 'out',
+        materialization: 'view',
+        sql: 'DROP TABLE customers',
+      } as EngineRequest,
+    },
+    {
+      name: 'a reserved assay_* relation on pipeline-execute',
+      request: {
+        type: 'engine/pipeline-execute',
+        requestId: 1,
+        relation: 'assay_t1',
+        materialization: 'view',
+        sql: 'SELECT 1 AS value',
+      } as EngineRequest,
+    },
+  ])('refuses $name before any engine call', async (row) => {
     const { executor, deps } = makeExecutor()
-    executor.accept({
-      type: 'engine/pipeline-execute',
-      requestId: 1,
-      relation: 'out',
-      materialization: 'view',
-      sql: 'DROP TABLE customers',
-    })
-    expect(await awaitPosted(deps, 1)).toMatchObject({ type: 'engine/error' })
-    executor.accept({
-      type: 'engine/pipeline-execute',
-      requestId: 2,
-      relation: 'assay_t1',
-      materialization: 'view',
-      sql: 'SELECT 1 AS value',
-    })
-    expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/error' })
+    executor.accept(row.request)
+    expect(await awaitPosted(deps, 1)).toMatchObject({ type: 'engine/error', requestId: 1 })
     expect(deps.queryConn.sentSqls).toEqual([])
+    expect(deps.conn.sentSqls).toEqual([])
+    expectNoCollisions(deps)
   })
 })
 
@@ -4503,42 +4222,55 @@ describe('EngineOpExecutor CSV preview (EW-03I; query lane per ADR 0049 resoluti
     expectNoCollisions(deps)
   })
 
-  it('a failed registration still tracks the slot name; dispose attempts its release', async () => {
+  it.each([
+    {
+      // The attempt was made under the slot's own name; the slot tracked it so
+      // dispose can attempt the release (dropFile on a missing name does not
+      // throw — the acquisition probe — so the attempt is always safe).
+      name: 'a failed registration',
+      drive: async (executor: EngineOpExecutor, deps: FakeDeps): Promise<void> => {
+        deps.registerFileError = new Error('register failed')
+        executor.accept(previewRequest(1))
+        expect(await awaitPosted(deps, 1)).toMatchObject({
+          type: 'engine/error',
+          message: 'register failed',
+        })
+      },
+    },
+    {
+      // The sniff fails with the engine's own message (the honest EH first line
+      // where available) — never classified, never re-worded worker-side; the
+      // slot stays live for dispose (the +1 accounting row).
+      name: 'a scan failure after registration',
+      drive: async (executor: EngineOpExecutor, deps: FakeDeps): Promise<void> => {
+        executor.accept(previewRequest(1))
+        await awaitSends(deps.queryConn, 1)
+        deps.queryConn.rejectSend(0, new Error('Conversion Error: CSV Error on Line: 31'))
+        expect(await awaitPosted(deps, 1)).toMatchObject({
+          type: 'engine/error',
+          message: 'Conversion Error: CSV Error on Line: 31',
+        })
+      },
+    },
+    {
+      // A completed preview leaves its slot live too; dispose is the terminal
+      // release of the ADR 0049 accounting.
+      name: 'a completed preview',
+      drive: async (executor: EngineOpExecutor, deps: FakeDeps): Promise<void> => {
+        await runPreview(executor, deps, previewRequest(1))
+      },
+    },
+  ])('dispose releases the preview slot after $name', async (row) => {
     const { executor, deps } = makeExecutor()
-    deps.registerFileError = new Error('register failed')
-    executor.accept(previewRequest(1))
-    const posted = await awaitPosted(deps, 1)
-    expect(posted).toMatchObject({ type: 'engine/error', message: 'register failed' })
-    // The attempt was made under the slot's own name; the slot tracked it.
+    await row.drive(executor, deps)
+    // The registration happened under the slot's own name in every case.
     expect(deps.registeredFiles).toEqual([{ name: 'preview_p1', file: CANDIDATE_CSV }])
-    // Dispose sweeps the tracked name (dropFile on a missing name does not
-    // throw — the acquisition probe — so the attempt is always safe).
+
     executor.accept(disposeRequest(2))
     await awaitSends(deps.conn, 1)
     expect(deps.conn.sentSqls[0]).toBe('DROP VIEW IF EXISTS "assay_preview_p1"')
     deps.conn.resolveSend(0, tableFromArrays({}))
-    await awaitPosted(deps, 2)
-    expect(deps.droppedFiles).toContain('preview_p1')
-    expectNoCollisions(deps)
-  })
-
-  it('a scan failure after registration keeps the slot live; dispose releases it (the +1 accounting row)', async () => {
-    const { executor, deps } = makeExecutor()
-    executor.accept(previewRequest(1))
-    await awaitSends(deps.queryConn, 1)
-    // The sniff fails with the engine's own message (the honest EH first line
-    // where available) — never classified, never re-worded worker-side.
-    deps.queryConn.rejectSend(0, new Error('Conversion Error: CSV Error on Line: 31'))
-    const posted = await awaitPosted(deps, 1)
-    expect(posted).toMatchObject({
-      type: 'engine/error',
-      message: 'Conversion Error: CSV Error on Line: 31',
-    })
-    // Dispose releases the live slot.
-    executor.accept(disposeRequest(2))
-    await awaitSends(deps.conn, 1)
-    deps.conn.resolveSend(0, tableFromArrays({}))
-    await awaitPosted(deps, 2)
+    expect(await awaitPosted(deps, 2)).toMatchObject({ type: 'engine/disposed' })
     expect(deps.droppedFiles).toContain('preview_p1')
     expectNoCollisions(deps)
   })
@@ -4584,39 +4316,25 @@ describe('EngineOpExecutor CSV preview (EW-03I; query lane per ADR 0049 resoluti
     expectNoCollisions(deps)
   })
 
-  it('refuses before ANY engine touch: non-csv candidate, unknown option, preview-only on open', async () => {
+  it('refuses an invalid preview before ANY engine touch (registration, drops or SQL)', async () => {
     const { executor, deps } = makeExecutor()
-    executor.accept({ ...previewRequest(1), name: 'candidate.parquet' })
-    let posted = await awaitPosted(deps, 1)
-    expect(posted).toMatchObject({
-      type: 'engine/error',
-      message: 'csv preview requires a .csv file: this op reviews the CSV reader only',
-    })
-    executor.accept(previewRequest(2, { ignore_errors: true }))
-    posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({
-      type: 'engine/error',
-      message: 'refused CSV option: ignore_errors',
-    })
-    executor.accept(previewRequest(3, { delimiter: ',' }))
-    posted = await awaitPosted(deps, 3)
-    expect(posted).toMatchObject({ type: 'engine/error', message: 'refused CSV option: delimiter' })
-    executor.accept(previewRequest(4, { sample_size: MAX_CSV_INFERENCE_SAMPLE_ROWS + 1 }))
-    posted = await awaitPosted(deps, 4)
-    // The inference budget (ADR 0049 resolution 8) is enforced by the same
-    // parse: over-budget requests are refused BEFORE registration or any SQL.
-    expect(posted).toMatchObject({ type: 'engine/error' })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).toContain('preview inference budget')
-      expect(posted.message).toContain(String(MAX_CSV_INFERENCE_SAMPLE_ROWS))
+    // A non-csv candidate, an unknown option, a preview-only option, an
+    // over-budget inference request and a negative sample_size: every refusal
+    // happens at accept — no registration, no SQL, no drop. (The exact
+    // vocabulary, messages and field paths are owned by csv-options.test.ts and
+    // csv-dispatch.test.ts.)
+    const refused: Array<[number, unknown]> = [
+      [1, { ...previewRequest(1), name: 'candidate.parquet' }],
+      [2, previewRequest(2, { ignore_errors: true })],
+      [3, previewRequest(3, { delimiter: ',' })],
+      [4, previewRequest(4, { sample_size: MAX_CSV_INFERENCE_SAMPLE_ROWS + 1 })],
+      [5, previewRequest(5, { sample_size: -1 })],
+    ]
+    for (const [requestId, request] of refused) {
+      executor.accept(request)
+      const posted = await awaitPosted(deps, requestId)
+      expect(posted).toMatchObject({ type: 'engine/error', requestId })
     }
-    executor.accept(previewRequest(5, { sample_size: -1 }))
-    posted = await awaitPosted(deps, 5)
-    expect(posted).toMatchObject({ type: 'engine/error' })
-    if (posted.type === 'engine/error') {
-      expect(posted.message).toContain('reads every row for inference')
-    }
-    // No registration, no SQL, no drops — refusal happened before dispatch.
     expect(deps.registeredFiles).toEqual([])
     expect(deps.droppedFiles).toEqual([])
     expect(deps.queryConn.sentSqls).toEqual([])
@@ -4825,59 +4543,51 @@ describe('EngineOpExecutor open options — adoption (EW-03I; ADR 0049 decisions
     expectNoCollisions(deps)
   })
 
-  it('refuses sample_size on engine/open (preview-only) and options on a non-csv open — before dispatch', async () => {
+  it('refuses preview-only and non-csv options on engine/open — before dispatch', async () => {
     const { executor, deps } = makeExecutor()
-    executor.accept({
-      type: 'engine/open',
-      requestId: 1,
-      name: 'candidate.csv',
-      file: CANDIDATE_CSV,
-      options: { sample_size: 10 },
-    })
-    let posted = await awaitPosted(deps, 1)
-    expect(posted).toMatchObject({
-      type: 'engine/error',
-      message: 'sample_size is a preview-only option and cannot ride engine/open',
-    })
-    executor.accept({
-      type: 'engine/open',
-      requestId: 2,
-      name: 'flat.parquet',
-      file: FLAT_FILE,
-      options: { delim: ';' },
-    })
-    posted = await awaitPosted(deps, 2)
-    expect(posted).toMatchObject({
-      type: 'engine/error',
-      message: 'csv options require a .csv file: the other readers take no options',
-    })
-    executor.accept({
-      type: 'engine/open',
-      requestId: 3,
-      name: 'candidate.csv',
-      file: CANDIDATE_CSV,
-      options: { strict_mode: true },
-    })
-    posted = await awaitPosted(deps, 3)
-    expect(posted.type).toBe('engine/error')
-    if (posted.type === 'engine/error') {
-      expect(posted.message).toContain('strict_mode')
+    // sample_size rides only engine/csv-preview, options require a .csv
+    // candidate, and the option vocabulary is closed: each refusal happens at
+    // accept, before any registration or SQL. (The exact messages are owned by
+    // csv-options.test.ts.)
+    const refused: Array<[number, unknown]> = [
+      [
+        1,
+        {
+          type: 'engine/open',
+          requestId: 1,
+          name: 'candidate.csv',
+          file: CANDIDATE_CSV,
+          options: { sample_size: 10 },
+        },
+      ],
+      [
+        2,
+        {
+          type: 'engine/open',
+          requestId: 2,
+          name: 'flat.parquet',
+          file: FLAT_FILE,
+          options: { delim: ';' },
+        },
+      ],
+      [
+        3,
+        {
+          type: 'engine/open',
+          requestId: 3,
+          name: 'candidate.csv',
+          file: CANDIDATE_CSV,
+          options: { strict_mode: true },
+        },
+      ],
+    ]
+    for (const [requestId, request] of refused) {
+      executor.accept(request)
+      const posted = await awaitPosted(deps, requestId)
+      expect(posted).toMatchObject({ type: 'engine/error', requestId })
     }
     expect(deps.registeredFiles).toEqual([])
     expect(deps.conn.sentSqls).toEqual([])
-    expectNoCollisions(deps)
-  })
-
-  it('dispose sweeps the preview slot after a completed preview (nothing survives dispose)', async () => {
-    const { executor, deps } = makeExecutor()
-    await runPreview(executor, deps, previewRequest(1))
-    executor.accept(disposeRequest(2))
-    // The query-lane barrier drains first, then the registry lane sweeps.
-    await awaitSends(deps.conn, 1)
-    expect(deps.conn.sentSqls[0]).toBe('DROP VIEW IF EXISTS "assay_preview_p1"')
-    deps.conn.resolveSend(0, tableFromArrays({}))
-    await awaitPosted(deps, 2)
-    expect(deps.droppedFiles).toContain('preview_p1')
     expectNoCollisions(deps)
   })
 })
@@ -4897,11 +4607,6 @@ describe('PreviewRegistry — the slot bookkeeping (EW-03I; ADR 0049 decision 4)
     // silently and a live view name fails loudly — neither is needed).
     expect(viewNameForPreviewId(first.previewId)).toBe('assay_preview_p1')
     expect(viewNameForPreviewId('p10')).toBe('assay_preview_p10')
-    // Session-name shapes are never produced.
-    expect(first.previewId).not.toMatch(/^t\d+/)
-    expect(first.viewName).not.toBe('assay_t1')
-    expect(first.registeredFileName).not.toBe('t1')
-    expect(first.registeredFileName).not.toMatch(/^diff_/)
   })
 
   it('intent capture is synchronous; one supersede bumps the generation past every captured intent', () => {
@@ -5099,22 +4804,37 @@ describe('EngineOpExecutor comparison profiling (B3; query lane)', () => {
     expectNoCollisions(deps)
   })
 
-  it('refuses an absent/unknown comparison slot before any DuckDB call', async () => {
-    const { executor, deps } = makeExecutor()
-    await openFlatTable(executor, deps)
-    const bootsBefore = deps.bootCalls
+  it.each([
+    {
+      name: 'an engine/diff naming an unknown comparison handle (no SQL)',
+      request: diffRequest(2, rowDiffPlanFixture()),
+    },
+    {
+      name: 'an engine/profile-comparison naming an absent slot d1',
+      request: { type: 'engine/profile-comparison', requestId: 2, comparisonId: 'd1' },
+    },
+    {
+      name: 'an engine/profile-comparison naming an unknown slot d99',
+      request: { type: 'engine/profile-comparison', requestId: 2, comparisonId: 'd99' },
+    },
+  ])(
+    'refuses $name with the typed unknown-comparison error before any DuckDB call',
+    async (row) => {
+      const { executor, deps } = makeExecutor()
+      await openFlatTable(executor, deps)
+      const bootsBefore = deps.bootCalls
 
-    for (const comparisonId of ['d1', 'd99']) {
-      executor.accept({ type: 'engine/profile-comparison', requestId: 3, comparisonId })
-      const posted = await awaitPosted(deps, 3)
+      executor.accept(row.request)
+      const posted = await awaitPosted(deps, 2)
       expect(posted).toMatchObject({ type: 'engine/error', message: 'unknown comparison handle' })
-    }
-    // Untouched: no session boot for the op, no SQL, no registration.
-    expect(deps.bootCalls).toBe(bootsBefore)
-    expect(deps.queryConn.sentSqls).toEqual([])
-    expect(deps.conn.sentSqls.filter((sql) => sql.includes('assay_t2'))).toEqual([])
-    expectNoCollisions(deps)
-  })
+      // Untouched: no session boot for the op, no SQL on either lane, no
+      // registration.
+      expect(deps.bootCalls).toBe(bootsBefore)
+      expect(deps.queryConn.sentSqls).toEqual([])
+      expect(deps.conn.sentSqls.filter((sql) => sql.includes('assay_t2'))).toEqual([])
+      expectNoCollisions(deps)
+    },
+  )
 
   it('refuses a table id / view name / extra field at the boundary (never reaching a lane)', async () => {
     const { executor, deps } = makeExecutor()

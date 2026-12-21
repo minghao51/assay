@@ -12,8 +12,9 @@ import type { ArrowTableLike } from './grid/provider'
  * real composition root runs with only the picker/engine boundaries faked (the
  * `App.profile-filter` posture), so this proves the minimum shared wiring the
  * contract reserves: App owns the combined epoch, FilterBar reports its
- * transition, DataGrid renders it. The sort half of the combination is pinned
- * in `grid/DataGrid.busy.test.tsx` (it needs no App state of its own).
+ * transition, DataGrid renders it. The component's sort branch and precedence
+ * combiner are pinned in `grid/DataGrid.busy.test.tsx`; App-level sort-only
+ * busy is not observed here.
  *
  * Copy is pinned as literals, never imported from the component.
  */
@@ -183,10 +184,9 @@ describe('ug-19 — filter apply exposes the grid busy epoch through App', () =>
     })
     const status = screen.getByTestId('grid-busy-status')
     expect(status.getAttribute('role')).toBe('status')
+    // Value-free copy (ADR 0025): the exact literal below already excludes
+    // the column name and the predicate value.
     expect(status.textContent).toBe('Filtering…')
-    // Value-free copy: no column name and no predicate value (ADR 0025).
-    expect(status.textContent).not.toContain('country')
-    expect(status.textContent).not.toContain('ZZ')
 
     await act(async () => {
       gate.release()
@@ -335,7 +335,7 @@ describe('ug-19 — filter apply exposes the grid busy epoch through App', () =>
     })
     await flushAsync()
 
-    // Both epochs settled (the sort is serialized behind the filter): idle.
+    // The filtered apply has settled (the sort is serialized behind it): idle.
     await waitFor(() => {
       expect(viewport().getAttribute('aria-busy')).toBeNull()
     })

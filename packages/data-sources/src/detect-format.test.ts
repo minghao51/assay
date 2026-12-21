@@ -4,33 +4,27 @@ import { describe, expect, test } from 'vitest'
 import { detectFormatFromFileName } from './detect-format'
 
 describe('detectFormatFromFileName', () => {
-  test('maps every supported extension to its canonical format', () => {
-    const cases: Array<[string, string]> = [
-      ['data.parquet', 'parquet'],
-      ['events.jsonl', 'jsonl'],
-      ['config.json', 'json'],
-      ['customers.csv', 'csv'],
-      ['metrics.arrow', 'arrow'],
-      ['table.feather', 'feather'],
-    ]
-    for (const [name, expected] of cases) {
-      expect(detectFormatFromFileName(name), name).toBe(expected)
-    }
-  })
-
-  test('is case-insensitive and only looks at the last extension', () => {
-    expect(detectFormatFromFileName('DATA.PARQUET')).toBe('parquet')
-    expect(detectFormatFromFileName('My-Table.CsV')).toBe('csv')
-    expect(detectFormatFromFileName('2026.01.events.jsonl')).toBe('jsonl')
-    expect(detectFormatFromFileName('archive.bak.csv')).toBe('csv')
-  })
-
-  test('reports unknown for missing, empty, or unrecognized extensions', () => {
-    expect(detectFormatFromFileName('README')).toBe('unknown')
-    expect(detectFormatFromFileName('.gitignore')).toBe('unknown') // dot-file, not an extension
-    expect(detectFormatFromFileName('data.')).toBe('unknown') // trailing dot
-    expect(detectFormatFromFileName('blob.bin')).toBe('unknown')
-    // Compressed names are unknown until decompression exists as a feature.
-    expect(detectFormatFromFileName('data.parquet.gz')).toBe('unknown')
+  test.each([
+    // Every supported extension maps to its canonical format.
+    { name: 'data.parquet', expected: 'parquet' },
+    { name: 'events.jsonl', expected: 'jsonl' },
+    { name: 'config.json', expected: 'json' },
+    { name: 'customers.csv', expected: 'csv' },
+    { name: 'metrics.arrow', expected: 'arrow' },
+    { name: 'table.feather', expected: 'feather' },
+    // Case-insensitive, only the last extension.
+    { name: 'DATA.PARQUET', expected: 'parquet' },
+    { name: 'My-Table.CsV', expected: 'csv' },
+    { name: '2026.01.events.jsonl', expected: 'jsonl' },
+    { name: 'archive.bak.csv', expected: 'csv' },
+    // Unknown for missing, empty, or unrecognized extensions.
+    { name: 'README', expected: 'unknown' },
+    { name: '.gitignore', expected: 'unknown' },
+    { name: '.csv', expected: 'unknown' },
+    { name: 'data.', expected: 'unknown' },
+    { name: 'blob.bin', expected: 'unknown' },
+    { name: 'data.parquet.gz', expected: 'unknown' },
+  ] as const)('detects format for $name', ({ name, expected }) => {
+    expect(detectFormatFromFileName(name)).toBe(expected)
   })
 })

@@ -3,22 +3,20 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EngineTableHandle, EngineValidationPlan } from '@assay/engine-duckdb'
-import { App, rowJumpAnnouncementText } from './App'
+import { App } from './App'
 import { fileVersionAnchor } from './edit/overlay-base'
 import type { ArrowTableLike } from './grid/provider'
 
 /**
  * ug-12 (UG-26) — the "Show row" jump is announced and lands focus.
  *
- * Pins:
- * 1. `rowJumpAnnouncementText` is byte-exact for a supplied display key and
- *    `null` without one (nothing to announce).
- * 2. Through the REAL App composition root (faked picker/engine boundaries
+ * Pins the rendered App-level claim:
+ * 1. Through the REAL App composition root (faked picker/engine boundaries
  *    only): validation's sample "Show row" writes exactly
  *    `Showing base #2 in the grid and record inspector` into the existing
- *    single polite live region (`edit-live-region`), opens the record
- *    inspector on that row, and leaves DOM focus plus the roving tab stop
- *    (`tabindex="0"`) on the target grid row — not on the panel button.
+ *    single polite live region (`edit-live-region`) and opens the record
+ *    inspector on that row. The focus/roving-tab-stop legs and the jump
+ *    announcement e2e journey live in `tests/e2e/validation-panel.spec.ts`.
  *
  * The display key is the domain grammar (`base #2` / `insert #3`), never a raw
  * row index, the export form or a cell value (ADR 0025).
@@ -144,20 +142,6 @@ afterEach(() => {
   cleanup()
 })
 
-describe('ug-12 — jump announcement copy', () => {
-  it('states the display key byte-exactly and announces nothing without one', () => {
-    expect(rowJumpAnnouncementText('base #12')).toBe(
-      'Showing base #12 in the grid and record inspector',
-    )
-    expect(rowJumpAnnouncementText('insert #3')).toBe(
-      'Showing insert #3 in the grid and record inspector',
-    )
-    // A jump with no caller-supplied label is not announced.
-    expect(rowJumpAnnouncementText(undefined)).toBeNull()
-    expect(rowJumpAnnouncementText()).toBeNull()
-  })
-})
-
 /** Open the faked dataset through the real open flow. */
 async function open(): Promise<void> {
   render(<App />)
@@ -209,21 +193,13 @@ describe('ug-12 — validation "Show row" announces and focuses the target row (
     await loadContract()
     await validate()
 
-    // The sample list is populated from the fake verdict; its key is the
-    // domain display grammar.
-    const sample = await screen.findByTestId('validation-sample')
-    expect(sample.querySelector('[data-testid="validation-sample-key"]')?.textContent).toBe(
-      'base #2',
-    )
+    // The sample list is populated from the fake verdict; its jump button is
+    // the App-level entry point under test.
+    await screen.findByTestId('validation-sample')
 
     const live = screen.getByTestId('edit-live-region')
-    expect(live.getAttribute('aria-live')).toBe('polite')
-    // Before the jump: the single region is empty (no prior announcement).
-    expect(live.textContent).toBe('')
 
     const jump = screen.getByTestId('validation-sample-jump')
-    jump.focus()
-    expect(document.activeElement).toBe(jump)
 
     await act(async () => {
       fireEvent.click(jump)
@@ -235,18 +211,6 @@ describe('ug-12 — validation "Show row" announces and focuses the target row (
       expect(live.textContent).toBe('Showing base #2 in the grid and record inspector')
     })
     expect(live.textContent).not.toContain('US')
-
-    // Roving focus lands on the target row (not the button, not <body>) and
-    // that row owns the grid's single tab stop.
-    const target = document.querySelector<HTMLElement>(
-      '[data-testid="grid-row"][data-row-index="2"]',
-    )
-    if (target === null) throw new Error('the target grid row is not rendered')
-    await waitFor(() => {
-      expect(document.activeElement).toBe(target)
-    })
-    expect(target.getAttribute('tabindex')).toBe('0')
-    expect(document.querySelectorAll('[data-testid="grid-row"][tabindex="0"]')).toHaveLength(1)
 
     // The record inspector opened on the same row. ug-11: the dock displays
     // the 1-based row number (effective index 2 → "row 3"), matching the

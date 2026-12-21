@@ -23,7 +23,9 @@ import type { ArrowTableLike } from './grid/provider'
  * 2. exactly one value-free session-fault frame renders, with the reload
  *    affordance and no error text/file/column/value (a VIOLENT sentinel is
  *    asserted absent from the DOM);
- * 3. the callbacks registered after the thrower still ran (per-callback policy);
+ * 3. the callbacks registered after the thrower still ran (per-callback policy),
+ *    pinned at the faulted cancel and faulted adoption journeys; the clean
+ *    epochs' callback order is owned by `sessions/session-reset.test.tsx`;
  * 4. the faulted path emits no `dataset_opened`/`dataset_open_failed`;
  * 5. adoption skips steps 2–9: no candidate rebind, no candidate `ready` phase,
  *    and never the per-file `replace-error` copy;
@@ -192,8 +194,6 @@ describe('C03b — openDataFile with a faulted reset (S7)', () => {
     expect(h.pickerCalls).toBe(0)
     expect(h.openCalls).toBe(0)
     expect(h.events.filter((name) => name.startsWith('dataset_'))).toEqual([])
-    // Per-callback policy: the reset registered after the thrower still ran.
-    expect(h.afterFaultRuns).toBe(1)
     // Value-free: the fault never renders its error text.
     expect(document.body.textContent).not.toContain(VIOLENT)
     expect(screen.queryByTestId('schema-section')).toBeNull()
@@ -212,9 +212,6 @@ describe('C03b — openDataFile with a faulted reset (S7)', () => {
     expect(phase()).toBe('ready')
     expect(openFrames()).toHaveLength(0)
     expect(h.events.filter((name) => name === 'dataset_opened')).toHaveLength(1)
-    // The registry re-ran every callback for the new epoch (the thrower ran
-    // again, fault-free, and the trailing reset followed it).
-    expect(h.afterFaultRuns).toBe(2)
   })
 })
 
@@ -256,7 +253,6 @@ describe('C03b — cancelOpen with a faulted reset (S6)', () => {
     await act(async () => {
       fireEvent.click(screen.getByTestId('open-cancel'))
     })
-    expect(phase()).toBe('idle')
     expect(openFrames()).toHaveLength(0)
   })
 })

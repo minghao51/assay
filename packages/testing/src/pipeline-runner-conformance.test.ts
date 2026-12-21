@@ -13,6 +13,7 @@ import type {
   PipelineRunnerConformanceOutcome,
   PipelineRunnerConformanceRunner,
   PipelineRunnerConformanceRunOptions,
+  PipelineRunnerConformanceScenarioName,
   PipelineRunnerConformanceSource,
   PipelineRunnerConformanceSubject,
   PipelineRunnerConformanceTableHandle,
@@ -451,6 +452,288 @@ function compliantSubject(): PipelineRunnerConformanceSubject {
   }
 }
 
+function mutateRunner(
+  runner: PipelineRunnerConformanceRunner,
+  overrides: Partial<PipelineRunnerConformanceRunner>,
+): PipelineRunnerConformanceRunner {
+  return {
+    runPipeline:
+      overrides.runPipeline ??
+      ((pipeline: PipelineV1, options: PipelineRunnerConformanceRunOptions) =>
+        runner.runPipeline(pipeline, options)),
+    readColumn:
+      overrides.readColumn ??
+      ((relation: string, column: string) => runner.readColumn(relation, column)),
+    registerRelation:
+      overrides.registerRelation ?? ((relation: string) => runner.registerRelation(relation)),
+    schema:
+      overrides.schema ?? ((handle: PipelineRunnerConformanceTableHandle) => runner.schema(handle)),
+    rowCount:
+      overrides.rowCount ??
+      ((handle: PipelineRunnerConformanceTableHandle) => runner.rowCount(handle)),
+    relationKind: overrides.relationKind ?? ((relation: string) => runner.relationKind(relation)),
+  }
+}
+
+interface RunnerMutationCase {
+  readonly name: string
+  readonly scenario: PipelineRunnerConformanceScenarioName
+  readonly detail: string
+  readonly mutate: (runner: PipelineRunnerConformanceRunner) => PipelineRunnerConformanceRunner
+}
+
+const PIPELINE_MUTATION_CASES: readonly RunnerMutationCase[] = [
+  {
+    name: 'pipeline-success: detects a runner that materializes duplicate node results',
+    scenario: 'pipeline-success',
+    detail: 'the happy pipeline must materialize three nodes',
+    mutate: (runner) => {
+      let call = 0
+      return mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          call += 1
+          const outcome = await runner.runPipeline(pipeline, options)
+          // Append a duplicate node result on the first run: the success
+          // scenario must notice the non-idempotent re-materialization.
+          if (outcome.status === 'completed' && call === 1) {
+            return { status: 'completed', nodes: [...outcome.nodes, ...outcome.nodes] }
+          }
+          return outcome
+        },
+      })
+    },
+  },
+  {
+    name: 'pipeline-success: detects a re-run that appends instead of recreating relations',
+    scenario: 'pipeline-success',
+    detail: 're-run row counts (idempotent)',
+    mutate: (runner) => {
+      let call = 0
+      return mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          call += 1
+          const outcome = await runner.runPipeline(pipeline, options)
+          if (outcome.status === 'completed' && call === 2) {
+            return {
+              status: 'completed',
+              nodes: outcome.nodes.map((node) => ({ ...node, rowCount: node.rowCount + 1 })),
+            }
+          }
+          return outcome
+        },
+      })
+    },
+  },
+  {
+    name: 'pipeline-mid-dag-failure: detects a runner that swallows a typed node failure',
+    scenario: 'pipeline-mid-dag-failure',
+    detail: 'the broken pipeline must fail',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          try {
+            return await runner.runPipeline(pipeline, options)
+          } catch (error) {
+            if (pipeline.pipeline === 'conformance-broken') {
+              return { status: 'completed', nodes: [] }
+            }
+            throw error
+          }
+        },
+      }),
+  },
+  {
+    name: 'pipeline-cancel: detects a runner that reports completed after guard invalidation',
+    scenario: 'pipeline-cancel',
+    detail: 'an invalidated guard must yield a canceled outcome',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          const outcome = await runner.runPipeline(pipeline, options)
+          if (outcome.status === 'canceled') {
+            return { status: 'completed', nodes: outcome.nodes }
+          }
+          return outcome
+        },
+      }),
+  },
+  {
+    name: 'pipeline-unknown-node-refusal: detects a runner that accepts an unknown source node',
+    scenario: 'pipeline-unknown-node-refusal',
+    detail: 'an unknown source node must be refused',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          try {
+            return await runner.runPipeline(pipeline, options)
+          } catch (error) {
+            if (options.sources?.some((binding) => binding.nodeId === 'ghost')) {
+              return { status: 'completed', nodes: [] }
+            }
+            throw error
+          }
+        },
+      }),
+  },
+  {
+    name: 'pipeline-hostile-sql-refusal: detects a runner that executes hostile SQL',
+    scenario: 'pipeline-hostile-sql-refusal',
+    detail: 'hostile SQL must be refused',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          try {
+            return await runner.runPipeline(pipeline, options)
+          } catch (error) {
+            if (pipeline.pipeline === 'conformance-hostile') {
+              return { status: 'completed', nodes: [] }
+            }
+            throw error
+          }
+        },
+      }),
+  },
+  {
+    name: 'pipeline-relation-handle: detects a handle rowCount that disagrees with the relation',
+    scenario: 'pipeline-relation-handle',
+    detail: 'the handle row count',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        rowCount: async (handle) => (await runner.rowCount(handle)) + 1,
+      }),
+  },
+  {
+    name: 'pipeline-validate-pass: detects a passing gate reported as invalid',
+    scenario: 'pipeline-validate-pass',
+    detail: 'the validate verdict',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          const outcome = await runner.runPipeline(pipeline, options)
+          if (pipeline.pipeline === 'conformance-gate' && outcome.status === 'completed') {
+            return {
+              ...outcome,
+              nodes: outcome.nodes.map((node) =>
+                node.nodeId === 'gate' && node.gate !== undefined
+                  ? { ...node, gate: { ...node.gate, valid: false } }
+                  : node,
+              ),
+            }
+          }
+          return outcome
+        },
+      }),
+  },
+  {
+    name: 'pipeline-validate-gated: detects a gated outcome that misnames the stop gate',
+    scenario: 'pipeline-validate-gated',
+    detail: 'the gate the run stopped at',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          const outcome = await runner.runPipeline(pipeline, options)
+          if (pipeline.pipeline === 'conformance-terminal-gate' && outcome.status === 'gated') {
+            return { ...outcome, gatedAt: 'out' }
+          }
+          return outcome
+        },
+      }),
+  },
+  {
+    name: 'pipeline-publish-gate: detects a blocked publish under the wrong gate class',
+    scenario: 'pipeline-publish-gate',
+    detail: 'the gate class',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          const outcome = await runner.runPipeline(pipeline, options)
+          if (pipeline.pipeline === 'conformance-gate' && outcome.status === 'gated') {
+            return { ...outcome, gate: 'publish-allowed' }
+          }
+          return outcome
+        },
+      }),
+  },
+  {
+    name: 'pipeline-diff-node: detects an inflated added count',
+    scenario: 'pipeline-diff-node',
+    detail: 'the added count',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          const outcome = await runner.runPipeline(pipeline, options)
+          if (pipeline.pipeline === 'conformance-diff' && outcome.status === 'completed') {
+            return {
+              ...outcome,
+              nodes: outcome.nodes.map((node) =>
+                node.gate?.class === 'diff'
+                  ? { ...node, gate: { ...node.gate, added: (node.gate.added ?? 0) + 1 } }
+                  : node,
+              ),
+            }
+          }
+          return outcome
+        },
+      }),
+  },
+  {
+    name: 'pipeline-table-materialization: detects a table reported as a view',
+    scenario: 'pipeline-table-materialization',
+    detail: 'the materialized relation kind',
+    mutate: (runner) => mutateRunner(runner, { relationKind: async () => 'view' }),
+  },
+  {
+    name: 'pipeline-export-materialization: detects an export that leaves a relation behind',
+    scenario: 'pipeline-export-materialization',
+    detail: 'no exported relation',
+    mutate: (runner) => mutateRunner(runner, { relationKind: async () => 'view' }),
+  },
+  {
+    name: 'pipeline-mode-refusals: detects a refusal with the wrong reason discriminant',
+    scenario: 'pipeline-mode-refusals',
+    detail: 'the publish refusal reason',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          try {
+            return await runner.runPipeline(pipeline, options)
+          } catch (error) {
+            if (error instanceof FakeRefusal) throw new FakeRefusal('wrong-refusal-reason')
+            throw error
+          }
+        },
+      }),
+  },
+  {
+    name: 'pipeline-publish-two-gates: detects a blocked-gate list naming a passing gate',
+    scenario: 'pipeline-publish-two-gates',
+    detail: 'the blocked gate list',
+    mutate: (runner) =>
+      mutateRunner(runner, {
+        runPipeline: async (pipeline, options) => {
+          const outcome = await runner.runPipeline(pipeline, options)
+          if (pipeline.pipeline === 'conformance-two-gate' && outcome.status === 'gated') {
+            return {
+              ...outcome,
+              nodes: outcome.nodes.map((node) =>
+                node.nodeId === 'out' && node.gate !== undefined
+                  ? { ...node, gate: { ...node.gate, blockedGates: ['gateA', 'gateB'] } }
+                  : node,
+              ),
+            }
+          }
+          return outcome
+        },
+      }),
+  },
+  {
+    name: 'pipeline-mode-change: detects a table-to-view switch that never changes the kind',
+    scenario: 'pipeline-mode-change',
+    detail: 'the first materialization kind',
+    mutate: (runner) => mutateRunner(runner, { relationKind: async () => 'view' }),
+  },
+]
+
 describe('pipeline-runner conformance suite (fake compliant subject)', () => {
   it('runs every exported scenario against a compliant in-memory runner', async () => {
     const report = await runPipelineRunnerConformanceScenarios(compliantSubject())
@@ -463,33 +746,15 @@ describe('pipeline-runner conformance suite (fake compliant subject)', () => {
     expect(report.allPassed).toBe(true)
   })
 
-  it('fails a scenario when the runner violates the contract (mutation check)', async () => {
+  it.each(PIPELINE_MUTATION_CASES)('$name', async ({ mutate, scenario, detail }) => {
     const subject = compliantSubject()
     const mutated: PipelineRunnerConformanceSubject = {
       ...subject,
-      createRunner: () => {
-        const runner = new FakeRunner()
-        let call = 0
-        return {
-          runPipeline: async (pipeline, options) => {
-            call += 1
-            const outcome = await runner.runPipeline(pipeline, options)
-            // Append a duplicate node result on the first run: the success
-            // scenario must notice the non-idempotent re-materialization.
-            if (outcome.status === 'completed' && call === 1) {
-              return { status: 'completed', nodes: [...outcome.nodes, ...outcome.nodes] }
-            }
-            return outcome
-          },
-          readColumn: (relation, column) => runner.readColumn(relation, column),
-          registerRelation: (relation) => runner.registerRelation(relation),
-          schema: (handle) => runner.schema(handle),
-          rowCount: (handle) => runner.rowCount(handle),
-          relationKind: (relation) => runner.relationKind(relation),
-        }
-      },
+      createRunner: () => mutate(subject.createRunner()),
     }
-    const report = await runPipelineRunnerConformanceScenarios(mutated, ['pipeline-success'])
+    const report = await runPipelineRunnerConformanceScenarios(mutated, [scenario])
+    expect(report.results[0]?.name).toBe(scenario)
     expect(report.results[0]?.passed).toBe(false)
+    expect(report.results[0]?.detail).toContain(detail)
   })
 })

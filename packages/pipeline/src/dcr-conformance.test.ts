@@ -3,12 +3,9 @@
 /**
  * p3-5 conformance sweep over the committed DCR corpus (`fixtures/dcr/`):
  *
- * - **Round-trip sweep**: every committed fixture on disk is parsed and
- *   re-serialized; canonical fixtures must be byte-identical, the deliberate
- *   non-canonical rendering must canonicalize to its target, and the
- *   manifest's parse/refuse classification must match what the parser
- *   actually does (disk-driven, so a fixture missing from the manifest is
- *   caught here independently of the manifest pins).
+ * - **Corpus inclusion sweep**: the CLI-minted golden is swept end-to-end
+ *   byte-identically (the two-directional manifest checksum and per-fixture
+ *   round-trip pins live in `dcr-fixtures.test.ts`).
  * - **Corrupt-variant sweep**: deterministic corruption classes (truncation,
  *   slice deletion, garbage injection, scalar quoting, key mangling, quote
  *   stripping, stamp duplication) applied to every parsing fixture — the
@@ -60,6 +57,8 @@ interface Manifest {
 }
 const manifest = JSON.parse(readFileSync(join(FIXTURE_DIR, 'manifest.json'), 'utf8')) as Manifest
 const manifestByName = new Map(manifest.files.map((entry) => [entry.name, entry]))
+
+type RefusedParse = Extract<ReturnType<typeof parseDcr>, { ok: false }>
 
 /** Every committed fixture, walked from disk — not from the manifest. */
 function corpusFiles(): readonly string[] {
@@ -135,45 +134,7 @@ function expectTotalAndLocated(text: string, label: string): void {
   expect(serializeDcr(reparsed.ok ? reparsed.artifact : result.artifact), label).toBe(once)
 }
 
-describe('p3-5 round-trip sweep: every committed fixture parses and re-serializes byte-identically', () => {
-  it('sweeps every fixture on disk, cross-classified against the manifest', () => {
-    const files = corpusFiles()
-    expect(files.length).toBeGreaterThan(0)
-    for (const name of files) {
-      // Independent manifest-completeness check: the sweep must never
-      // silently cover an unlisted fixture (the manifest pins assert the
-      // reverse direction — no listed name without a file).
-      const entry = manifestByName.get(name)
-      expect(entry, `${name} is listed in manifest.json`).toBeDefined()
-
-      const text = corpusText(name)
-      const parsed = parseDcr(text)
-      if (entry?.expect === 'refuses') {
-        expect(parsed.ok, name).toBe(false)
-        if (!parsed.ok) {
-          expect(
-            parsed.errors.map((error) => error.code),
-            name,
-          ).toEqual([entry.errorCode])
-        }
-        continue
-      }
-      expect(parsed.ok, name).toBe(true)
-      if (!parsed.ok) continue
-
-      const canonical = serializeDcr(parsed.artifact)
-      if (entry?.canonical) expect(text, `${name} is canonical bytes`).toBe(canonical)
-      const reparsed = parseDcr(canonical)
-      expect(reparsed, name).toEqual({ ok: true, artifact: parsed.artifact })
-      expect(serializeDcr(reparsed.ok ? reparsed.artifact : parsed.artifact), name).toBe(canonical)
-      if (entry?.canonicalizesTo !== undefined) {
-        expect(canonical, `${name} canonicalizes to ${entry.canonicalizesTo}`).toBe(
-          corpusText(entry.canonicalizesTo),
-        )
-      }
-    }
-  })
-
+describe('p3-5 corpus inclusion sweep: the CLI golden is swept end-to-end', () => {
   it('the corpus includes the artifact set, with the CLI golden swept end-to-end', () => {
     const files = corpusFiles()
     // The sweep is only honest if it really covers the committed artifacts —
@@ -259,14 +220,14 @@ describe('p3-5 corrupt-variant sweep: located errors, never throws', () => {
     return variants
   }
 
-  for (const name of PARSING) {
-    it(`${name}: every corruption variant is total and located`, () => {
+  it('every corruption variant of every parsing fixture is total and located', () => {
+    for (const name of PARSING) {
       const text = corpusText(name)
       for (const variant of corruptVariants(text)) {
         expectTotalAndLocated(variant.text, `${name}/${variant.label}`)
       }
-    })
-  }
+    }
+  })
 })
 
 describe('p3-5 additive-only guard (D17-Q12): unknown keys are refused, version-stamped', () => {
@@ -307,33 +268,32 @@ describe('p3-5 additive-only guard (D17-Q12): unknown keys are refused, version-
     ['privacyFindings:', '  ', 'privacyFindings'],
   ]
 
-  for (const [anchor, indent, path] of POSITIONS) {
-    it(`an unknown key inside ${path} is refused with the v1 stamp`, () => {
-      const parsed = parseDcr(insertUnknownKey(anchor, indent))
-      expect(parsed.ok, path).toBe(false)
-      if (parsed.ok) return
-      expect(
-        parsed.errors.map((error) => error.code),
-        path,
-      ).toEqual(['unknown-key'])
-      expect(parsed.errors[0]?.path, path).toBe(path)
-      expect(parsed.errors[0]?.message, path).toContain('DCR artifact v1')
-      expect(parsed.errors[0]?.message, path).toContain('additive-only')
-    })
-  }
+  // The root probe and the lookalike probe join the section table so every
+  // unknown-key refusal shares the same shape (and failure identifies the row).
+  const UNKNOWN_KEY_ROWS: readonly (readonly [string, () => string, string])[] = [
+    ...POSITIONS.map(
+      ([anchor, indent, path]) =>
+        [`an unknown key inside ${path}`, () => insertUnknownKey(anchor, indent), path] as const,
+    ),
+    ['an unknown key at the document root', () => `${GATED}\nzzzProbe: 1`, 'document'],
+    [
+      'a lookalike misspelling of a known key',
+      () => GATED.replace('  rowDiff:', '  rowDiffx:'),
+      'deltas',
+    ],
+  ]
 
-  it('an unknown key at the document root is refused with the v1 stamp', () => {
-    const parsed = parseDcr(`${GATED}\nzzzProbe: 1`)
-    expect(parsed.ok).toBe(false)
+  it.each(UNKNOWN_KEY_ROWS)('%s is refused with the v1 stamp', (_label, build, expectedPath) => {
+    const parsed = parseDcr(build())
+    expect(parsed.ok, expectedPath).toBe(false)
     if (parsed.ok) return
-    expect(parsed.errors.map((error) => error.code)).toEqual(['unknown-key'])
-    expect(parsed.errors[0]?.message).toContain('DCR artifact v1')
-  })
-
-  it('a lookalike misspelling of a known key is still an unknown key', () => {
-    const parsed = parseDcr(GATED.replace('  rowDiff:', '  rowDiffx:'))
-    expect(parsed.ok).toBe(false)
-    if (!parsed.ok) expect(parsed.errors[0]?.code).toBe('unknown-key')
+    expect(
+      parsed.errors.map((error) => error.code),
+      expectedPath,
+    ).toEqual(['unknown-key'])
+    expect(parsed.errors[0]?.path, expectedPath).toBe(expectedPath)
+    expect(parsed.errors[0]?.message, expectedPath).toContain('DCR artifact v1')
+    expect(parsed.errors[0]?.message, expectedPath).toContain('additive-only')
   })
 })
 
@@ -345,35 +305,7 @@ describe('p3-5 enum closure (D19-OQ-1): closed vocabularies accept exactly their
     return (match?.[1] ?? '').split(', ')
   }
 
-  describe('schemaDrift kinds', () => {
-    for (const kind of DCR_SCHEMA_DRIFT_KINDS) {
-      it(`accepts the exported member "${kind}"`, () => {
-        const parsed = parseDcr(
-          artifactDoc(`  schemaDrift:
-    - kind: ${kind}
-      column: alpha`),
-        )
-        expect(parsed.ok, `member ${kind} parses`).toBe(true)
-      })
-    }
-
-    it('refuses a non-member and reports exactly the exported vocabulary', () => {
-      const parsed = parseDcr(
-        artifactDoc(`  schemaDrift:
-    - kind: x-${DCR_SCHEMA_DRIFT_KINDS[0]}
-      column: alpha`),
-      )
-      expect(parsed.ok).toBe(false)
-      if (parsed.ok) return
-      expect(parsed.errors.map((error) => error.code)).toEqual(['out-of-range'])
-      expect(reportedAllowlist(parsed.errors[0]?.message ?? '')).toEqual([
-        ...DCR_SCHEMA_DRIFT_KINDS,
-      ])
-    })
-  })
-
-  describe('rowDiff aspects', () => {
-    const ROW_DIFF = (aspects: readonly string[]): string => `  rowDiff:
+  const ROW_DIFF = (aspects: readonly string[]): string => `  rowDiff:
     keys: [ k ]
     sampleLimit: 5
     rowCountA: 1
@@ -381,45 +313,75 @@ describe('p3-5 enum closure (D19-OQ-1): closed vocabularies accept exactly their
     aspects:
 ${aspects.map((aspect) => `      - aspect: ${aspect}\n        count: 0\n        samples: []`).join('\n')}`
 
-    it('accepts every exported member — exactly one block per aspect, each once', () => {
-      // The exactly-three-spelled grammar (one block per aspect) parses when
-      // every member is the exported vocabulary — in canonical order…
-      expect(parseDcr(artifactDoc(ROW_DIFF([...DCR_ROW_DIFF_ASPECTS]))).ok).toBe(true)
-      // …and rotated (the walk normalizes into canonical order).
-      expect(parseDcr(artifactDoc(ROW_DIFF([...DCR_ROW_DIFF_ASPECTS].reverse()))).ok).toBe(true)
-    })
-
-    it('refuses a non-member and reports exactly the exported vocabulary', () => {
-      const [first, second, third] = DCR_ROW_DIFF_ASPECTS
+  it('accepts every exported schemaDrift kind', () => {
+    for (const kind of DCR_SCHEMA_DRIFT_KINDS) {
       const parsed = parseDcr(
-        artifactDoc(ROW_DIFF([`x-${first ?? 'added'}`, second ?? 'removed', third ?? 'changed'])),
+        artifactDoc(`  schemaDrift:
+    - kind: ${kind}
+      column: alpha`),
       )
-      expect(parsed.ok).toBe(false)
-      if (parsed.ok) return
-      expect(parsed.errors.map((error) => error.code)).toEqual(['out-of-range'])
-      expect(reportedAllowlist(parsed.errors[0]?.message ?? '')).toEqual([...DCR_ROW_DIFF_ASPECTS])
-    })
+      expect(parsed.ok, `member ${kind} parses`).toBe(true)
+    }
   })
 
-  it('profile column kinds (kindA/kindB): a non-member is refused and reports exactly the exported vocabulary', () => {
-    const parsed = parseDcr(
+  it('accepts every exported member — exactly one block per aspect, each once', () => {
+    // The exactly-three-spelled grammar (one block per aspect) parses when
+    // every member is the exported vocabulary — in canonical order…
+    expect(parseDcr(artifactDoc(ROW_DIFF([...DCR_ROW_DIFF_ASPECTS]))).ok).toBe(true)
+    // …and rotated (the walk normalizes into canonical order).
+    expect(parseDcr(artifactDoc(ROW_DIFF([...DCR_ROW_DIFF_ASPECTS].reverse()))).ok).toBe(true)
+  })
+
+  // One row per closed vocabulary: a non-member is refused and the allowlist
+  // it reports equals the exported grammar constant (privacyFindings status
+  // has no allowlist message, so its row asserts the code only).
+  const ENUM_REFUSAL_ROWS: readonly (readonly [
+    string,
+    string,
+    ((parsed: RefusedParse) => void) | null,
+  ])[] = [
+    [
+      'schemaDrift kinds',
+      artifactDoc(`  schemaDrift:
+    - kind: x-${DCR_SCHEMA_DRIFT_KINDS[0]}
+      column: alpha`),
+      (parsed) => {
+        expect(reportedAllowlist(parsed.errors[0]?.message ?? '')).toEqual([
+          ...DCR_SCHEMA_DRIFT_KINDS,
+        ])
+      },
+    ],
+    [
+      'rowDiff aspects',
+      artifactDoc(
+        ROW_DIFF([
+          `x-${DCR_ROW_DIFF_ASPECTS[0] ?? 'added'}`,
+          DCR_ROW_DIFF_ASPECTS[1] ?? 'removed',
+          DCR_ROW_DIFF_ASPECTS[2] ?? 'changed',
+        ]),
+      ),
+      (parsed) => {
+        expect(reportedAllowlist(parsed.errors[0]?.message ?? '')).toEqual([
+          ...DCR_ROW_DIFF_ASPECTS,
+        ])
+      },
+    ],
+    [
+      'profile column kinds (kindA/kindB)',
       artifactDoc(`  columnDeltas:
     - column: alpha
       typeA: VARCHAR
       typeB: VARCHAR
       kindA: x-${DCR_PROFILE_COLUMN_KINDS[0]}
       kindB: ${DCR_PROFILE_COLUMN_KINDS[0]}`),
-    )
-    expect(parsed.ok).toBe(false)
-    if (parsed.ok) return
-    expect(parsed.errors.map((error) => error.code)).toEqual(['out-of-range'])
-    expect(reportedAllowlist(parsed.errors[0]?.message ?? '')).toEqual([
-      ...DCR_PROFILE_COLUMN_KINDS,
-    ])
-  })
-
-  it('type families (familyA): a non-member is refused and reports exactly the exported vocabulary', () => {
-    const parsed = parseDcr(
+      (parsed) => {
+        expect(reportedAllowlist(parsed.errors[0]?.message ?? '')).toEqual([
+          ...DCR_PROFILE_COLUMN_KINDS,
+        ])
+      },
+    ],
+    [
+      'type families (familyA)',
       artifactDoc(`  schemaDrift:
     - kind: type-changed-cross-family
       column: alpha
@@ -427,15 +389,13 @@ ${aspects.map((aspect) => `      - aspect: ${aspect}\n        count: 0\n        
       typeB: VARCHAR
       familyA: x-${DCR_COLUMN_FAMILIES[0]}
       familyB: ${DCR_COLUMN_FAMILIES[1]}`),
-    )
-    expect(parsed.ok).toBe(false)
-    if (parsed.ok) return
-    expect(parsed.errors.map((error) => error.code)).toEqual(['out-of-range'])
-    expect(reportedAllowlist(parsed.errors[0]?.message ?? '')).toEqual([...DCR_COLUMN_FAMILIES])
-  })
-
-  it('privacyFindings status: the only v1 member is "not-computed" — a lookalike is refused', () => {
-    const parsed = parseDcr(`format: assay-dcr
+      (parsed) => {
+        expect(reportedAllowlist(parsed.errors[0]?.message ?? '')).toEqual([...DCR_COLUMN_FAMILIES])
+      },
+    ],
+    [
+      'privacyFindings status (the only v1 member is "not-computed")',
+      `format: assay-dcr
 version: 1
 base:
   datasetId: dataset-a
@@ -457,10 +417,24 @@ deltas: {}
 privacyFindings:
   status: not-computedx
   disclosure: "${DCR_PRIVACY_NOT_COMPUTED_DISCLOSURE}"
-`)
-    expect(parsed.ok).toBe(false)
-    if (!parsed.ok) expect(parsed.errors.map((error) => error.code)).toEqual(['out-of-range'])
-  })
+`,
+      null,
+    ],
+  ]
+
+  it.each(ENUM_REFUSAL_ROWS)(
+    'refuses a non-member in %s and reports exactly the exported vocabulary',
+    (_label, doc, check) => {
+      const parsed = parseDcr(doc)
+      expect(parsed.ok, _label).toBe(false)
+      if (parsed.ok) return
+      expect(
+        parsed.errors.map((error) => error.code),
+        _label,
+      ).toEqual(['out-of-range'])
+      check?.(parsed)
+    },
+  )
 })
 
 describe('p3-5 reserved-namespace sweep (D17-Q9): assay_dcr_ stays out of id positions, both cases', () => {
@@ -483,56 +457,55 @@ describe('p3-5 reserved-namespace sweep (D17-Q9): assay_dcr_ stays out of id pos
     expect(parseDcr(parents).ok, 'inputVersionIds are user data, not reserved').toBe(true)
   })
 
-  for (const variant of VARIANTS) {
-    it(`refuses "${variant}" at base.materialization.node`, () => {
-      const parsed = parseDcr(MINIMAL.replace('node: src_orders', `node: ${variant}`))
-      expect(parsed.ok).toBe(false)
-      if (!parsed.ok) {
-        expect(parsed.errors.map((error) => error.code)).toEqual(['reserved-identifier'])
-        expect(parsed.errors[0]?.path).toBe('base.materialization.node')
-      }
-    })
-
-    it(`refuses "${variant}" at candidate.materialization.node`, () => {
-      const parsed = parseDcr(GATED.replace('node: candidate_orders', `node: ${variant}`))
-      expect(parsed.ok).toBe(false)
-      if (!parsed.ok) {
-        expect(parsed.errors.map((error) => error.code)).toEqual(['reserved-identifier'])
-        expect(parsed.errors[0]?.path).toBe('candidate.materialization.node')
-      }
-    })
-
-    it(`refuses "${variant}" at validation[0].nodeId`, () => {
-      const parsed = parseDcr(GATED.replace('nodeId: check_min_rows', `nodeId: ${variant}`))
-      expect(parsed.ok).toBe(false)
-      if (!parsed.ok) {
-        expect(parsed.errors.map((error) => error.code)).toEqual(['reserved-identifier'])
-        expect(parsed.errors[0]?.path).toBe('validation[0].nodeId')
-      }
-    })
-
-    it(`refuses "${variant}" at lineage.nodes[0]`, () => {
-      const parsed = parseDcr(
+  const ID_POSITIONS: readonly {
+    readonly path: string
+    readonly doc: (variant: string) => string
+  }[] = [
+    {
+      path: 'base.materialization.node',
+      doc: (variant) => MINIMAL.replace('node: src_orders', `node: ${variant}`),
+    },
+    {
+      path: 'candidate.materialization.node',
+      doc: (variant) => GATED.replace('node: candidate_orders', `node: ${variant}`),
+    },
+    {
+      path: 'validation[0].nodeId',
+      doc: (variant) => GATED.replace('nodeId: check_min_rows', `nodeId: ${variant}`),
+    },
+    {
+      path: 'lineage.nodes[0]',
+      doc: (variant) =>
         GATED.replace('nodes: [ base_orders, filter_recent', `nodes: [ ${variant}, filter_recent`),
-      )
-      expect(parsed.ok).toBe(false)
-      if (!parsed.ok) {
-        expect(parsed.errors.map((error) => error.code)).toEqual(['reserved-identifier'])
-        expect(parsed.errors[0]?.path).toBe('lineage.nodes[0]')
-      }
-    })
-  }
+    },
+  ]
+  const RESERVED_ROWS: readonly (readonly [string, string, string])[] = VARIANTS.flatMap(
+    (variant) =>
+      ID_POSITIONS.map((position) => [variant, position.path, position.doc(variant)] as const),
+  )
+
+  it.each(RESERVED_ROWS)('refuses "%s" at %s', (variant, path, doc) => {
+    const parsed = parseDcr(doc)
+    expect(parsed.ok, `${variant} at ${path}`).toBe(false)
+    if (!parsed.ok) {
+      expect(
+        parsed.errors.map((error) => error.code),
+        variant,
+      ).toEqual(['reserved-identifier'])
+      expect(parsed.errors[0]?.path, variant).toBe(path)
+    }
+  })
 
   it('the parsing corpus sweeps clean: no committed artifact carries a reserved id', () => {
     for (const name of parsingCorpusFiles()) {
       const parsed = parseDcr(corpusText(name))
-      expect(parsed.ok, name).toBe(true)
       if (!parsed.ok) {
         expect(
           parsed.errors.map((error) => error.code),
           name,
         ).not.toContain('reserved-identifier')
       }
+      expect(parsed.ok, name).toBe(true)
     }
   })
 })

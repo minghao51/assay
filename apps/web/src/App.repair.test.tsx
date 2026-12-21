@@ -12,25 +12,35 @@ import type { ArrowTableLike } from './grid/provider'
  * refusals, the history/undo machinery and the session's commit boundary are
  * all real code.
  *
- * What is pinned here, one observable per claim:
+ * What is pinned here is only what THIS level can own. Each claim names the
+ * suite that owns the rule itself, so nothing below re-derives a sentence, a
+ * predicate literal or a cursor string a unit/component test already states:
  *
- * 1. **Entry + capture refusals without an engine call** — a non-text column is
- *    refused by the domain and `query`/`fetchOverlayRange` are never called.
- * 2. **Preview** — the complete counts (the typed `engine/repair-preview-count`
- *    op plus the pure fold), the stated example cap, and before/after text,
- *    with the count request shown to carry the plan as data (never host SQL)
- *    and the example read shown to carry the same predicate.
- * 3. **Apply** — one history entry, one undo step, one redo; the entry's
- *    description is plan-shape only (ADR 0025) and dirty follows the applied
- *    outcome.
- * 4. **U2 at the surface** — a session change after the preview marks it stale,
- *    disables Apply and appends nothing (the commit-boundary half is
- *    `useEditingSession.repair.test.tsx`).
- * 5. **U1 at the surface** — a zero-affected preview is refused with the honest
- *    sentence and no entry.
- * 6. **U3** — two previews settle out of order; the newer one is what is shown
- *    and what Apply publishes.
- * 7. **Budget (D4 a)** — over-envelope projections are refused before any read.
+ * 1. **Entry** — the surface offers the entry and states the whole-column
+ *    scope; opening it reads nothing.
+ * 2. **Capture refusals with no read** — a non-text column (owner:
+ *    `edit/repair/refusal.test.ts`), a malformed line and a repeated left-hand
+ *    value (owner: `edit/repair/plan.test.ts`) each render a refusal, disable
+ *    Preview and leave both read counters at zero.
+ * 3. **Preview** — the three counts, the stated cap over the whole column, the
+ *    before/after pairs with anchor-free row labels, and a zero-affected plan
+ *    blocking Apply, from one typed count op plus one bounded example read.
+ *    The affected predicate's SQL literal is `edit/repair/preview-sql.test.ts`'s
+ *    claim; that the count is a typed op and never `engine/query` is
+ *    `edit/repair/reader.test.ts`'s.
+ * 4. **Apply** — one history entry, one undo step, one redo, published from the
+ *    previewed plan — and a slower earlier read never becomes the published
+ *    plan (U3 at the surface; the generation guard is
+ *    `edit/repair/useRepairPreview.test.tsx`'s, the cursor copy is
+ *    `App.history-shortcut.test.tsx`'s).
+ * 5. **Revision staleness at the surface** — a real history activation after
+ *    the preview disables Apply with the honest sentence, and a re-preview
+ *    clears it (the rule is `edit/repair/useRepairPreview.test.tsx` plus
+ *    `sessions/useEditingSession.repair.test.tsx`).
+ * 6. **Whole-effective scope** — a real grid re-sort cannot invalidate the
+ *    plan: the example read carries the plan's one clause and nothing else
+ *    (the tag carrying no viewport state is `edit/repair/capture.test.ts`'s, and
+ *    the pre-apply envelope refusal is `edit/repair/budget.test.ts`'s).
  *
  * Copy is asserted as independent literals (never imported from `repair/copy`).
  */
@@ -41,10 +51,6 @@ const SCOPE =
 const ENTRY = 'Repair a column…'
 const STALE =
   'This preview is out of date: an edit, an undo or a different file version landed after it was read. Preview again before applying — nothing was applied.'
-const ZERO_AFFECTED =
-  'No row changes under this plan, so nothing was applied and the history is unchanged.'
-const NOT_TEXT =
-  'That column is not a text column, so a repair cannot target it: only VARCHAR, TEXT and STRING can be repaired. Character and ENUM columns are refused because a trim would re-declare their type.'
 
 const SCHEMA = [
   { name: 'id', type: 'BIGINT' },
@@ -85,8 +91,6 @@ const h = vi.hoisted(() => ({
   /** When true, a count scan is held until the test releases it. */
   gateCounts: false,
   countCalls: [] as CountCall[],
-  /** Generic `engine/query` calls: the repair count must never take that path. */
-  queryCalls: [] as string[],
   exampleCalls: [] as ExampleCall[],
   exampleRows: [] as { rowId: string; value: string }[],
   nextTableId: 1,
@@ -153,13 +157,10 @@ vi.mock('./lib/engine', () => {
       h.nextTableId += 1
       return { kind: 'table', id }
     },
-    query: (sql: string): Promise<{ batch: ArrowTableLike; hasMore: boolean }> => {
-      // B1/ENG-2: the repair count is a typed op now. A generic query call is
-      // only legitimate for the SQL pane, so it is recorded separately and
-      // asserted unused by the repair suites.
-      h.queryCalls.push(sql)
-      return Promise.resolve({ batch: fakeBatch(), hasMore: false })
-    },
+    // B1/ENG-2: the repair count is a typed op, so a repair never takes this
+    // path; `edit/repair/reader.test.ts` pins the request type it uses instead.
+    query: (): Promise<{ batch: ArrowTableLike; hasMore: boolean }> =>
+      Promise.resolve({ batch: fakeBatch(), hasMore: false }),
     repairPreviewCount: (
       _handle: unknown,
       _overlay: unknown,
@@ -235,7 +236,6 @@ beforeEach(() => {
   h.affected = 0
   h.gateCounts = false
   h.countCalls = []
-  h.queryCalls = []
   h.exampleCalls = []
   h.exampleRows = []
   h.nextTableId = 1
@@ -316,7 +316,24 @@ function text(testId: string): string {
   return screen.getByTestId(testId).textContent ?? ''
 }
 
-describe('repair — capture refusals land without an engine call', () => {
+/**
+ * The three capture refusals a draft can raise before any read. The sentences
+ * they render are the owning suites' claims (`refusal.test.ts` for the domain's
+ * typed refusal — the non-text column is a BIGINT here — and `plan.test.ts` for
+ * the two authoring refusals); this level pins that the surface shows a refusal
+ * and reads nothing.
+ */
+const CAPTURE_REFUSALS = [
+  { name: 'a non-text column', column: 'income', mapping: 'a => b' },
+  { name: 'a malformed mapping line', column: 'country', mapping: 'no arrow here' },
+  {
+    name: 'a repeated left-hand value',
+    column: 'country',
+    mapping: 'SG => Singapore\nSG => Singapura',
+  },
+] as const
+
+describe('repair — the entry, and capture refusals landing without a read', () => {
   it('offers the entry in the editing surface and states the whole-column scope', async () => {
     await openAndRevealEditing()
     expect(screen.getByTestId('repair-open').textContent).toBe(ENTRY)
@@ -327,117 +344,201 @@ describe('repair — capture refusals land without an engine call', () => {
     expect(h.exampleCalls).toHaveLength(0)
   })
 
-  it('refuses a non-text column with the domain’s sentence and never calls the engine', async () => {
-    await openAndRevealEditing()
-    await openDialog()
-    await authorPlan({ column: 'income', mapping: 'a => b' })
+  it.each(CAPTURE_REFUSALS)(
+    'refuses $name and never calls the engine',
+    async ({ column, mapping }) => {
+      await openAndRevealEditing()
+      await openDialog()
+      await authorPlan({ column, mapping })
 
-    expect(text('repair-refusal')).toBe(NOT_TEXT)
-    const preview = screen.getByTestId('repair-preview')
-    expect(preview).toHaveProperty('disabled', true)
+      // A refusal is rendered (the sentence is the domain's / the parser's)…
+      expect(text('repair-refusal')).not.toBe('')
+      const preview = screen.getByTestId('repair-preview')
+      expect(preview).toHaveProperty('disabled', true)
 
-    await act(async () => {
-      fireEvent.click(preview)
-    })
-    // No count scan, no example read: the fold decided.
-    expect(h.countCalls).toHaveLength(0)
-    expect(h.exampleCalls).toHaveLength(0)
-  })
-
-  it('refuses a malformed line and a repeated left-hand value before any read', async () => {
-    await openAndRevealEditing()
-    await openDialog()
-    await authorPlan({ column: 'country', mapping: 'no arrow here' })
-    expect(text('repair-refusal')).toBe(
-      'Each line must read value => replacement. A line without => is refused.',
-    )
-    await authorPlan({ column: 'country', mapping: 'SG => Singapore\nSG => Singapura' })
-    expect(text('repair-refusal')).toBe(
-      'Two lines use the same left-hand value. Each value may appear in the mapping once.',
-    )
-    expect(h.countCalls).toHaveLength(0)
-  })
+      await act(async () => {
+        fireEvent.click(preview)
+      })
+      // …and no count scan, no example read happened: the fold decided.
+      expect(h.countCalls).toHaveLength(0)
+      expect(h.exampleCalls).toHaveLength(0)
+    },
+  )
 })
 
-describe('repair — the preview: complete counts, bounded stated examples', () => {
-  it('shows the counts, the cap and the before/after pairs over the whole column', async () => {
-    h.affectedQueue = [2]
-    h.exampleRows = [
+/**
+ * The preview's three rows. `check` carries what only the rendered surface can
+ * show for that row; the shared tail (one typed count op, one example read, the
+ * affected count) is asserted once by the test body.
+ */
+interface PreviewRow {
+  readonly name: string
+  readonly affected: number
+  readonly mapping: string
+  readonly trim?: 'default'
+  readonly exampleRows: readonly { readonly rowId: string; readonly value: string }[]
+  readonly check: () => void
+}
+
+const PREVIEW_ROWS: readonly PreviewRow[] = [
+  {
+    name: 'shows every changed row and the whole-column counts',
+    affected: 2,
+    mapping: 'SG => Singapore',
+    trim: 'default',
+    exampleRows: [
       { rowId: 'base:fv-11-1200#0', value: 'SG' },
       { rowId: 'base:fv-11-1200#2', value: ' SG ' },
-    ]
-    await openAndRevealEditing()
-    await openDialog()
-    await authorPlan({ column: 'country', mapping: 'SG => Singapore', trim: 'default' })
-    await runPreview()
+    ],
+    check: () => {
+      expect(text('repair-count-scanned')).toBe('5')
+      expect(text('repair-count-unaffected')).toBe('3')
+      expect(text('repair-count-note')).toBe(
+        'Counted over the whole column in one pass. Grid filters and sorting do not narrow these numbers.',
+      )
+      // Both changed rows are shown, so the cap sentence says "all".
+      expect(text('repair-example-cap')).toBe('All 2 changed rows are shown.')
 
-    expect(text('repair-count-scanned')).toBe('5')
-    expect(text('repair-count-affected')).toBe('2')
-    expect(text('repair-count-unaffected')).toBe('3')
-    expect(text('repair-count-note')).toBe(
-      'Counted over the whole column in one pass. Grid filters and sorting do not narrow these numbers.',
-    )
-    // Both changed rows are shown, so the cap sentence says "all".
-    expect(text('repair-example-cap')).toBe('All 2 changed rows are shown.')
-
-    const rows = screen.getAllByTestId('repair-example')
-    expect(rows).toHaveLength(2)
-    // Row labels are the anchor-free grammar: never the opaque host anchors.
-    expect(screen.getAllByTestId('repair-example-row').map((cell) => cell.textContent)).toEqual([
-      'base #0',
-      'base #2',
-    ])
-    const befores = screen.getAllByTestId('repair-example-before').map((cell) => cell.textContent)
-    const afters = screen.getAllByTestId('repair-example-after').map((cell) => cell.textContent)
-    expect(befores).toEqual(['SG', ' SG '])
-    expect(afters).toEqual(['Singapore', 'Singapore'])
-    // The example window is a stated LIMIT of 10 rows carrying the row id.
-    expect(h.exampleCalls[0]?.endRow).toBe(10)
-    expect(h.exampleCalls[0]?.includeRowIds).toBe(true)
-    expect(h.exampleCalls[0]?.columns).toEqual(['country'])
-  })
-
-  it('states "the first N of K" when more rows change than are shown, and counts engine-side', async () => {
-    h.affectedQueue = [13]
-    h.exampleRows = Array.from({ length: 10 }, (_, index) => ({
+      const rows = screen.getAllByTestId('repair-example')
+      expect(rows).toHaveLength(2)
+      // Row labels are the anchor-free grammar: never the opaque host anchors.
+      expect(screen.getAllByTestId('repair-example-row').map((cell) => cell.textContent)).toEqual([
+        'base #0',
+        'base #2',
+      ])
+      // The text is the stored text, whitespace included, and the after side is
+      // the repair's own projection of the before value.
+      expect(
+        screen.getAllByTestId('repair-example-before').map((cell) => cell.textContent),
+      ).toEqual(['SG', ' SG '])
+      expect(screen.getAllByTestId('repair-example-after').map((cell) => cell.textContent)).toEqual(
+        ['Singapore', 'Singapore'],
+      )
+      expect(screen.getByTestId('repair-apply')).toHaveProperty('disabled', false)
+    },
+  },
+  {
+    name: 'states "the first N of K" when more rows change than are shown',
+    affected: 13,
+    mapping: 'SG => Singapore',
+    exampleRows: Array.from({ length: 10 }, (_, index) => ({
       rowId: `base:fv-11-1200#${String(index)}`,
       value: 'SG',
-    }))
+    })),
+    check: () => {
+      expect(text('repair-count-unaffected')).toBe('0')
+      expect(text('repair-example-cap')).toBe('Showing the first 10 of 13 changed rows.')
+      expect(screen.getAllByTestId('repair-example')).toHaveLength(10)
+      expect(screen.getByTestId('repair-apply')).toHaveProperty('disabled', false)
+    },
+  },
+  {
+    name: 'blocks Apply when nothing changes',
+    affected: 0,
+    mapping: 'ZZ => nothing',
+    exampleRows: [],
+    check: () => {
+      expect(text('repair-count-unaffected')).toBe('5')
+      // The zero-affected gate itself is `useRepairPreview.test.tsx`'s rule and
+      // the commit-side refusal is `useEditingSession.repair.test.tsx`'s; here
+      // the surface must show the block and append nothing.
+      expect(screen.getByTestId('repair-apply')).toHaveProperty('disabled', true)
+      expect(text('repair-apply-blocked')).not.toBe('')
+      expect(text('repair-examples-none')).toBe(
+        'No row changes under this plan, so there is nothing to show.',
+      )
+      expect(screen.getByTestId('history-empty')).toBeTruthy()
+    },
+  },
+]
+
+describe('repair — the preview: complete counts, a stated cap, before/after pairs', () => {
+  it.each(PREVIEW_ROWS)('$name', async (row) => {
+    h.affectedQueue = [row.affected]
+    h.exampleRows = [...row.exampleRows]
     await openAndRevealEditing()
     await openDialog()
-    await authorPlan({ column: 'country', mapping: 'SG => Singapore' })
+    await authorPlan({
+      column: 'country',
+      mapping: row.mapping,
+      ...(row.trim === undefined ? {} : { trim: row.trim }),
+    })
     await runPreview()
 
-    expect(text('repair-count-affected')).toBe('13')
-    expect(text('repair-count-unaffected')).toBe('0')
-    expect(text('repair-example-cap')).toBe('Showing the first 10 of 13 changed rows.')
-    expect(screen.getAllByTestId('repair-example')).toHaveLength(10)
-
-    // The complete count is one `count(*)` the ENGINE composes under the plan
-    // predicate over its own effective relation (B1/ENG-2): the request carries
-    // the plan as DATA — no host-composed SQL, and never the generic
-    // `engine/query` op.
-    expect(h.queryCalls).toHaveLength(0)
-    expect(h.countCalls[0]?.plan).toEqual({
-      column: 'country',
-      pairs: [['SG', 'Singapore']],
-    })
-    // The example read carries the SAME predicate (one definition, engine-side).
-    expect(h.exampleCalls[0]?.filters?.[0]?.predicate).toBe(
-      'IS NOT NULL AND ("country", "country") NOT IN (VALUES (\'SG\', \'Singapore\')) ' +
-        'AND ("country" IN (\'SG\') OR "country" <> "country")',
-    )
+    // One typed count op and one bounded example read per preview (the op TYPE
+    // and its window parameters are `reader.test.ts`'s claim).
+    expect(h.countCalls).toHaveLength(1)
+    expect(h.exampleCalls).toHaveLength(1)
+    expect(text('repair-count-affected')).toBe(String(row.affected))
+    row.check()
   })
 })
 
-describe('repair — Apply is one history entry and one undo step', () => {
-  it('appends exactly one entry, undoes with one step (refold) and redoes', async () => {
-    h.affectedQueue = [2]
-    h.exampleRows = [{ rowId: 'base:fv-11-1200#0', value: 'SG' }]
+/**
+ * The two Apply rows: a plan previewed once, and a plan whose earlier read
+ * settles last. `drive` authors the plan and settles the read(s); the shared
+ * tail asserts the single publication, the plan-shape description and the one
+ * undo/redo step.
+ */
+interface ApplyRow {
+  readonly name: string
+  readonly description: string
+  drive(): Promise<void>
+}
+
+const APPLY_ROWS: readonly ApplyRow[] = [
+  {
+    name: 'a fresh preview',
+    description: 'repair column "country" (1 mapping pairs)',
+    async drive() {
+      h.affectedQueue = [2]
+      h.exampleRows = [{ rowId: 'base:fv-11-1200#0', value: 'SG' }]
+      await authorPlan({ column: 'country', mapping: 'SG => Singapore' })
+      await runPreview()
+    },
+  },
+  {
+    name: 'a superseded earlier read, which publishes the NEWER plan',
+    description: 'repair column "country" (2 mapping pairs)',
+    async drive() {
+      // Preview 1 answers 2 affected rows, preview 2 answers 13 — the reads are
+      // held so the test controls their order.
+      h.gateCounts = true
+      h.affectedQueue = [2, 13]
+      h.exampleRows = [{ rowId: 'base:fv-11-1200#0', value: 'SG' }]
+
+      await authorPlan({ column: 'country', mapping: 'SG => Singapore' })
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('repair-preview'))
+      })
+      await authorPlan({ column: 'country', mapping: 'SG => Singapore\nUS => United States' })
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('repair-preview'))
+      })
+      expect(h.countCalls).toHaveLength(2)
+
+      // The NEWER read settles first, then the older one arrives late.
+      await act(async () => {
+        h.countCalls[1]?.release()
+      })
+      await waitFor(() => {
+        expect(screen.queryByTestId('repair-count-affected')).not.toBeNull()
+      })
+      expect(text('repair-count-affected')).toBe('13')
+      await act(async () => {
+        h.countCalls[0]?.release()
+      })
+      // The late result neither overwrote the counts nor the previewed plan.
+      expect(text('repair-count-affected')).toBe('13')
+    },
+  },
+]
+
+describe('repair — Apply publishes one plan as one history entry', () => {
+  it.each(APPLY_ROWS)('publishes $name exactly once and undoes it in one step', async (row) => {
     await openAndRevealEditing()
     await openDialog()
-    await authorPlan({ column: 'country', mapping: 'SG => Singapore' })
-    await runPreview()
+    await row.drive()
 
     await act(async () => {
       fireEvent.click(screen.getByTestId('repair-apply'))
@@ -450,8 +551,7 @@ describe('repair — Apply is one history entry and one undo step', () => {
     expect(screen.getAllByTestId('history-item')).toHaveLength(1)
     // Plan shape only: the column and the pair count, never a mapping entry
     // (ADR 0025 / `describeOp`).
-    expect(text('history-description')).toBe('repair column "country" (1 mapping pairs)')
-    expect(text('history-cursor')).toBe('Step 1 of 1 applied')
+    expect(text('history-description')).toBe(row.description)
     expect(text('pending-changes')).toContain('1 column repair')
 
     // One undo step takes the whole repair out of the active prefix; the entry
@@ -460,20 +560,28 @@ describe('repair — Apply is one history entry and one undo step', () => {
       fireEvent.click(screen.getByTestId('history-undo'))
     })
     await waitFor(() => {
-      expect(text('history-cursor')).toBe('Step 0 of 1 applied')
+      expect(screen.getByTestId('history-item').getAttribute('data-applied')).toBe('false')
     })
-    expect(screen.getByTestId('history-item').getAttribute('data-applied')).toBe('false')
 
     await act(async () => {
       fireEvent.click(screen.getByTestId('history-redo'))
     })
     await waitFor(() => {
-      expect(text('history-cursor')).toBe('Step 1 of 1 applied')
+      expect(screen.getByTestId('history-item').getAttribute('data-applied')).toBe('true')
     })
-    expect(screen.getByTestId('history-item').getAttribute('data-applied')).toBe('true')
   })
+})
 
-  it('U2: a session change after the preview marks it stale and publishes nothing', async () => {
+describe('repair — a revision change marks the held preview stale at the surface', () => {
+  /**
+   * Gap: a TRUE session replacement (a new dataset/file version) is unpinned at
+   * this level — the fixture's `registerReset` is a no-op and its mocked session
+   * object changes identity on every render, so neither a reset nor an anchor
+   * change can be expressed here. This test is therefore the *revision* half of
+   * the U2 rule: a history activation after the preview. The session half lives
+   * in `sessions/useEditingSession.repair.test.tsx`.
+   */
+  it('marks a held preview stale after a real edit, and a re-preview clears it', async () => {
     h.affectedQueue = [2, 2]
     h.exampleRows = [{ rowId: 'base:fv-11-1200#0', value: 'SG' }]
     await openAndRevealEditing()
@@ -498,120 +606,15 @@ describe('repair — Apply is one history entry and one undo step', () => {
     expect(screen.getByTestId('repair-apply')).toHaveProperty('disabled', true)
     expect(text('repair-apply-blocked')).toBe(STALE)
 
-    // Clicking the (disabled) Apply appends nothing: the history keeps exactly
-    // the one row-insert entry.
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('repair-apply'))
-    })
-    expect(screen.getAllByTestId('history-item')).toHaveLength(1)
-    expect(text('history-cursor')).toBe('Step 1 of 1 applied')
-
     // The honest exit: preview again. A fresh capture is not stale.
     await runPreview()
     expect(screen.queryByTestId('repair-preview-stale')).toBeNull()
     expect(screen.getByTestId('repair-apply')).toHaveProperty('disabled', false)
   })
-
-  it('U1: a zero-affected preview refuses Apply and appends nothing', async () => {
-    h.affectedQueue = [0]
-    h.exampleRows = []
-    await openAndRevealEditing()
-    await openDialog()
-    await authorPlan({ column: 'country', mapping: 'ZZ => nothing' })
-    await runPreview()
-
-    expect(text('repair-count-affected')).toBe('0')
-    expect(text('repair-count-unaffected')).toBe('5')
-    expect(screen.getByTestId('repair-apply')).toHaveProperty('disabled', true)
-    expect(text('repair-apply-blocked')).toBe(ZERO_AFFECTED)
-    expect(text('repair-examples-none')).toBe(
-      'No row changes under this plan, so there is nothing to show.',
-    )
-    // No history entry was appended for the refused plan.
-    expect(screen.getByTestId('history-empty')).toBeTruthy()
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('repair-apply'))
-    })
-    expect(screen.getByTestId('history-empty')).toBeTruthy()
-  })
-
-  it('U3: an older preview settling last publishes neither value nor plan', async () => {
-    // Preview 1 answers 2 affected rows, preview 2 answers 13 — the reads are
-    // held so the test controls their order.
-    h.gateCounts = true
-    h.affectedQueue = [2, 13]
-    h.exampleRows = [{ rowId: 'base:fv-11-1200#0', value: 'SG' }]
-    await openAndRevealEditing()
-    await openDialog()
-
-    // Preview 1 (one pair), then edit the plan and preview again (two pairs).
-    await authorPlan({ column: 'country', mapping: 'SG => Singapore' })
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('repair-preview'))
-    })
-    await authorPlan({ column: 'country', mapping: 'SG => Singapore\nUS => United States' })
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('repair-preview'))
-    })
-    expect(h.countCalls).toHaveLength(2)
-
-    // The NEWER read settles first, then the older one arrives late.
-    await act(async () => {
-      h.countCalls[1]?.release()
-    })
-    await waitFor(() => {
-      expect(screen.queryByTestId('repair-count-affected')).not.toBeNull()
-    })
-    expect(text('repair-count-affected')).toBe('13')
-    await act(async () => {
-      h.countCalls[0]?.release()
-    })
-
-    // The late result neither overwrote the counts nor the previewed plan.
-    expect(text('repair-count-affected')).toBe('13')
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('repair-apply'))
-    })
-    await waitFor(() => {
-      expect(screen.queryByTestId('repair')).toBeNull()
-    })
-    // Exactly one entry, and it is the NEWER plan (two pairs), not the stale one.
-    expect(screen.getAllByTestId('history-item')).toHaveLength(1)
-    expect(text('history-description')).toBe('repair column "country" (2 mapping pairs)')
-  })
 })
 
-describe('repair — the published envelope is refused pre-apply', () => {
-  it('refuses over-envelope projections before any read (D4 option (a))', async () => {
-    h.rowCount = 2_000_000
-    h.affected = 0
-    await openAndRevealEditing()
-    await openDialog()
-
-    // 501 pairs × 2,000,000 rows = 1.002e9 > 1e9.
-    const pairs = Array.from({ length: 501 }, (_, index) => `k${String(index)} => v`).join('\n')
-    await authorPlan({ column: 'country', mapping: pairs })
-
-    expect(text('repair-budget-refusal')).toBe(
-      'This plan would cost 2000000 rows × 501 mapping pairs = 1,002,000,000 cell rewrites, ' +
-        'over the published envelope of 1,000,000,000. Nothing was previewed or applied: export ' +
-        'the edits to a new file and re-open it before repairing further.',
-    )
-    expect(screen.getByTestId('repair-preview')).toHaveProperty('disabled', true)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('repair-preview'))
-    })
-    expect(h.countCalls).toHaveLength(0)
-    expect(h.exampleCalls).toHaveLength(0)
-    // No interrupt vocabulary anywhere in the surface (there is no cancel op).
-    const dialog = screen.getByTestId('repair')
-    expect(dialog.textContent?.toLowerCase()).not.toContain('interrupt')
-    expect(dialog.textContent?.toLowerCase()).not.toContain('aborted')
-  })
-})
-
-describe('repair — whole-effective scope: sorting and filtering never invalidate', () => {
-  it('keeps the plan and its preview when the grid is re-sorted and re-filtered', async () => {
+describe('repair — whole-effective scope: a grid re-sort never invalidates', () => {
+  it('keeps the plan and its preview when the grid is re-sorted', async () => {
     h.affectedQueue = [2]
     h.exampleRows = [{ rowId: 'base:fv-11-1200#0', value: 'SG' }]
     await openAndRevealEditing()
@@ -629,8 +632,8 @@ describe('repair — whole-effective scope: sorting and filtering never invalida
     await openDialog()
     await authorPlan({ column: 'country', mapping: 'SG => Singapore' })
     await runPreview()
-    expect(text('repair-count-scanned')).toBe('5')
-    expect(text('repair-count-affected')).toBe('2')
+    // The counts are the preview test's claim; what this level adds is that a
+    // REAL re-sort click cannot make the held preview stale.
     expect(screen.queryByTestId('repair-preview-stale')).toBeNull()
     // The example read carried no grid sort/filter — it is the plan's predicate
     // and nothing else.

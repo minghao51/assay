@@ -4,7 +4,6 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ContractV1 } from '@assay/contracts'
 import type { ValidationReport, ValidationReportRow } from './report-model'
-import { buildStarterContract } from './starter-contract'
 import { filterReplacementCopy, ValidationPanel } from './ValidationPanel'
 import type { ContractState, ValidationPanelProps, ValidationRunState } from './ValidationPanel'
 
@@ -79,32 +78,46 @@ interface Overrides {
   readonly onLoadDemoContract?: ValidationPanelProps['onLoadDemoContract']
 }
 
-function renderPanel(overrides: Overrides = {}): void {
+function panelProps(overrides: Overrides = {}): ValidationPanelProps {
   const contractState = overrides.contractState ?? { kind: 'none' }
   const runState = overrides.runState ?? { kind: 'idle' }
-  render(
-    <ValidationPanel
-      contractState={contractState}
-      runState={runState}
-      stale={false}
-      jumpError={null}
-      filterError={overrides.filterError ?? null}
-      filterRecovery={overrides.filterRecovery ?? null}
-      onFilterRecover={overrides.onFilterRecover}
-      datasetColumns={overrides.datasetColumns ?? COLUMNS}
-      activeFilterCount={overrides.activeFilterCount ?? 0}
-      onContractFile={() => {}}
-      onLoadDemoContract={overrides.onLoadDemoContract}
-      onValidate={() => {}}
-      onCancelValidate={() => {}}
-      onJumpToSample={() => {}}
-      onFilterToFailures={() => {}}
-      requestReportDestination={async () => null}
-      deliverReportCopy={async () => 'download'}
-      deliverStarterContract={overrides.deliverStarterContract}
-    />,
-  )
+  return {
+    contractState,
+    runState,
+    stale: false,
+    jumpError: null,
+    filterError: overrides.filterError ?? null,
+    filterRecovery: overrides.filterRecovery ?? null,
+    onFilterRecover: overrides.onFilterRecover,
+    datasetColumns: overrides.datasetColumns ?? COLUMNS,
+    activeFilterCount: overrides.activeFilterCount ?? 0,
+    onContractFile: () => {},
+    onLoadDemoContract: overrides.onLoadDemoContract,
+    onValidate: () => {},
+    onCancelValidate: () => {},
+    onJumpToSample: () => {},
+    onFilterToFailures: () => {},
+    requestReportDestination: async () => null,
+    deliverReportCopy: async () => 'download',
+    deliverStarterContract: overrides.deliverStarterContract,
+  }
 }
+
+function renderPanel(overrides: Overrides = {}) {
+  return render(<ValidationPanel {...panelProps(overrides)} />)
+}
+
+const EXPECTED_STARTER_TEXT = `format: v1
+name: starter-contract
+version: 1
+columns:
+  - name: order_id
+    type: BIGINT
+  - name: region
+    type: VARCHAR
+dataset:
+  min-rows: 1
+`
 
 afterEach(cleanup)
 
@@ -124,12 +137,12 @@ describe('starter contract zero state', () => {
 
     fireEvent.click(button)
 
-    const built = buildStarterContract(COLUMNS)
-    if (built === null) throw new Error('starter contract was not built')
     expect(deliver).toHaveBeenCalledTimes(1)
     const [bytes, fileName] = deliver.mock.calls[0] as [Uint8Array<ArrayBuffer>, string]
     expect(fileName).toBe('assay-starter-contract.yaml')
-    expect(new TextDecoder().decode(bytes)).toBe(built.text)
+    // Literal expectation (the canonical bytes are owned by
+    // starter-contract.test.ts; this pins the component's delivery wiring).
+    expect(new TextDecoder().decode(bytes)).toBe(EXPECTED_STARTER_TEXT)
     expect(screen.getByTestId('validation-starter-contract-status').textContent).toBe(
       'Starter contract downloaded — edit it, then open it here.',
     )
@@ -165,75 +178,20 @@ describe('starter contract zero state', () => {
     expect(screen.queryByTestId('validation-starter-contract-status')).toBeNull()
   })
 
-  it('retires the downloaded status when a contract is loaded', () => {
+  it.each<[string, () => ContractState, boolean]>([
+    [
+      'retires the downloaded status when a contract is loaded',
+      () => ({ kind: 'loaded', contract: CONTRACT }),
+      false,
+    ],
+    [
+      'clears the downloaded status when a new dataset opens with the same schema',
+      () => ({ kind: 'none' }),
+      true,
+    ],
+  ])('%s', (_label, nextState, starterPresent) => {
     const deliver = vi.fn()
-    const view = render(
-      <ValidationPanel
-        contractState={{ kind: 'none' }}
-        runState={{ kind: 'idle' }}
-        stale={false}
-        jumpError={null}
-        filterError={null}
-        datasetColumns={COLUMNS}
-        activeFilterCount={0}
-        onContractFile={() => {}}
-        onValidate={() => {}}
-        onCancelValidate={() => {}}
-        onJumpToSample={() => {}}
-        onFilterToFailures={() => {}}
-        requestReportDestination={async () => null}
-        deliverReportCopy={async () => 'download'}
-        deliverStarterContract={deliver}
-      />,
-    )
-    fireEvent.click(screen.getByTestId('validation-starter-contract'))
-    expect(screen.getByTestId('validation-starter-contract-status')).toBeTruthy()
-
-    view.rerender(
-      <ValidationPanel
-        contractState={{ kind: 'loaded', contract: CONTRACT }}
-        runState={{ kind: 'idle' }}
-        stale={false}
-        jumpError={null}
-        filterError={null}
-        datasetColumns={COLUMNS}
-        activeFilterCount={0}
-        onContractFile={() => {}}
-        onValidate={() => {}}
-        onCancelValidate={() => {}}
-        onJumpToSample={() => {}}
-        onFilterToFailures={() => {}}
-        requestReportDestination={async () => null}
-        deliverReportCopy={async () => 'download'}
-        deliverStarterContract={deliver}
-      />,
-    )
-    expect(screen.queryByTestId('validation-starter-contract')).toBeNull()
-    expect(screen.queryByTestId('validation-starter-contract-status')).toBeNull()
-  })
-
-  it('clears the downloaded status when a new dataset opens with the same schema', () => {
-    const deliver = vi.fn()
-    const panel = (contractState: ContractState) => (
-      <ValidationPanel
-        contractState={contractState}
-        runState={{ kind: 'idle' }}
-        stale={false}
-        jumpError={null}
-        filterError={null}
-        datasetColumns={COLUMNS}
-        activeFilterCount={0}
-        onContractFile={() => {}}
-        onValidate={() => {}}
-        onCancelValidate={() => {}}
-        onJumpToSample={() => {}}
-        onFilterToFailures={() => {}}
-        requestReportDestination={async () => null}
-        deliverReportCopy={async () => 'download'}
-        deliverStarterContract={deliver}
-      />
-    )
-    const view = render(panel({ kind: 'none' }))
+    const view = renderPanel({ deliverStarterContract: deliver })
     fireEvent.click(screen.getByTestId('validation-starter-contract'))
     expect(screen.getByTestId('validation-starter-contract-status').textContent).toBe(
       'Starter contract downloaded — edit it, then open it here.',
@@ -242,9 +200,14 @@ describe('starter contract zero state', () => {
     // A dataset swap with an identical schema reuses the SAME `datasetColumns`
     // reference (useStableColumns), but the session reset installs a fresh
     // `none` contract state; the old download line must not describe the new
-    // file.
-    view.rerender(panel({ kind: 'none' }))
+    // file. A loaded contract also retires the starter affordance itself.
+    view.rerender(
+      <ValidationPanel
+        {...panelProps({ contractState: nextState(), deliverStarterContract: deliver })}
+      />,
+    )
     expect(screen.queryByTestId('validation-starter-contract-status')).toBeNull()
+    expect(screen.queryByTestId('validation-starter-contract') !== null).toBe(starterPresent)
   })
 
   it('reports a value-free failure status when delivery throws, never success', () => {
@@ -272,34 +235,38 @@ describe('filter-replacement disclosure', () => {
     })
   }
 
-  it('is absent when no filters are active', () => {
-    renderVerdict(0)
-    expect(screen.queryByTestId('validation-filter-replacement')).toBeNull()
+  it.each<[string, number, string | null]>([
+    ['is absent when no filters are active', 0, null],
+    [
+      'states the singular replacement on every enabled control at 1',
+      1,
+      'Replaces the current 1 filter',
+    ],
+    [
+      'states the plural replacement on every enabled control at 2',
+      2,
+      'Replaces the current 2 filters',
+    ],
+  ])('%s', (_label, activeFilterCount, expectedNote) => {
+    renderVerdict(activeFilterCount)
     expect(screen.getAllByTestId('validation-filter-failures')).toHaveLength(4)
-  })
-
-  it('states the singular replacement on every enabled control at 1', () => {
-    renderVerdict(1)
-    const notes = screen.getAllByTestId('validation-filter-replacement')
+    const notes = screen.queryAllByTestId('validation-filter-replacement')
+    if (expectedNote === null) {
+      expect(notes).toHaveLength(0)
+      return
+    }
     expect(notes).toHaveLength(2)
     for (const note of notes) {
-      expect(note.textContent).toBe('Replaces the current 1 filter')
+      expect(note.textContent).toBe(expectedNote)
       expect(note.getAttribute('role')).toBe('note')
     }
-  })
-
-  it('states the plural replacement on every enabled control at 2', () => {
-    renderVerdict(2)
-    const notes = screen.getAllByTestId('validation-filter-replacement')
-    expect(notes).toHaveLength(2)
-    for (const note of notes) {
-      expect(note.textContent).toBe('Replaces the current 2 filters')
+    if (activeFilterCount === 2) {
+      // The disabled partial/not-expressible variants never carry the note.
+      const controls = screen.getAllByTestId('validation-filter-failures')
+      expect(controls.filter((control) => (control as HTMLButtonElement).disabled)).toHaveLength(2)
+      expect(filterReplacementCopy(1)).toBe('Replaces the current 1 filter')
+      expect(filterReplacementCopy(2)).toBe('Replaces the current 2 filters')
     }
-    // The disabled partial/not-expressible variants never carry the note.
-    const controls = screen.getAllByTestId('validation-filter-failures')
-    expect(controls.filter((control) => (control as HTMLButtonElement).disabled)).toHaveLength(2)
-    expect(filterReplacementCopy(1)).toBe('Replaces the current 1 filter')
-    expect(filterReplacementCopy(2)).toBe('Replaces the current 2 filters')
   })
 
   it('keeps every enabled control accessible name unchanged while the note is present', () => {
@@ -359,59 +326,48 @@ describe('C02 parity — the recovery control beside the filter alert', () => {
     runState: { kind: 'verdict', report: report(), revision: 0 } as ValidationRunState,
   }
 
-  it('renders exactly one Retry button for a retry recovery and reports the kind', () => {
+  it.each<[string, string, { kind: 'retry' } | { kind: 'clear' } | null, string | null]>([
+    [
+      'renders exactly one Retry button for a retry recovery and reports the kind',
+      RELOAD,
+      { kind: 'retry' },
+      'filter-error-retry',
+    ],
+    [
+      'renders Clear filters for a clear recovery and reports the kind',
+      RESTORE,
+      { kind: 'clear' },
+      'filter-error-clear',
+    ],
+    ['renders no recovery control when the phase offers none, alert unchanged', RELOAD, null, null],
+  ])('%s', (_label, errorCopy, filterRecovery, className) => {
     const onFilterRecover = vi.fn()
-    renderPanel({
-      ...VERDICT,
-      filterError: RELOAD,
-      filterRecovery: { kind: 'retry' },
-      onFilterRecover,
-    })
+    renderPanel({ ...VERDICT, filterError: errorCopy, filterRecovery, onFilterRecover })
 
-    const retries = screen.getAllByRole('button', { name: 'Retry' })
-    expect(retries).toHaveLength(1)
-    const retry = retries[0] as HTMLButtonElement
-    expect(retry.tagName).toBe('BUTTON')
-    expect(retry.getAttribute('type')).toBe('button')
-    expect(retry.className).toBe('filter-error-retry')
-    expect(screen.getByTestId('validation-filter-error').textContent).toBe(RELOAD)
-    expect(screen.getByTestId('validation-filter-error').getAttribute('role')).toBe('alert')
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
+    const alert = screen.getByTestId('validation-filter-error')
+    expect(alert.textContent).toBe(errorCopy)
+    expect(alert.getAttribute('role')).toBe('alert')
 
-    fireEvent.click(retry)
+    if (filterRecovery === null) {
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
+      expect(onFilterRecover).not.toHaveBeenCalled()
+      return
+    }
+
+    const expectedName = filterRecovery.kind === 'retry' ? 'Retry' : 'Clear filters'
+    const forbiddenName = filterRecovery.kind === 'retry' ? 'Clear filters' : 'Retry'
+    const buttons = screen.getAllByRole('button', { name: expectedName })
+    expect(buttons).toHaveLength(1)
+    const button = buttons[0] as HTMLButtonElement
+    expect(button.tagName).toBe('BUTTON')
+    expect(button.getAttribute('type')).toBe('button')
+    expect(button.className).toBe(className)
+    expect(screen.queryByRole('button', { name: forbiddenName })).toBeNull()
+
+    fireEvent.click(button)
     expect(onFilterRecover).toHaveBeenCalledTimes(1)
-    expect(onFilterRecover).toHaveBeenCalledWith({ kind: 'retry' })
-  })
-
-  it('renders Clear filters for a clear recovery and reports the kind', () => {
-    const onFilterRecover = vi.fn()
-    renderPanel({
-      ...VERDICT,
-      filterError: RESTORE,
-      filterRecovery: { kind: 'clear' },
-      onFilterRecover,
-    })
-
-    const clear = screen.getByRole('button', { name: 'Clear filters' }) as HTMLButtonElement
-    expect(clear.getAttribute('type')).toBe('button')
-    expect(clear.className).toBe('filter-error-clear')
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-    expect(screen.getByTestId('validation-filter-error').textContent).toBe(RESTORE)
-    expect(screen.getByTestId('validation-filter-error').getAttribute('role')).toBe('alert')
-
-    fireEvent.click(clear)
-    expect(onFilterRecover).toHaveBeenCalledTimes(1)
-    expect(onFilterRecover).toHaveBeenCalledWith({ kind: 'clear' })
-  })
-
-  it('renders no recovery control when the phase offers none, alert unchanged', () => {
-    const onFilterRecover = vi.fn()
-    renderPanel({ ...VERDICT, filterError: RELOAD, filterRecovery: null, onFilterRecover })
-
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Clear filters' })).toBeNull()
-    expect(screen.getByTestId('validation-filter-error').textContent).toBe(RELOAD)
-    expect(onFilterRecover).not.toHaveBeenCalled()
+    expect(onFilterRecover).toHaveBeenCalledWith(filterRecovery)
   })
 })
 

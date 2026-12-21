@@ -5,12 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { EngineTableHandle } from '@assay/engine-duckdb'
 import { App } from './App'
 import type { ArrowTableLike } from './grid/provider'
-import {
-  IDLE_ENGINE_LINE,
-  IDLE_ENGINE_NOTE,
-  OPEN_CANCEL_LABEL,
-  OPEN_PROGRESS_LABEL,
-} from './lib/app'
+import { OPEN_CANCEL_LABEL, OPEN_PROGRESS_LABEL } from './lib/app'
 
 /**
  * ux-2 (UX-2 + UX-10) pins, driven through the REAL App composition root with
@@ -26,10 +21,20 @@ import {
  *    region announces the completion with value-free copy, and focus moves
  *    off the Open button to the first ready panel (the schema disclosure
  *    toggle).
+ * 4. The idle frame (welcome copy + both entry points) exists in `idle` only.
+ * 5. A failed open states a single-line human cause per cause class, never the
+ *    raw diagnostic, which lives only inside a closed `<details>`.
+ *
+ * Folded (test-audit): the per-phase idle-block absences (A1), the open-failure
+ * cause classes (A2), the phase copy table (A3), the opening-only affordance
+ * absences (A4) and the two entry points (A5) are `it.each` tables, so each
+ * rule has ONE owner. The idle-capability / format / example copy pins were
+ * deleted: `lib/app.test.ts` and `tests/e2e/smoke.spec.ts` own those bytes.
  *
  * Mutation-observability (drilled in the task report): rendering
- * `{phase.kind}` again fails (1); restoring the `open-table-id` handle fails
- * (2); dropping `role="status"` or the focus move fails (3).
+ * `{phase.kind}` again fails the phase-copy table; restoring the
+ * `open-table-id` handle fails the ready row; dropping `role="status"` or the
+ * focus move fails the announcement pin.
  */
 
 /** Fake open result: the engine's opaque handle shape (engine-generated id). */
@@ -37,19 +42,18 @@ const FAKE_HANDLE: EngineTableHandle = { kind: 'table', id: 't1' }
 
 /**
  * When `deferOpen` is set, `engineClient.open` parks on a promise that the test
- * never resolves, so the app stays in the `opening` phase for the copy pin
- * (reviewer item 1).
+ * never resolves, so the app stays in the `opening` phase for the copy pins.
  */
 const h = vi.hoisted(() => ({
   deferOpen: false,
   openError: false,
   openErrorMessage: 'corrupt dataset',
   /**
-   * An exact exception value to reject `open` with (UG-5 live-path pin): a
+   * An exact exception value to reject `open` with (UG-5 live-path pins): a
    * `DOMException` carries its cause in the NAME, not the generic message.
    */
   openThrown: null as unknown,
-  /** Force the post-open schema stage to fail (item 1's stage-neutral pin). */
+  /** Force the post-open schema stage to fail (stage-neutral cause pin). */
   schemaError: null as string | null,
   openResolvers: [] as Array<(value: unknown) => void>,
   openCalls: [] as Array<{ name: string; getFile: () => Promise<File> }>,
@@ -129,147 +133,91 @@ async function open(): Promise<void> {
   await screen.findByTestId('schema-section')
 }
 
-describe('R-03 — first-run idle screen copy', () => {
-  it('renders the capability sentence and format line and no scaffold/roadmap copy', () => {
-    render(<App />)
-
-    expect(screen.getByTestId('idle-capability').textContent).toBe(
-      'Inspect, query, validate, compare, and repair local datasets.',
-    )
-    expect(screen.getByTestId('idle-formats').textContent).toBe(
-      'Opens .parquet · .csv · .jsonl · .json',
-    )
-
-    // The primary control is unchanged.
-    const button = screen.getByTestId('open-button')
-    expect(button.textContent).toBe('Open a data file…')
-    expect(button.hasAttribute('disabled')).toBe(false)
-
-    // The old scaffold/roadmap/docs block is gone, including the raw
-    // constants and the milestone language they carried.
-    const visible = document.body.textContent ?? ''
-    for (const forbidden of [
-      'MVP complete',
-      'PT-0',
-      'G0',
-      'D12',
-      'docs/',
-      'Documentation lives',
-      'Next:',
-      'post-MVP',
-      'milestone',
-      'roadmap',
-    ]) {
-      expect(visible).not.toContain(forbidden)
-    }
+/** Click the primary control and let the faked open chain settle as far as it goes. */
+async function clickOpen(): Promise<void> {
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('open-button'))
   })
-
-  it('does not render the welcome copy while opening', async () => {
-    h.deferOpen = true
-    render(<App />)
-    expect(screen.getByTestId('idle-capability')).toBeTruthy()
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-
-    expect(screen.queryByTestId('idle-intro')).toBeNull()
-    expect(screen.queryByTestId('idle-capability')).toBeNull()
-    expect(screen.queryByTestId('example-data-button')).toBeNull()
-    expect(screen.queryByTestId('example-data-helper')).toBeNull()
-    const opening = screen.getByTestId('open-status')
-    expect(opening.getAttribute('data-phase')).toBe('opening')
-    expect(opening.textContent).toBe('Opening…')
-  })
-
-  it('does not render the welcome copy on an open error and keeps the alert', async () => {
-    h.openError = true
-    render(<App />)
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-
-    const alert = await screen.findByTestId('open-error')
-    expect(alert.getAttribute('role')).toBe('alert')
-    expect(alert.textContent).toContain('corrupt dataset')
-    expect(screen.queryByTestId('idle-intro')).toBeNull()
-    expect(screen.queryByTestId('idle-capability')).toBeNull()
-    expect(screen.queryByTestId('idle-engine-line')).toBeNull()
-    expect(screen.queryByTestId('idle-engine-note')).toBeNull()
-    expect(screen.queryByTestId('example-data-button')).toBeNull()
-    expect(screen.queryByTestId('example-data-helper')).toBeNull()
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('error')
-    expect(screen.getByTestId('open-button').hasAttribute('disabled')).toBe(false)
-  })
-})
+}
 
 /**
- * R-12 (uxv-4): the idle engine explanation. Both lines are static copy on the
- * idle screen only — they name the engine and the local execution model and
- * make no live-status, benchmark, timing, memory or version claim. The
- * forbidden-wording scan is over the idle block's own rendered text, so a
- * future live badge or metric inside that block trips it.
+ * The idle frame's own children (`WelcomeBlock` + the R-05 entry point). All of
+ * them are `idle`-only by contract, so every non-idle row asserts their
+ * absence from the live document.
  */
-describe('R-12 — idle engine explanation', () => {
-  it('renders both byte-exact lines in the idle block and no live/benchmark wording', () => {
+const IDLE_BLOCK_TESTIDS = [
+  'idle-intro',
+  'idle-capability',
+  'idle-formats',
+  'idle-engine-line',
+  'idle-engine-note',
+  'idle-drop-hint',
+  'example-data-button',
+  'example-data-helper',
+] as const
+
+/**
+ * A1 — "the idle block is idle-only": one row per non-idle phase. The
+ * welcome copy (R-03), the static engine explanation (R-12) and the bundled-
+ * example entry all leave the document together, and `open-status` answers with
+ * the phase's own copy: human text while opening, nothing once another surface
+ * (`table-info`, the error alert) owns the state.
+ */
+describe('A1 — the idle block survives in the idle phase only', () => {
+  interface IdleOnlyRow {
+    readonly phase: 'opening' | 'ready' | 'error'
+    /** Visible `open-status` copy for the phase (empty where another surface owns it). */
+    readonly statusText: string
+    readonly drive: () => Promise<void>
+  }
+
+  const rows: readonly IdleOnlyRow[] = [
+    {
+      phase: 'opening',
+      statusText: 'Opening…',
+      drive: async () => {
+        h.deferOpen = true
+        await clickOpen()
+      },
+    },
+    { phase: 'ready', statusText: '', drive: open },
+    {
+      phase: 'error',
+      statusText: '',
+      drive: async () => {
+        h.openError = true
+        await clickOpen()
+        await screen.findByTestId('open-error')
+      },
+    },
+  ]
+
+  it.each(rows)('renders no idle-block copy or entry in $phase', async (row) => {
     render(<App />)
-
-    const intro = screen.getByTestId('idle-intro')
-    expect(screen.getByTestId('idle-engine-line').textContent).toBe(IDLE_ENGINE_LINE)
-    expect(screen.getByTestId('idle-engine-note').textContent).toBe(IDLE_ENGINE_NOTE)
-
-    // Static text: they live inside the idle block, after the capability and
-    // format lines, and carry no role that would make them an announcement.
-    for (const id of ['idle-engine-line', 'idle-engine-note']) {
-      const line = screen.getByTestId(id)
-      expect(line.parentElement).toBe(intro)
-      expect(line.tagName).toBe('P')
-      expect(line.getAttribute('role')).toBeNull()
-      expect(line.hasAttribute('aria-live')).toBe(false)
-    }
-
-    const text = intro.textContent ?? ''
-    for (const claim of [
-      'connected',
-      'online',
-      'offline',
-      'status',
-      'benchmark',
-      'latency',
-      'throughput',
-      'memory',
-      'faster',
-      'version',
-      'v1.',
-      'v2.',
-    ]) {
-      expect(text.toLowerCase()).not.toContain(claim)
-    }
-  })
-
-  it('does not render either line while opening', async () => {
-    h.deferOpen = true
-    render(<App />)
+    // Every row starts from the normal idle frame, so the absences below are a
+    // transition out of it, never a never-rendered artefact.
+    expect(screen.getByTestId('idle-capability')).toBeTruthy()
     expect(screen.getByTestId('idle-engine-line')).toBeTruthy()
+    expect(screen.getByTestId('example-data-button')).toBeTruthy()
 
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
+    await row.drive()
 
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('opening')
-    expect(screen.queryByTestId('idle-engine-line')).toBeNull()
-    expect(screen.queryByTestId('idle-engine-note')).toBeNull()
-  })
+    const status = screen.getByTestId('open-status')
+    expect(status.getAttribute('data-phase')).toBe(row.phase)
+    expect(status.textContent).toBe(row.statusText)
+    for (const testId of IDLE_BLOCK_TESTIDS) {
+      expect(screen.queryByTestId(testId), `${testId} is idle-only`).toBeNull()
+    }
 
-  it('does not render either line once a dataset is open', async () => {
-    render(<App />)
-    await open()
-
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
-    expect(screen.queryByTestId('idle-intro')).toBeNull()
-    expect(screen.queryByTestId('idle-engine-line')).toBeNull()
-    expect(screen.queryByTestId('idle-engine-note')).toBeNull()
+    if (row.phase === 'error') {
+      // The alert owns the failure copy and it is the ONLY copy: the status
+      // span is empty in `error` (an unasserted gap until this row existed),
+      // and the open control stays available for another attempt.
+      const alert = screen.getByTestId('open-error')
+      expect(alert.getAttribute('role')).toBe('alert')
+      expect(alert.textContent).toContain('corrupt dataset')
+      expect(screen.getByTestId('open-button').hasAttribute('disabled')).toBe(false)
+    }
   })
 })
 
@@ -278,162 +226,153 @@ describe('R-12 — idle engine explanation', () => {
  * path back through the exact retry label, and keeps the full multi-line
  * engine diagnostic behind a `<details>` disclosure. Raw engine text must never
  * be the visible cause and must never survive as a second visible line.
+ *
+ * A2 — one row per cause class. The classes are the contract: file evidence
+ * ("could not be read"), an unsupported extension, and everything else
+ * (pipeline glue, post-open stage failures, generic rejections) which must stay
+ * CAUSE-NEUTRAL — it may not claim the file was unreadable when the failure
+ * happened after the read, or when the text is not file evidence at all.
  */
-describe('UG-5 — open-failure recovery and technical detail', () => {
+describe('UG-5 — open-failure causes', () => {
   /** A realistic multi-line DuckDB diagnostic for a corrupt file. */
   const CORRUPT_DETAIL =
     "Invalid Input Error: No magic bytes found at end of file 't1'\n" +
     'LINE 1: SELECT * FROM read_parquet(t1)'
+  const UNSUPPORTED_DETAIL =
+    'unsupported dataset format: this engine reads .parquet, .csv, .jsonl and .json files'
+  /** The WASM reader's opaque glue failure — not file evidence (see below). */
+  const GLUE_DETAIL = '_setThrew is not defined'
+  const SCHEMA_DETAIL = 'Binder Error: Referenced column "id" not found in FROM clause!'
+  const DOM_MISSING_FILE =
+    'A requested file or directory could not be found at the time this operation was executed.'
 
-  it('renders a one-line human cause, the exact retry label, and raw detail only in <details>', async () => {
-    h.openError = true
-    h.openErrorMessage = CORRUPT_DETAIL
+  const UNREADABLE_CAUSE =
+    'The file could not be opened. The file could not be read. ' +
+    'It may be corrupt, truncated, or not the format its name suggests.'
+  const UNSUPPORTED_CAUSE =
+    'The file could not be opened. This file type is not supported — ' +
+    'open a .parquet, .csv, .jsonl or .json file.'
+  /** The fallback for every failure that carries no file evidence. */
+  const NEUTRAL_CAUSE = 'The file could not be opened. You can try another file.'
+
+  interface FailureRow {
+    readonly name: string
+    /** Arm the fake boundary that produces the failure. */
+    readonly arm: () => void
+    /** The exact raw text: allowed in the disclosure only. */
+    readonly raw: string
+    /** The visible one-line human cause. */
+    readonly cause: string
+    /** True when the cause must carry no corruption/format claim at all. */
+    readonly neutral: boolean
+  }
+
+  const rows: readonly FailureRow[] = [
+    {
+      name: 'the multi-line corrupt detail as unreadable',
+      arm: () => {
+        h.openError = true
+        h.openErrorMessage = CORRUPT_DETAIL
+      },
+      raw: CORRUPT_DETAIL,
+      cause: UNREADABLE_CAUSE,
+      neutral: false,
+    },
+    {
+      name: 'an unsupported extension as unsupported',
+      arm: () => {
+        h.openError = true
+        h.openErrorMessage = UNSUPPORTED_DETAIL
+      },
+      raw: UNSUPPORTED_DETAIL,
+      cause: UNSUPPORTED_CAUSE,
+      neutral: false,
+    },
+    {
+      // The glue text can also mean an operation collision, so it is not file
+      // evidence: the cause is the neutral fallback, never "could not be read".
+      name: 'the opaque `_setThrew` glue error as neutral',
+      arm: () => {
+        h.openError = true
+        h.openErrorMessage = GLUE_DETAIL
+      },
+      raw: GLUE_DETAIL,
+      cause: NEUTRAL_CAUSE,
+      neutral: true,
+    },
+    {
+      // `openDataFile` catches schema/row-count/view/panel-import failures in
+      // the same handler as file reads. This one is forced AFTER a successful
+      // `open`, so its copy may not claim the file was unreadable — and the
+      // DuckDB `not found` here is a missing column, not a missing file.
+      name: 'a post-open-stage (schema) failure as neutral',
+      arm: () => {
+        h.schemaError = SCHEMA_DETAIL
+      },
+      raw: SCHEMA_DETAIL,
+      cause: NEUTRAL_CAUSE,
+      neutral: true,
+    },
+    {
+      // The ONLY pin of the `errorName` wiring: `getFile()` rejects with a
+      // `DOMException` whose message is a generic sentence, so the NAME is the
+      // only file evidence there is. The open chain stores `error.name` in
+      // `Phase['error']` and the alert renders
+      // `openFailureMessage(phase.message, phase.errorName)`; drop the name
+      // from that wiring and this row falls to the neutral cause and fails.
+      name: 'a DOMException(NotFoundError) on the live path as unreadable',
+      arm: () => {
+        h.openThrown = new DOMException(DOM_MISSING_FILE, 'NotFoundError')
+      },
+      raw: DOM_MISSING_FILE,
+      cause: UNREADABLE_CAUSE,
+      neutral: false,
+    },
+    {
+      name: 'a generic Error rejection on the live path as neutral',
+      arm: () => {
+        h.openThrown = new Error('boom')
+      },
+      raw: 'boom',
+      cause: NEUTRAL_CAUSE,
+      neutral: true,
+    },
+  ]
+
+  it.each(rows)('renders $name and keeps the raw text in the disclosure', async (row) => {
+    row.arm()
     render(<App />)
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
+    await clickOpen()
 
     const alert = await screen.findByTestId('open-error')
     expect(alert.getAttribute('role')).toBe('alert')
 
     // The visible cause is human, single-line, and never the raw diagnostic.
     const cause = screen.getByTestId('open-error-cause')
-    expect(cause.textContent).toBe(
-      'The file could not be opened. The file could not be read. ' +
-        'It may be corrupt, truncated, or not the format its name suggests.',
-    )
+    expect(cause.textContent).toBe(row.cause)
     expect(cause.textContent).not.toMatch(/\r|\n/)
-    expect(cause.textContent).not.toContain('magic bytes')
-
-    // The retry is labelled exactly, with a single U+2026 ellipsis.
-    const retry = screen.getByTestId('open-error-retry')
-    expect(retry.textContent).toBe('Choose a different file…')
-    expect(retry.textContent).not.toContain('...')
+    expect(cause.textContent).not.toContain(row.raw)
+    if (row.neutral) {
+      // Cause-neutral is a claim, not a wording preference: no corruption,
+      // truncation or format verdict may appear for a non-file-evidence class.
+      expect(cause.textContent).not.toMatch(/corrupt|truncated|format/i)
+    }
 
     // The full raw text is behind a collapsed <details>, rendered as text.
     const disclosure = screen.getByTestId('open-error-details') as HTMLDetailsElement
     expect(disclosure.tagName).toBe('DETAILS')
     expect(disclosure.open).toBe(false)
     const detail = screen.getByTestId('open-error-detail')
-    expect(detail.textContent).toBe(CORRUPT_DETAIL)
-    expect(detail.textContent).toContain('\n')
+    expect(detail.tagName).toBe('PRE')
+    expect(detail.textContent).toBe(row.raw)
     expect(detail.parentElement).toBe(disclosure)
 
-    // The existing open control keeps its behaviour; failure stays local.
+    // The retry is labelled exactly (single U+2026 ellipsis) and stays usable.
+    const retry = screen.getByTestId('open-error-retry') as HTMLButtonElement
+    expect(retry.textContent).toBe('Choose a different file…')
+    expect(retry.textContent).not.toContain('...')
+    expect(retry.disabled).toBe(false)
     expect(screen.getByTestId('open-button').hasAttribute('disabled')).toBe(false)
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('error')
-  })
-
-  it('classifies an unsupported extension in the human cause, not the engine text', async () => {
-    h.openError = true
-    h.openErrorMessage =
-      'unsupported dataset format: this engine reads .parquet, .csv, .jsonl and .json files'
-    render(<App />)
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-
-    const cause = await screen.findByTestId('open-error-cause')
-    expect(cause.textContent).toBe(
-      'The file could not be opened. This file type is not supported — ' +
-        'open a .parquet, .csv, .jsonl or .json file.',
-    )
-    expect(cause.textContent).not.toContain('unsupported dataset format')
-  })
-
-  it('keeps the opaque glue error out of the cause and shows it only in the disclosure', async () => {
-    // The WASM reader's `_setThrew is not defined` is not file evidence (the
-    // engine's `op-channel` notes it can also mean operation collisions), so
-    // the cause is the neutral fallback — never "could not be read" — while
-    // the raw text stays available behind the collapsed disclosure.
-    h.openError = true
-    h.openErrorMessage = '_setThrew is not defined'
-    render(<App />)
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-
-    const cause = await screen.findByTestId('open-error-cause')
-    expect(cause.textContent).toBe('The file could not be opened. You can try another file.')
-    expect(cause.textContent).not.toContain('could not be read')
-    expect(cause.textContent).not.toMatch(/corrupt|truncated|format/i)
-    expect(cause.textContent).not.toMatch(/\r|\n/)
-
-    const detail = screen.getByTestId('open-error-detail')
-    expect(detail.textContent).toBe('_setThrew is not defined')
-  })
-
-  it('gives a post-open-stage failure (schema) the same cause-neutral copy', async () => {
-    // `openDataFile` catches schema/row-count/view/panel-import failures in the
-    // same handler as file reads. This schema failure is forced AFTER a
-    // successful `open`, so its cause copy must not claim the file was
-    // unreadable — and the DuckDB `not found` here is a missing column, not a
-    // missing file.
-    const SCHEMA_DETAIL = 'Binder Error: Referenced column "id" not found in FROM clause!'
-    h.schemaError = SCHEMA_DETAIL
-    render(<App />)
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-
-    const cause = await screen.findByTestId('open-error-cause')
-    expect(cause.textContent).toBe('The file could not be opened. You can try another file.')
-    expect(cause.textContent).not.toContain('could not be read')
-    expect(cause.textContent).not.toMatch(/corrupt|truncated|format/i)
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('error')
-    // The engine's own text is only in the technical-detail disclosure.
-    expect(screen.getByTestId('open-error-detail').textContent).toBe(SCHEMA_DETAIL)
-  })
-
-  it('renders the unreadable cause for a DOMException named NotFoundError (live path)', async () => {
-    // `FileSystemFileHandle.getFile()` rejects with a `DOMException` whose
-    // message is a generic sentence — the NAME is the only file evidence. The
-    // open chain stores `error.name` in `Phase['error']` and the alert renders
-    // `openFailureMessage(phase.message, phase.errorName)`, so the LIVE path
-    // must classify as unreadable. Dropping the name fails this pin (the
-    // generic message has no file-shaped spelling).
-    const domMissingFileMessage =
-      'A requested file or directory could not be found at the time this operation was executed.'
-    h.openThrown = new DOMException(domMissingFileMessage, 'NotFoundError')
-    render(<App />)
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-
-    const cause = await screen.findByTestId('open-error-cause')
-    expect(cause.textContent).toBe(
-      'The file could not be opened. The file could not be read. ' +
-        'It may be corrupt, truncated, or not the format its name suggests.',
-    )
-    expect(cause.textContent).not.toBe('The file could not be opened. You can try another file.')
-    expect(cause.textContent).not.toMatch(/\r|\n/)
-    // The generic DOM sentence is not the human cause; it stays behind the
-    // collapsed disclosure only.
-    expect(cause.textContent).not.toContain(domMissingFileMessage)
-    const disclosure = screen.getByTestId('open-error-details') as HTMLDetailsElement
-    expect(disclosure.open).toBe(false)
-    expect(screen.getByTestId('open-error-detail').textContent).toBe(domMissingFileMessage)
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('error')
-  })
-
-  it('stays cause-neutral for a generic Error rejection on the live path', async () => {
-    h.openThrown = new Error('boom')
-    render(<App />)
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-
-    const cause = await screen.findByTestId('open-error-cause')
-    expect(cause.textContent).toBe('The file could not be opened. You can try another file.')
-    expect(cause.textContent).not.toContain('could not be read')
-    expect(cause.textContent).not.toMatch(/corrupt|truncated|not the format/i)
-    expect(screen.getByTestId('open-error-detail').textContent).toBe('boom')
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('error')
   })
 
@@ -442,9 +381,7 @@ describe('UG-5 — open-failure recovery and technical detail', () => {
     h.openErrorMessage = CORRUPT_DETAIL
     render(<App />)
 
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
+    await clickOpen()
     await screen.findByTestId('open-error-retry')
     expect(h.pickerCalls).toBe(1)
 
@@ -463,80 +400,93 @@ describe('UG-5 — open-failure recovery and technical detail', () => {
   })
 })
 
-describe('R-05 — bundled example entry', () => {
-  it('offers the exact idle copy and opens the bundled file without invoking the picker', async () => {
+/**
+ * R-05 bundled example entry (A5): the example control opens the fixture
+ * WITHOUT the picker, while the primary control always goes through it. The
+ * file name/size the example produces are the fake's own values, so they are
+ * not asserted; the picker-call count IS the claim, and it is the same claim
+ * the (deleted) primary-control pin made.
+ */
+describe('R-05 — entry points', () => {
+  it.each([
+    { button: 'example-data-button', pickerCalls: 0 },
+    { button: 'open-button', pickerCalls: 1 },
+  ])('reaches ready from $button with $pickerCalls picker call(s)', async (row) => {
     render(<App />)
 
-    expect(screen.getByTestId('example-data-button').textContent).toBe('Try with example data')
-    expect(screen.getByTestId('example-data-helper').textContent).toBe(
-      'Explore nested fields with a small synthetic example.',
-    )
-
     await act(async () => {
-      fireEvent.click(screen.getByTestId('example-data-button'))
+      fireEvent.click(screen.getByTestId(row.button))
     })
     await screen.findByTestId('schema-section')
 
-    expect(h.pickerCalls).toBe(0)
+    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
+    expect(h.pickerCalls).toBe(row.pickerCalls)
     expect(h.openCalls).toHaveLength(1)
-    const opened = h.openCalls[0]
-    expect(opened?.name).toBe('nested.jsonl')
-    const file = await opened?.getFile()
-    expect(file?.name).toBe('nested.jsonl')
-    expect(file?.size).toBeGreaterThan(0)
-    expect(screen.queryByTestId('example-data-button')).toBeNull()
-    expect(screen.queryByTestId('example-data-helper')).toBeNull()
-  })
-
-  it('keeps the primary control on the existing picker path', async () => {
-    render(<App />)
-    await open()
-
-    expect(h.pickerCalls).toBe(1)
-    expect(h.openCalls).toHaveLength(1)
-    expect(h.openCalls[0]?.name).toBe('open-status.jsonl')
   })
 })
 
+/**
+ * ux-2 phase copy (A3): `data-phase` carries the machine token and the visible
+ * text is human copy only — the raw `phase.kind` never reaches the screen.
+ * `ready` folds its state into `table-info` and `error` into the alert, so both
+ * render an empty status span.
+ */
 describe('ux-2 — human open/status copy', () => {
-  it('pins the opening state: human copy + the raw phase token on data-phase only', async () => {
-    h.deferOpen = true
+  interface PhaseCopyRow {
+    readonly phase: 'idle' | 'opening' | 'ready' | 'error'
+    /** Visible `open-status` copy (empty where another surface owns the state). */
+    readonly statusText: string
+    readonly drive: (() => Promise<void>) | null
+  }
+
+  const rows: readonly PhaseCopyRow[] = [
+    { phase: 'idle', statusText: 'No file open', drive: null },
+    {
+      phase: 'opening',
+      // `open` never settles here, so the app is parked in `opening`.
+      statusText: 'Opening…',
+      drive: async () => {
+        h.deferOpen = true
+        await clickOpen()
+      },
+    },
+    { phase: 'ready', statusText: '', drive: open },
+    {
+      phase: 'error',
+      statusText: '',
+      drive: async () => {
+        h.openError = true
+        await clickOpen()
+        await screen.findByTestId('open-error')
+      },
+    },
+  ]
+
+  it.each(rows)('renders human copy in $phase, never the raw phase token', async (row) => {
     render(<App />)
+    if (row.drive !== null) await row.drive()
 
-    const idle = screen.getByTestId('open-status')
-    expect(idle.getAttribute('data-phase')).toBe('idle')
-    expect(idle.textContent).toBe('No file open')
+    const status = screen.getByTestId('open-status')
+    expect(status.getAttribute('data-phase')).toBe(row.phase)
+    expect(status.textContent).toBe(row.statusText)
+    // The raw token lives on the attribute only, never in visible copy.
+    expect(status.textContent).not.toContain(row.phase)
 
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-
-    // `open` never settles, so the app is parked in `opening`; the visible
-    // copy must be human, not the raw `phase.kind` token.
-    const opening = screen.getByTestId('open-status')
-    expect(opening.getAttribute('data-phase')).toBe('opening')
-    expect(opening.textContent).toBe('Opening…')
+    if (row.phase === 'ready') {
+      // The info line is human and drops the engine handle. Shape-asserted
+      // rather than pinned to exact digits: exact singularisation is covered
+      // separately below.
+      expect(screen.getByTestId('table-info').textContent).toMatch(
+        /^Dataset · \d+ rows? · \d+ columns?$/,
+      )
+      expect(screen.queryByTestId('open-table-id')).toBeNull()
+    }
   })
 
-  it('renders human copy + a stable data-phase token, never the raw phase.kind', async () => {
+  it('singularises the table info line for a single row', async () => {
     render(<App />)
-
-    const idle = screen.getByTestId('open-status')
-    expect(idle.getAttribute('data-phase')).toBe('idle')
-    expect(idle.textContent).toBe('No file open')
-
     await open()
-
-    const ready = screen.getByTestId('open-status')
-    expect(ready.getAttribute('data-phase')).toBe('ready')
-    expect(screen.queryByTestId('example-data-button')).toBeNull()
-    // The raw token must never reach visible copy (`ready` folds into the
-    // info line below).
-    expect(ready.textContent).toBe('')
-
-    // The info line is human and drops the engine handle.
-    expect(screen.getByTestId('table-info').textContent).toBe('Dataset · 1 rows · 3 columns')
-    expect(screen.queryByTestId('open-table-id')).toBeNull()
+    expect(screen.getByTestId('table-info').textContent).toBe('Dataset · 1 row · 3 columns')
   })
 })
 
@@ -561,7 +511,7 @@ describe('ux-10 — open-completion announcement + focus move', () => {
  * ug-21 pins: the opening state exposes an indeterminate progress affordance
  * and a Cancel control. Cancel reuses the dataset-session token guard
  * (`beginSession`) and returns the NORMAL idle frame; a late result from the
- * cancelled open is dropped. Idle/ready/error render neither affordance.
+ * cancelled open is dropped.
  */
 describe('ug-21 — opening progress and cancel', () => {
   it('renders an indeterminate, named progress affordance and a named Cancel control while opening', async () => {
@@ -572,9 +522,7 @@ describe('ug-21 — opening progress and cancel', () => {
     expect(screen.queryByTestId('open-progress')).toBeNull()
     expect(screen.queryByTestId('open-cancel')).toBeNull()
 
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
+    await clickOpen()
 
     const opening = screen.getByTestId('open-status')
     expect(opening.getAttribute('data-phase')).toBe('opening')
@@ -606,9 +554,7 @@ describe('ug-21 — opening progress and cancel', () => {
     h.deferOpen = true
     render(<App />)
 
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
+    await clickOpen()
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('opening')
     expect(h.openResolvers).toHaveLength(1)
 
@@ -644,9 +590,7 @@ describe('ug-21 — opening progress and cancel', () => {
 
     // A subsequent open behaves exactly as today and reaches ready.
     h.deferOpen = false
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
+    await clickOpen()
     await screen.findByTestId('schema-section')
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
     expect(screen.queryByTestId('open-progress')).toBeNull()
@@ -655,27 +599,24 @@ describe('ug-21 — opening progress and cancel', () => {
     expect(h.openCalls).toHaveLength(2)
   })
 
-  it('renders neither affordance in idle, ready or error', async () => {
+  // A4 — the affordances are opening-only: one row per phase that must not show
+  // them (the opening row above owns the positive half).
+  it.each([
+    { phase: 'idle' as const, drive: null },
+    {
+      phase: 'error' as const,
+      drive: async () => {
+        h.openError = true
+        await clickOpen()
+        await screen.findByTestId('open-error')
+      },
+    },
+    { phase: 'ready' as const, drive: open },
+  ])('renders neither affordance in $phase', async (row) => {
     render(<App />)
-    expect(screen.queryByTestId('open-progress')).toBeNull()
-    expect(screen.queryByTestId('open-cancel')).toBeNull()
+    if (row.drive !== null) await row.drive()
 
-    cleanup()
-    h.openError = true
-    render(<App />)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('open-button'))
-    })
-    await screen.findByTestId('open-error')
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('error')
-    expect(screen.queryByTestId('open-progress')).toBeNull()
-    expect(screen.queryByTestId('open-cancel')).toBeNull()
-
-    cleanup()
-    h.openError = false
-    render(<App />)
-    await open()
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
+    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe(row.phase)
     expect(screen.queryByTestId('open-progress')).toBeNull()
     expect(screen.queryByTestId('open-cancel')).toBeNull()
   })

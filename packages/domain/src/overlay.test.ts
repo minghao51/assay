@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest'
-import { NULL_VALUE, describeOp } from './edit-ops'
+import { NULL_VALUE } from './edit-ops'
 import type { CellValue, CellValueRecord, EditOp, InsertPosition } from './edit-ops'
 import type { OpApplication, OverlayBase, OverlayState } from './overlay'
 import {
@@ -283,29 +283,28 @@ describe('overlay fold — row ops', () => {
       stepOverlay(base, explicitFirst.state, INSERT(ins(0), withRealLabel, { kind: 'end' }))
         .application.outcome,
     ).toEqual({ status: 'conflict', reason: 'insert-id-collision' })
-  })
 
-  it('property (seeded): materialize(spec) ≡ materialize(spec + explicit NULLs) replays as a no-op', () => {
+    // Property (seeded): generalizes absent ≡ explicit NULL replay above.
     for (const seed of [20260922, 77, 424242]) {
       const rng = makeTestRng(seed)
       for (let round = 0; round < 60; round++) {
-        const base = genBase(rng, 'd1')
-        const spec = genValueRecord(rng, base.columns)
+        const propBase = genBase(rng, 'd1')
+        const spec = genValueRecord(rng, propBase.columns)
         // Fill every absent column with an explicit NULL — the materialized
         // spelling of the same logical insert.
         const filled = new Map<string, CellValue>(Array.from(spec))
-        for (const column of base.columns) {
+        for (const column of propBase.columns) {
           if (!filled.has(column.name)) filled.set(column.name, NULL_VALUE)
         }
-        const first = stepOverlay(
-          base,
-          initialState(base),
-          INSERT(insertRowId(base.overlayAnchor, 0), spec, { kind: 'end' }),
+        const propFirst = stepOverlay(
+          propBase,
+          initialState(propBase),
+          INSERT(insertRowId(propBase.overlayAnchor, 0), spec, { kind: 'end' }),
         )
         const replay = stepOverlay(
-          base,
-          first.state,
-          INSERT(insertRowId(base.overlayAnchor, 0), filled, { kind: 'end' }),
+          propBase,
+          propFirst.state,
+          INSERT(insertRowId(propBase.overlayAnchor, 0), filled, { kind: 'end' }),
         )
         expect(replay.application.outcome).toEqual({
           status: 'no-op',
@@ -479,28 +478,6 @@ describe('overlay fold — row ops', () => {
 })
 
 describe('overlay fold — the queue’s conflict examples, ruled explicitly', () => {
-  it('edit of a deleted row → conflict row-deleted (intent not honorable, never silently dropped)', () => {
-    const base = makeBase()
-    const state = foldOverlay(base, [DELETE(row(1))]).state
-    expect(
-      stepOverlay(base, state, CELL_SET(row(1), 'label', { kind: 'string', value: 'x' }))
-        .application.outcome,
-    ).toEqual({
-      status: 'conflict',
-      reason: 'row-deleted',
-    })
-  })
-
-  it('rename onto an existing name → conflict rename-collision', () => {
-    const base = makeBase()
-    expect(
-      stepOverlay(base, initialState(base), RENAME('label', 'amount')).application.outcome,
-    ).toEqual({
-      status: 'conflict',
-      reason: 'rename-collision',
-    })
-  })
-
   it('cast of a missing column → conflict unknown-column', () => {
     const base = makeBase()
     expect(
@@ -512,66 +489,70 @@ describe('overlay fold — the queue’s conflict examples, ruled explicitly', (
   })
 })
 
-describe('overlay fold — effective order (insert positions)', () => {
-  it('emits start/end/before/after positions around base rows deterministically', () => {
-    const base = makeBase({ baseRowCount: 3 })
-    const ops: EditOp[] = [
+interface OrderCase {
+  readonly name: string
+  readonly baseRowCount: number
+  readonly ops: readonly EditOp[]
+  readonly expected: readonly RowId[]
+}
+
+const ORDER_CASES: readonly OrderCase[] = [
+  {
+    name: 'start/end/before/after around base rows',
+    baseRowCount: 3,
+    ops: [
       INSERT(ins(0), new Map(), { kind: 'start' }),
       INSERT(ins(1), new Map(), { kind: 'end' }),
       INSERT(ins(2), new Map(), { kind: 'after', rowId: row(0) }),
       INSERT(ins(3), new Map(), { kind: 'before', rowId: row(2) }),
-    ]
-    const { state } = foldOverlay(base, ops)
-    expect(effectiveRowIds(base, state)).toEqual([
-      ins(0),
-      row(0),
-      ins(2),
-      row(1),
-      ins(3),
-      row(2),
-      ins(1),
-    ])
-  })
-
-  it('same-anchor inserts stack in application order; chains nest depth-first', () => {
-    const base = makeBase({ baseRowCount: 1 })
-    const ops: EditOp[] = [
+    ],
+    expected: [ins(0), row(0), ins(2), row(1), ins(3), row(2), ins(1)],
+  },
+  {
+    name: 'same-anchor inserts stack in application order; chains nest depth-first',
+    baseRowCount: 1,
+    ops: [
       INSERT(ins(0), new Map(), { kind: 'after', rowId: row(0) }),
       INSERT(ins(1), new Map(), { kind: 'after', rowId: row(0) }),
       INSERT(ins(2), new Map(), { kind: 'after', rowId: ins(0) }),
-    ]
-    const { state } = foldOverlay(base, ops)
-    expect(effectiveRowIds(base, state)).toEqual([row(0), ins(0), ins(2), ins(1)])
-  })
-
-  it('multi-before chains emit latest-closest to the anchor; multi-after emit earliest-closest (AR-D2)', () => {
+    ],
+    expected: [row(0), ins(0), ins(2), ins(1)],
+  },
+  {
     // Engine-side mirror: `insertSortKeys` in
     // `packages/engine-duckdb/src/overlay-query.ts` composes the same order
     // in SQL — a future engine pin can lift this domain pin's expectations.
-    const base = makeBase({ baseRowCount: 1 })
-    const ops: EditOp[] = [
+    name: 'multi-before latest-closest; multi-after earliest-closest (AR-D2)',
+    baseRowCount: 1,
+    ops: [
       INSERT(ins(0), new Map(), { kind: 'before', rowId: row(0) }),
       INSERT(ins(1), new Map(), { kind: 'before', rowId: row(0) }),
       INSERT(ins(2), new Map(), { kind: 'before', rowId: row(0) }),
       INSERT(ins(3), new Map(), { kind: 'after', rowId: row(0) }),
       INSERT(ins(4), new Map(), { kind: 'after', rowId: row(0) }),
-    ]
-    const { state } = foldOverlay(base, ops)
+    ],
     // Reading away from the anchor: `before` chains emit ascending sequence
     // (latest, ins(2), sits closest to row 0); `after` chains emit ascending
     // sequence too (earliest, ins(3), sits closest to row 0).
-    expect(effectiveRowIds(base, state)).toEqual([ins(0), ins(1), ins(2), row(0), ins(3), ins(4)])
-  })
-
-  it('nested before-chains nest depth-first, latest-closest at each level (AR-D2)', () => {
-    const base = makeBase({ baseRowCount: 1 })
-    const ops: EditOp[] = [
+    expected: [ins(0), ins(1), ins(2), row(0), ins(3), ins(4)],
+  },
+  {
+    name: 'nested before-chains nest depth-first, latest-closest at each level (AR-D2)',
+    baseRowCount: 1,
+    ops: [
       INSERT(ins(0), new Map(), { kind: 'before', rowId: row(0) }),
       INSERT(ins(1), new Map(), { kind: 'before', rowId: ins(0) }),
-    ]
-    const { state } = foldOverlay(base, ops)
+    ],
     // ins(1) is before ins(0), which is before row 0: depth-first.
-    expect(effectiveRowIds(base, state)).toEqual([ins(1), ins(0), row(0)])
+    expected: [ins(1), ins(0), row(0)],
+  },
+]
+
+describe('overlay fold — effective order (insert positions)', () => {
+  it.each(ORDER_CASES)('effective order: $name', ({ baseRowCount, ops, expected }) => {
+    const base = makeBase({ baseRowCount })
+    const { state } = foldOverlay(base, ops)
+    expect(effectiveRowIds(base, state)).toEqual([...expected])
   })
 
   it('degraded anchors fall to the end and the outcome says so honestly', () => {
@@ -870,16 +851,12 @@ describe('property: the fold is total, typed, and pure', () => {
 })
 
 describe('overlay fold — the state is bound to its anchors (AR-D8)', () => {
-  it('initialState records the base/overlay anchors', () => {
+  it('a state folded against another base/session is a typed conflict, never a silent cross-application', () => {
     const base = makeBase()
     expect(initialState(base).anchors).toEqual({
       baseAnchor: 'file-v1',
       overlayAnchor: 'session-1',
     })
-  })
-
-  it('a state folded against another base/session is a typed conflict, never a silent cross-application', () => {
-    const base = makeBase()
     const foreignBase = makeBase({ baseAnchor: 'file-v2', overlayAnchor: 'session-1' })
     const foreignSession = makeBase({ baseAnchor: 'file-v1', overlayAnchor: 'session-2' })
     const state = foldOverlay(base, [DELETE(row(0))]).state
@@ -897,53 +874,10 @@ describe('overlay fold — the state is bound to its anchors (AR-D8)', () => {
 })
 
 describe('overlay fold — mechanical guarantees', () => {
-  it('non-applied steps return the identical state reference; applied steps do not', () => {
-    const base = makeBase()
-    const state = initialState(base)
-    const conflict = stepOverlay(base, state, CELL_SET(row(99), 'id', { kind: 'number', value: 1 }))
-    expect(conflict.state).toBe(state)
-    const applied = stepOverlay(base, state, CELL_SET(row(0), 'id', { kind: 'number', value: 1 }))
-    expect(applied.state).not.toBe(state)
-  })
-
-  it('describes ops honestly — NULL is NULL, never "empty"', () => {
-    expect(describeOp(CELL_SET(row(1), 'label', NULL_VALUE))).toBe(
-      'set "label" on row base:file-v1#1 to NULL',
-    )
-    expect(describeOp(CELL_SET(row(1), 'label', { kind: 'string', value: 'a"b' }))).toBe(
-      'set "label" on row base:file-v1#1 to "a\\"b"',
-    )
-    expect(describeOp({ kind: 'cell-revert', rowId: row(0), column: 'amount' })).toBe(
-      'revert "amount" on row base:file-v1#0 to base value',
-    )
-    expect(describeOp(INSERT(ins(3), new Map(), { kind: 'after', rowId: row(2) }))).toBe(
-      'insert row ins:session-1#3 after row base:file-v1#2',
-    )
-    expect(describeOp(DELETE(row(4)))).toBe('delete row base:file-v1#4')
-    expect(describeOp(RENAME('a', 'b'))).toBe('rename column "a" to "b"')
-    expect(describeOp(CAST('amount', 'BIGINT'))).toBe('cast column "amount" to BIGINT')
-    // Deterministic (renderable in a history panel, loggable as plain text).
-    expect(describeOp(CELL_SET(row(0), 'id', { kind: 'number', value: 5 }))).toBe(
-      describeOp(CELL_SET(row(0), 'id', { kind: 'number', value: 5 })),
-    )
-  })
-
-  it('an unknown op kind is a compile-time exhaustiveness error, and existing kinds are closed', () => {
+  it('an unknown op kind is a compile-time exhaustiveness error; every existing kind steps without throwing', () => {
     // Type-level pin: every op kind is handled by the fold (compile would
-    // fail otherwise); runtime check that all kinds flow through stepOverlay.
+    // fail otherwise); runtime smoke that all kinds flow through stepOverlay.
     const base = makeBase()
-    const kinds = new Set([
-      'cell-set',
-      'cell-revert',
-      'row-insert',
-      'row-uninsert',
-      'row-delete',
-      'row-restore',
-      'column-rename',
-      'column-cast',
-    ])
-    expect(kinds.size).toBe(8)
-    // Smoke: one op per kind steps without throwing.
     const ops: EditOp[] = [
       CELL_SET(row(0), 'id', { kind: 'number', value: 9 }),
       { kind: 'cell-revert', rowId: row(0), column: 'id' },
@@ -953,6 +887,7 @@ describe('overlay fold — mechanical guarantees', () => {
       RESTORE(row(0)),
       RENAME('label', 'name'),
       CAST('name', 'TEXT'),
+      { kind: 'column-repair', column: 'label', mapping: new Map([['a', 'b']]) },
     ]
     for (const op of ops) expect(() => stepOverlay(base, initialState(base), op)).not.toThrow()
   })

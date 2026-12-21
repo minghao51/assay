@@ -68,20 +68,21 @@ describe('pickDataFile — File System Access branch', () => {
     }
   })
 
-  test('resolves null when the user cancels the native dialog (AbortError)', async () => {
-    const picked = await pickDataFile({
-      capabilities: withFilePicker,
+  test.each([
+    {
+      name: 'the user cancels the native dialog (AbortError)',
       showOpenFilePicker: async () => {
         throw new DOMException('user aborted the picker', 'AbortError')
       },
-    })
-    expect(picked).toBeNull()
-  })
-
-  test('resolves null when the picker resolves no handle, without touching the source', async () => {
+    },
+    {
+      name: 'the picker resolves no handle, without touching the source',
+      showOpenFilePicker: async () => [],
+    },
+  ])('resolves null when $name', async ({ showOpenFilePicker }) => {
     const picked = await pickDataFile({
       capabilities: withFilePicker,
-      showOpenFilePicker: async () => [],
+      showOpenFilePicker,
     })
     expect(picked).toBeNull()
   })

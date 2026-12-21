@@ -239,7 +239,7 @@ describe('history — undo → new op → redo is branch truncation (the ruling)
     )
   })
 
-  it('truncation never mutates: the pre-branch history object stays intact', () => {
+  it('truncation and snapshot immutability: the pre-branch history object stays intact and no operation mutates input', () => {
     const base = makeBase()
     let history = emptyHistory()
     history = appendOp(base, history, CELL_SET(row(0), 'id', { kind: 'number', value: 1 })).history
@@ -252,13 +252,8 @@ describe('history — undo → new op → redo is branch truncation (the ruling)
     expect(history.entries.length).toBe(2)
     expect(branched.history.entries.length).toBe(2)
     expect(branched.history.entries[0]).toBe(history.entries[0]) // shared prefix by reference
-  })
-})
 
-describe('history — immutability and purity', () => {
-  it('no operation mutates the input history (deep snapshot pin)', () => {
-    const base = makeBase()
-    let history = emptyHistory()
+    history = emptyHistory()
     for (const op of [
       CELL_SET(row(0), 'id', { kind: 'number', value: 1 }),
       INSERT(ins(0)),
@@ -272,12 +267,12 @@ describe('history — immutability and purity', () => {
       history = result.history
     }
     const beforeUndo = structuredClone(history)
-    const undone = undo(history)
+    const undoneAgain = undo(history)
     expect(history).toEqual(beforeUndo)
-    expect(undone.history).not.toBe(history)
-    const beforeRedo = structuredClone(undone.history)
-    const redone = redo(undone.history)
-    expect(undone.history).toEqual(beforeRedo)
+    expect(undoneAgain.history).not.toBe(history)
+    const beforeRedo = structuredClone(undoneAgain.history)
+    const redone = redo(undoneAgain.history)
+    expect(undoneAgain.history).toEqual(beforeRedo)
     expect(redone.history.cursor).toBe(beforeRedo.cursor + 1)
   })
 })

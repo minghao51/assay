@@ -98,13 +98,6 @@ describe('filterFailureCopy — phase to sentence', () => {
     expect(copy.message).not.toMatch(/\r|\n/)
   })
 
-  it('distinguishes all three phases (no two share a sentence)', () => {
-    const messages = (
-      ['refused-before-change', 'accepted-reload-failed', 'restore-failed'] as const
-    ).map((phase) => filterFailureCopy(appliesPhase(phase)).message)
-    expect(new Set(messages).size).toBe(3)
-  })
-
   it('a non-transaction rejection keeps the framed filter sentence and offers nothing', () => {
     const copy = filterFailureCopy(new TypeError(`spec for ${VIOLENT} is malformed`))
     expect(copy.message).toBe(

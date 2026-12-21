@@ -106,11 +106,45 @@ describe('sqlNumberLiteral — exact shortest renderings', () => {
       expect(Number(sqlNumberLiteral(value))).toBe(value)
     }
   })
+})
 
-  it('asserts the finite precondition (unreachable via compileContract, which pre-rejects)', () => {
-    expect(() => sqlNumberLiteral(Number.NaN)).toThrow(/non-finite/)
-    expect(() => sqlNumberLiteral(Number.POSITIVE_INFINITY)).toThrow(/non-finite/)
-    expect(() => sqlNumberLiteral(Number.NEGATIVE_INFINITY)).toThrow(/non-finite/)
+describe('literal preconditions — caller-bug numbers', () => {
+  // NaN/Infinity and non-safe integers cannot reach the compiler
+  // (compileContract pre-rejects them); these pin the helpers' own
+  // preconditions.
+  it.each([
+    {
+      label: 'sqlNumberLiteral(NaN) (unreachable via compileContract, which pre-rejects)',
+      run: () => sqlNumberLiteral(Number.NaN),
+      expected: /non-finite/,
+    },
+    {
+      label: 'sqlNumberLiteral(Infinity)',
+      run: () => sqlNumberLiteral(Number.POSITIVE_INFINITY),
+      expected: /non-finite/,
+    },
+    {
+      label: 'sqlNumberLiteral(-Infinity)',
+      run: () => sqlNumberLiteral(Number.NEGATIVE_INFINITY),
+      expected: /non-finite/,
+    },
+    {
+      label: 'sqlIntegerLiteral(1.5)',
+      run: () => sqlIntegerLiteral(1.5),
+      expected: /safe integer/,
+    },
+    {
+      label: 'sqlIntegerLiteral(2 ** 53)',
+      run: () => sqlIntegerLiteral(2 ** 53),
+      expected: /safe integer/,
+    },
+    {
+      label: 'sqlIntegerLiteral(NaN)',
+      run: () => sqlIntegerLiteral(Number.NaN),
+      expected: /safe integer/,
+    },
+  ])('$label throws its precondition', ({ run, expected }) => {
+    expect(run).toThrow(expected)
   })
 })
 
@@ -123,12 +157,6 @@ describe('sqlIntegerLiteral — safe integers only', () => {
     [-5, '-5'],
   ])('%s → %s', (value, expected) => {
     expect(sqlIntegerLiteral(value)).toBe(expected)
-  })
-
-  it('asserts the safe-integer precondition', () => {
-    expect(() => sqlIntegerLiteral(1.5)).toThrow(/safe integer/)
-    expect(() => sqlIntegerLiteral(2 ** 53)).toThrow(/safe integer/)
-    expect(() => sqlIntegerLiteral(Number.NaN)).toThrow(/safe integer/)
   })
 })
 

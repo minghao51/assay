@@ -334,71 +334,98 @@ describe('CSV review — the surface and its promises', () => {
 })
 
 describe('CSV review — the sniff and effective-option disclosure (ADR 0049 item 6)', () => {
-  it('renders every disclosed dialect field, the column list and the prompt as text', async () => {
-    mount()
-    await waitForSample()
-    const sniff = textOf('csv-review-sniff')
-    expect(sniff).toContain(APPROVED.sniffHeading)
-    expect(sniff).toContain(APPROVED.sniffNote)
-    expect(textOf('csv-review-sniff-delimiter')).toBe(';')
-    // B02: the sniffer's `(empty)` is never rendered literally. An unset quote
-    // or escape is an ABSENT INFERENCE (the reader's default still applies), so
-    // it must not claim None; a comment with no prefix genuinely is disabled.
-    expect(textOf('csv-review-sniff-quote')).toBe(APPROVED.notInferred)
-    expect(textOf('csv-review-sniff-escape')).toBe(APPROVED.notInferred)
-    expect(textOf('csv-review-sniff-newline')).toBe('\\n')
-    expect(textOf('csv-review-sniff-comment')).toBe(APPROVED.noneValue)
-    expect(textOf('csv-review-sniff-skip')).toBe('0')
-    expect(textOf('csv-review-sniff-header')).toBe(APPROVED.yes)
-    expect(textOf('csv-review-sniff-dateformat')).toBe(APPROVED.notInferred)
-    expect(textOf('csv-review-sniff-timestampformat')).toBe(APPROVED.notInferred)
-    // The literal wire sentinel reaches no screen at all.
-    expect(textOf('csv-review-sniff')).not.toContain('(empty)')
-    const columns = screen.getAllByTestId('csv-review-sniff-column')
-    expect(columns.map((column) => column.textContent)).toEqual(['id BIGINT', 'note VARCHAR'])
-    expect(sniff).toContain(APPROVED.sniffColumnsHeading)
-    expect(sniff).toContain(APPROVED.sniffPromptHeading)
-    expect(sniff).toContain(APPROVED.sniffPromptNote)
-    expect(textOf('csv-review-sniff-prompt')).toBe("read_csv('preview_p1', delim = ';')")
-  })
+  const SNIFF_DISCLOSURE_CASES: readonly (readonly [
+    string,
+    () => Promise<EngineCsvPreviewResult>,
+    readonly (readonly [string, string])[],
+    (() => void) | undefined,
+  ])[] = [
+    [
+      'the engine unset (empty) payload',
+      () => Promise.resolve(previewResult()),
+      [
+        ['csv-review-sniff-delimiter', ';'],
+        // B02: the sniffer's `(empty)` is never rendered literally. An unset
+        // quote or escape is an ABSENT INFERENCE (the reader's default still
+        // applies), so it must not claim None; a comment with no prefix
+        // genuinely is disabled.
+        ['csv-review-sniff-quote', APPROVED.notInferred],
+        ['csv-review-sniff-escape', APPROVED.notInferred],
+        ['csv-review-sniff-newline', '\\n'],
+        ['csv-review-sniff-comment', APPROVED.noneValue],
+        ['csv-review-sniff-skip', '0'],
+        ['csv-review-sniff-header', APPROVED.yes],
+        ['csv-review-sniff-dateformat', APPROVED.notInferred],
+        ['csv-review-sniff-timestampformat', APPROVED.notInferred],
+      ],
+      () => {
+        const sniff = textOf('csv-review-sniff')
+        expect(sniff).toContain(APPROVED.sniffHeading)
+        expect(sniff).toContain(APPROVED.sniffNote)
+        // The literal wire sentinel reaches no screen at all.
+        expect(sniff).not.toContain('(empty)')
+        const columns = screen.getAllByTestId('csv-review-sniff-column')
+        expect(columns.map((column) => column.textContent)).toEqual(['id BIGINT', 'note VARCHAR'])
+        expect(sniff).toContain(APPROVED.sniffColumnsHeading)
+        expect(sniff).toContain(APPROVED.sniffPromptHeading)
+        expect(sniff).toContain(APPROVED.sniffPromptNote)
+        expect(textOf('csv-review-sniff-prompt')).toBe("read_csv('preview_p1', delim = ';')")
+      },
+    ],
+    [
+      'a disabled-by-option payload',
+      // The raw payload is the same `(empty)` in both cases — only the option
+      // set the read composed can tell "turned off" from "not inferred".
+      () => Promise.resolve(previewResult({ effectiveOptions: { quote: '', comment: '' } })),
+      [
+        ['csv-review-sniff-quote', APPROVED.noneValue],
+        ['csv-review-sniff-comment', APPROVED.noneValue],
+        ['csv-review-sniff-escape', APPROVED.notInferred],
+        // The effective-option disclosure shows the disabled settings, not blanks.
+        ['csv-review-effective-quote', APPROVED.noneValue],
+        ['csv-review-effective-comment', APPROVED.noneValue],
+      ],
+      undefined,
+    ],
+    [
+      'a quoted CRLF payload',
+      () =>
+        Promise.resolve(
+          previewResult({
+            sniff: {
+              ...previewResult().sniff,
+              quote: '"',
+              escape: '"',
+              newLineDelimiter: '\\r\\n',
+              comment: '#',
+              dateFormat: '%Y-%m-%d',
+              timestampFormat: null,
+            },
+          }),
+        ),
+      [
+        ['csv-review-sniff-quote', '"'],
+        ['csv-review-sniff-escape', '"'],
+        ['csv-review-sniff-newline', '\\r\\n'],
+        ['csv-review-sniff-comment', '#'],
+        ['csv-review-sniff-dateformat', '%Y-%m-%d'],
+        ['csv-review-sniff-timestampformat', APPROVED.notInferred],
+      ],
+      undefined,
+    ],
+  ]
 
-  it('says None only for a disabled setting, never for an unset/inferred field (B02)', async () => {
-    mount(() => Promise.resolve(previewResult({ effectiveOptions: { quote: '', comment: '' } })))
-    await waitForSample()
-    // The raw payload is the same `(empty)` in both cases — only the option set
-    // the read composed can tell "turned off" from "not inferred".
-    expect(textOf('csv-review-sniff-quote')).toBe(APPROVED.noneValue)
-    expect(textOf('csv-review-sniff-comment')).toBe(APPROVED.noneValue)
-    expect(textOf('csv-review-sniff-escape')).toBe(APPROVED.notInferred)
-    // The effective-option disclosure shows the disabled settings, not blanks.
-    expect(textOf('csv-review-effective-quote')).toBe(APPROVED.noneValue)
-    expect(textOf('csv-review-effective-comment')).toBe(APPROVED.noneValue)
-  })
-
-  it('renders the real values of a quoted CRLF payload as values', async () => {
-    mount(() =>
-      Promise.resolve(
-        previewResult({
-          sniff: {
-            ...previewResult().sniff,
-            quote: '"',
-            escape: '"',
-            newLineDelimiter: '\\r\\n',
-            comment: '#',
-            dateFormat: '%Y-%m-%d',
-            timestampFormat: null,
-          },
-        }),
-      ),
-    )
-    await waitForSample()
-    expect(textOf('csv-review-sniff-quote')).toBe('"')
-    expect(textOf('csv-review-sniff-escape')).toBe('"')
-    expect(textOf('csv-review-sniff-newline')).toBe('\\r\\n')
-    expect(textOf('csv-review-sniff-comment')).toBe('#')
-    expect(textOf('csv-review-sniff-dateformat')).toBe('%Y-%m-%d')
-    expect(textOf('csv-review-sniff-timestampformat')).toBe(APPROVED.notInferred)
-  })
+  it.each(SNIFF_DISCLOSURE_CASES)(
+    'renders the %s sniff and effective-option disclosure as text',
+    async (_label, respond, fields, extra) => {
+      mount(respond)
+      await waitForSample()
+      for (const [testId, expected] of fields) {
+        expect(textOf(testId)).toBe(expected)
+      }
+      extra?.()
+    },
+  )
 
   it('states the effective option set the sample read composed, sample_size included', async () => {
     mount(() =>
@@ -530,37 +557,57 @@ describe('CSV review — D3, the per-file header rename list (verified or absent
     })
   }
 
-  it('shows the file own rename list before adoption, and nothing else', async () => {
-    const harness = mount(() => Promise.resolve(dupHeaderResult()), 'idle', DUP_HEADER)
-    await waitForSample()
-    await waitForList()
-    expect(pairs()).toEqual([
-      `${APPROVED.renameEmpty} ${APPROVED.renameArrow} column1`,
-      `id ${APPROVED.renameArrow} id_1`,
-    ])
-    const disclosure = textOf('csv-review-meaning-renames')
-    expect(disclosure).toContain(APPROVED.headerRenamesList)
-    // The list REPLACES the behaviour sentence; it does not sit beside it.
-    expect(disclosure).not.toContain(APPROVED.headerRenames)
-    // Still disclosed before adoption: the list is not a state gate.
-    expect(button('csv-review-adopt').disabled).toBe(false)
-    expect(harness.onAdopt).not.toHaveBeenCalled()
-    expect(surfaceText()).not.toMatch(PROHIBITED_WORDING)
-  })
+  const RENAME_LIST_CASES: readonly (readonly [
+    string,
+    () => Promise<EngineCsvPreviewResult>,
+    string,
+    readonly string[],
+    readonly string[],
+  ])[] = [
+    [
+      'shows the file own rename list before adoption, and nothing else',
+      () => Promise.resolve(dupHeaderResult()),
+      DUP_HEADER,
+      [
+        `${APPROVED.renameEmpty} ${APPROVED.renameArrow} column1`,
+        `id ${APPROVED.renameArrow} id_1`,
+      ],
+      [],
+    ],
+    [
+      'reads a header record that holds a quoted delimiter and a quoted newline',
+      () => Promise.resolve(quotedNewlineResult()),
+      QUOTED_NEWLINE,
+      [
+        `id ${APPROVED.renameArrow} id_1`,
+        `${APPROVED.renameEmpty} ${APPROVED.renameArrow} column4`,
+      ],
+      // A naive split on the delimiter would report nothing here or the wrong
+      // names for the quoted fields.
+      ['line', 'a,b'],
+    ],
+  ]
 
-  it('reads a header record that holds a quoted delimiter and a quoted newline', async () => {
-    mount(() => Promise.resolve(quotedNewlineResult()), 'idle', QUOTED_NEWLINE)
-    await waitForSample()
-    await waitForList()
-    // Only the two real renames. A naive split on the delimiter would report
-    // nothing here or the wrong names for the quoted fields.
-    expect(pairs()).toEqual([
-      `id ${APPROVED.renameArrow} id_1`,
-      `${APPROVED.renameEmpty} ${APPROVED.renameArrow} column4`,
-    ])
-    expect(textOf('csv-review-rename-list')).not.toContain('line')
-    expect(textOf('csv-review-rename-list')).not.toContain('a,b')
-  })
+  it.each(RENAME_LIST_CASES)(
+    '%s',
+    async (_label, respond, fileText, expectedPairs, forbiddenInList) => {
+      const harness = mount(respond, 'idle', fileText)
+      await waitForSample()
+      await waitForList()
+      expect(pairs()).toEqual(expectedPairs)
+      for (const forbidden of forbiddenInList) {
+        expect(textOf('csv-review-rename-list')).not.toContain(forbidden)
+      }
+      const disclosure = textOf('csv-review-meaning-renames')
+      expect(disclosure).toContain(APPROVED.headerRenamesList)
+      // The list REPLACES the behaviour sentence; it does not sit beside it.
+      expect(disclosure).not.toContain(APPROVED.headerRenames)
+      // Still disclosed before adoption: the list is not a state gate.
+      expect(button('csv-review-adopt').disabled).toBe(false)
+      expect(harness.onAdopt).not.toHaveBeenCalled()
+      expect(surfaceText()).not.toMatch(PROHIBITED_WORDING)
+    },
+  )
 
   it('says plainly when the reader renamed nothing in this header', async () => {
     mount(() => Promise.resolve(previewResult()), 'idle', 'id;note\n1;alpha\n')
@@ -568,44 +615,6 @@ describe('CSV review — D3, the per-file header rename list (verified or absent
     await waitFor(() => {
       expect(textOf('csv-review-meaning-renames')).toBe(APPROVED.headerRenamesNone)
     })
-    expect(screen.queryByTestId('csv-review-rename-list')).toBeNull()
-  })
-
-  it('never shows a list whose reconstruction disagrees with the engine', async () => {
-    // The head really is `id,,id`, but the engine says `column2`, not
-    // `column1`. A best-effort list would print the wrong name.
-    mount(
-      () =>
-        Promise.resolve(
-          dupHeaderResult({
-            sniff: {
-              ...dupHeaderResult().sniff,
-              columns: [
-                { name: 'id', type: 'BIGINT' },
-                { name: 'column2', type: 'VARCHAR' },
-                { name: 'id_1', type: 'BIGINT' },
-              ],
-            },
-          }),
-        ),
-      'idle',
-      DUP_HEADER,
-    )
-    await waitForSample()
-    await waitForLimit()
-    expect(screen.queryByTestId('csv-review-rename-list')).toBeNull()
-    expect(textOf('csv-review-meaning-renames')).toContain(APPROVED.headerRenames)
-  })
-
-  it('never shows a list from a head that holds no complete record', async () => {
-    mount(
-      () => Promise.resolve(dupHeaderResult()),
-      'idle',
-      // No record terminator inside the file at all.
-      'id,,id',
-    )
-    await waitForSample()
-    await waitForLimit()
     expect(screen.queryByTestId('csv-review-rename-list')).toBeNull()
   })
 
@@ -624,8 +633,38 @@ describe('CSV review — D3, the per-file header rename list (verified or absent
     await waitForList()
   })
 
-  it('has no list when the file has no header row to rename', async () => {
-    mount(
+  const RENAME_UNAVAILABLE_CASES: readonly (readonly [
+    string,
+    () => Promise<EngineCsvPreviewResult>,
+    string,
+  ])[] = [
+    [
+      'never shows a list whose reconstruction disagrees with the engine',
+      // The head really is `id,,id`, but the engine says `column2`, not
+      // `column1`. A best-effort list would print the wrong name.
+      () =>
+        Promise.resolve(
+          dupHeaderResult({
+            sniff: {
+              ...dupHeaderResult().sniff,
+              columns: [
+                { name: 'id', type: 'BIGINT' },
+                { name: 'column2', type: 'VARCHAR' },
+                { name: 'id_1', type: 'BIGINT' },
+              ],
+            },
+          }),
+        ),
+      DUP_HEADER,
+    ],
+    [
+      'never shows a list from a head that holds no complete record',
+      // No record terminator inside the file at all.
+      () => Promise.resolve(dupHeaderResult()),
+      'id,,id',
+    ],
+    [
+      'has no list when the file has no header row to rename',
       () =>
         Promise.resolve(
           dupHeaderResult({
@@ -640,40 +679,33 @@ describe('CSV review — D3, the per-file header rename list (verified or absent
             },
           }),
         ),
-      'idle',
       DUP_HEADER,
-    )
-    await waitForSample()
-    await waitForLimit()
-    expect(screen.queryByTestId('csv-review-rename-list')).toBeNull()
-  })
-
-  it('has no list when the reader skipped rows before the header', async () => {
-    mount(
+    ],
+    [
+      'has no list when the reader skipped rows before the header',
       () =>
         Promise.resolve(dupHeaderResult({ sniff: { ...dupHeaderResult().sniff, skipRows: 1 } })),
-      'idle',
       DUP_HEADER,
-    )
-    await waitForSample()
-    await waitForLimit()
-    expect(screen.queryByTestId('csv-review-rename-list')).toBeNull()
-  })
-
-  it('has no list when a declared column map replaced the reader naming', async () => {
-    mount(
+    ],
+    [
+      'has no list when a declared column map replaced the reader naming',
       () =>
         Promise.resolve(
           dupHeaderResult({
             effectiveOptions: { columns: { id: 'BIGINT', column1: 'VARCHAR', id_1: 'BIGINT' } },
           }),
         ),
-      'idle',
       DUP_HEADER,
-    )
+    ],
+  ]
+
+  it.each(RENAME_UNAVAILABLE_CASES)('%s', async (_label, respond, fileText) => {
+    mount(respond, 'idle', fileText)
     await waitForSample()
     await waitForLimit()
     expect(screen.queryByTestId('csv-review-rename-list')).toBeNull()
+    // The rule is still stated in full; only the per-file list is missing.
+    expect(textOf('csv-review-meaning-renames')).toContain(APPROVED.headerRenames)
   })
 
   /**
@@ -723,83 +755,95 @@ describe('CSV review — D3, the per-file header rename list (verified or absent
     expect(foreign).toEqual([])
   }
 
-  it('keeps header text on screen only: no console sink, no data-* attribute', async () => {
-    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((method) =>
-      vi.spyOn(console, method),
-    )
-    mount(() => Promise.resolve(quotedNewlineResult()), 'idle', QUOTED_NEWLINE)
-    await waitForSample()
-    await waitForList()
-    // Non-vacuity: the header text really is rendered — both the ORIGINALS of
-    // the listed pairs (one of them empty ⇒ `(empty name)`) and the renamed
-    // names the list promises.
-    expect(screen.getAllByTestId('csv-review-rename-original').map((e) => e.textContent)).toEqual([
-      'id',
-      APPROVED.renameEmpty,
-    ])
-    expect(surfaceText()).toContain('line')
-    expect(surfaceText()).toContain('a,b')
-    // …and none of it reaches a console sink…
-    for (const spy of spies) {
-      expect(spy).not.toHaveBeenCalled()
-    }
-    // …and no `data-*` attribute carries it (ADR 0025). The quoted-newline
-    // fixture's OWN header texts (`a,b`, `line\none`) are needles alongside
-    // the listed pairs' originals (`id`, the empty placeholder) and the renamed
-    // names (`id_1`, `column4`) — both halves, not just the renamed half.
-    assertNoHeaderTextInDataAttributes([
-      // rename originals
-      'a,b',
-      'line\none',
-      'id',
-      APPROVED.renameEmpty,
-      // renamed names
-      'id_1',
-      'column4',
-      // the picked file's name
-      'picked-source-name',
-    ])
-    assertOnlySurfaceMarkers()
-  })
+  const PRIVACY_CASES: readonly (readonly [
+    string,
+    () => Promise<EngineCsvPreviewResult>,
+    string,
+    readonly string[],
+    readonly string[],
+    readonly string[],
+  ])[] = [
+    [
+      'keeps header text on screen only: no console sink, no data-* attribute',
+      () => Promise.resolve(quotedNewlineResult()),
+      QUOTED_NEWLINE,
+      ['id', APPROVED.renameEmpty],
+      // Non-vacuity: the header text really is rendered on screen.
+      ['line', 'a,b'],
+      [
+        // rename originals
+        'a,b',
+        'line\none',
+        'id',
+        APPROVED.renameEmpty,
+        // renamed names
+        'id_1',
+        'column4',
+        // the picked file's name
+        'picked-source-name',
+      ],
+    ],
+    [
+      'keeps the empty-name original off every data-* attribute too',
+      () => Promise.resolve(dupHeaderResult()),
+      // `dup-header.csv`: the listed pairs are `(empty name) → column1` and
+      // `id → id_1`, so the ORIGINAL half is exactly the empty placeholder plus
+      // the ordinary word `id` — the case a renamed-name needle list cannot see.
+      DUP_HEADER,
+      [APPROVED.renameEmpty, 'id'],
+      [],
+      [APPROVED.renameEmpty, 'id', 'column1', 'id_1', 'picked-source-name'],
+    ],
+  ]
 
-  it('keeps the empty-name original off every data-* attribute too', async () => {
-    // `dup-header.csv`: the listed pairs are `(empty name) → column1` and
-    // `id → id_1`, so the ORIGINAL half is exactly the empty placeholder plus
-    // the ordinary word `id` — the case a renamed-name needle list cannot see.
-    mount(() => Promise.resolve(dupHeaderResult()), 'idle', DUP_HEADER)
-    await waitForSample()
-    await waitForList()
-    expect(screen.getAllByTestId('csv-review-rename-original').map((e) => e.textContent)).toEqual([
-      APPROVED.renameEmpty,
-      'id',
-    ])
-    assertNoHeaderTextInDataAttributes([
-      APPROVED.renameEmpty,
-      'id',
-      'column1',
-      'id_1',
-      'picked-source-name',
-    ])
-    assertOnlySurfaceMarkers()
-  })
+  it.each(PRIVACY_CASES)(
+    '%s',
+    async (_label, respond, fileText, expectedOriginals, surfaceNeedles, needles) => {
+      const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((method) =>
+        vi.spyOn(console, method),
+      )
+      mount(respond, 'idle', fileText)
+      await waitForSample()
+      await waitForList()
+      // Non-vacuity: the header text really is rendered — both the ORIGINALS of
+      // the listed pairs (one of them empty ⇒ `(empty name)`).
+      expect(screen.getAllByTestId('csv-review-rename-original').map((e) => e.textContent)).toEqual(
+        expectedOriginals,
+      )
+      for (const needle of surfaceNeedles) expect(surfaceText()).toContain(needle)
+      // …and none of it reaches a console sink…
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled()
+      }
+      // …and no `data-*` attribute carries it (ADR 0025). The needles carry
+      // both halves — the rename originals and the renamed names — plus the
+      // picked file's name.
+      assertNoHeaderTextInDataAttributes(needles)
+      assertOnlySurfaceMarkers()
+    },
+  )
 })
 
 describe('CSV review — the prohibited wording (ADR 0049 item 6)', () => {
-  it('never describes a sample as validated/checked/verified/confirmed, in a successful state', async () => {
-    mount()
-    await waitForSample()
-    // The sample rendered and its cap is stated, and the surface still claims
-    // no verdict about the data — anywhere.
-    expect(surfaceText()).not.toMatch(PROHIBITED_WORDING)
-  })
+  const WORDING_CASES: readonly (readonly [string, boolean])[] = [
+    [
+      'never describes a sample as validated/checked/verified/confirmed, in a successful state',
+      false,
+    ],
+    ['still claims nothing after a stale edit and a refusal', true],
+  ]
 
-  it('still claims nothing after a stale edit and a refusal', async () => {
+  it.each(WORDING_CASES)('%s', async (_label, refuse) => {
     mount()
     await waitForSample()
-    change('csv-review-sample-size', '-1')
-    await waitFor(() => {
-      expect(screen.getByTestId('csv-review-refusal')).toBeTruthy()
-    })
+    if (refuse) {
+      change('csv-review-sample-size', '-1')
+      await waitFor(() => {
+        expect(screen.getByTestId('csv-review-refusal')).toBeTruthy()
+      })
+    }
+    // The sample rendered (and, for the refusal row, the refusal is on screen),
+    // and the surface still claims no verdict about the data — anywhere.
     expect(surfaceText()).not.toMatch(PROHIBITED_WORDING)
   })
 })
@@ -928,68 +972,69 @@ describe('CSV review — adoption carries exactly the reviewed set, exactly once
     expect(harness.onAdopt).not.toHaveBeenCalled()
   })
 
-  it('states the mode-appropriate adoption promise', async () => {
-    mount(undefined, 'replace')
-    await waitForSample()
-    expect(textOf('csv-review-adopt-helper')).toBe(APPROVED.adoptHelperReplace)
-    expect(button('csv-review-adopt').textContent).toBe(APPROVED.adopt)
-  })
+  const ADOPTION_PROMISE_CASES: readonly (readonly [string, 'idle' | 'replace', string])[] = [
+    ['states the mode-appropriate adoption promise', 'replace', APPROVED.adoptHelperReplace],
+    ['states the idle adoption promise by default', 'idle', APPROVED.adoptHelperIdle],
+  ]
 
-  it('states the idle adoption promise by default', async () => {
-    mount()
+  it.each(ADOPTION_PROMISE_CASES)('%s', async (_label, mode, expectedHelper) => {
+    mount(undefined, mode)
     await waitForSample()
-    expect(textOf('csv-review-adopt-helper')).toBe(APPROVED.adoptHelperIdle)
+    expect(textOf('csv-review-adopt-helper')).toBe(expectedHelper)
+    expect(button('csv-review-adopt').textContent).toBe(APPROVED.adopt)
   })
 })
 
 describe('CSV review — the failure surface (ADR 0048 / EW-03D D10)', () => {
-  it('uses the engine first line with the operation framing, and drops the rest', async () => {
-    mount(() =>
-      Promise.reject(
-        new Error('CSV Error on Line: 5: expected 3 values per row\nLINE 1: SELECT * FROM x'),
-      ),
-    )
+  const FAILURE_CASES: readonly (readonly [
+    string,
+    Error,
+    string | undefined,
+    readonly string[],
+  ])[] = [
+    [
+      'uses the engine first line with the operation framing, and drops the rest',
+      new Error('CSV Error on Line: 5: expected 3 values per row\nLINE 1: SELECT * FROM x'),
+      'The preview could not be read: CSV Error on Line: 5: expected 3 values per row. Nothing was opened.',
+      ['LINE 1'],
+    ],
+    [
+      'degrades the opaque bundle error to a value-free refusal, never a classification',
+      new Error('_setThrew is not defined'),
+      'The preview could not be read: the engine reported an error. Nothing was opened.',
+      [],
+    ],
+    ['blocks adoption after a failed read', new Error('CSV Error on Line: 5'), undefined, []],
+  ]
+
+  it.each(FAILURE_CASES)('%s', async (_label, error, expected, forbidden) => {
+    mount(() => Promise.reject(error))
     await waitFor(() => {
       expect(screen.getByTestId('csv-review-failure')).toBeTruthy()
     })
     const failure = textOf('csv-review-failure')
-    expect(failure).toBe(
-      'The preview could not be read: CSV Error on Line: 5: expected 3 values per row. Nothing was opened.',
-    )
-    expect(failure).not.toContain('LINE 1')
-  })
-
-  it('degrades the opaque bundle error to a value-free refusal, never a classification', async () => {
-    mount(() => Promise.reject(new Error('_setThrew is not defined')))
-    await waitFor(() => {
-      expect(screen.getByTestId('csv-review-failure')).toBeTruthy()
-    })
-    expect(textOf('csv-review-failure')).toBe(
-      'The preview could not be read: the engine reported an error. Nothing was opened.',
-    )
-  })
-
-  it('blocks adoption after a failed read', async () => {
-    mount(() => Promise.reject(new Error('CSV Error on Line: 5')))
-    await waitFor(() => {
-      expect(screen.getByTestId('csv-review-failure')).toBeTruthy()
-    })
+    if (expected !== undefined) expect(failure).toBe(expected)
+    for (const part of forbidden) expect(failure).not.toContain(part)
     expect(button('csv-review-adopt').disabled).toBe(true)
   })
 })
 
 describe('CSV review — abandonment and late results', () => {
-  it('reports Stop through the abandonment handler', async () => {
-    const harness = mount()
-    await waitForSample()
-    fireEvent.click(button('csv-review-stop'))
-    expect(harness.onStop).toHaveBeenCalledTimes(1)
-  })
+  const ABANDON_CASES: readonly (readonly [string, () => void])[] = [
+    [
+      'reports Stop through the abandonment handler',
+      () => fireEvent.click(button('csv-review-stop')),
+    ],
+    [
+      "treats Escape's native cancel as Stop",
+      () => fireEvent(dialogElement(), new Event('cancel', { cancelable: true })),
+    ],
+  ]
 
-  it("treats Escape's native cancel as Stop", async () => {
+  it.each(ABANDON_CASES)('%s', async (_label, trigger) => {
     const harness = mount()
     await waitForSample()
-    fireEvent(dialogElement(), new Event('cancel', { cancelable: true }))
+    trigger()
     expect(harness.onStop).toHaveBeenCalledTimes(1)
   })
 

@@ -22,8 +22,6 @@ import { openFixture } from './support/fixtures'
  *      overscan-only row: the expected bounds are recomputed here from the
  *      rendered row boxes, independently of the implementation, at the top,
  *      the middle and the end of a 1000-row view.
- *
- * The label is static text: no live region, no announcement, no focus target.
  */
 
 const CUSTOMERS = path.join(process.cwd(), 'fixtures', 'parquet', 'customers.parquet')
@@ -75,23 +73,20 @@ test.beforeEach(async ({ page }) => {
     try {
       delete (window as { showOpenFilePicker?: unknown }).showOpenFilePicker
     } catch {
-      // Non-configurable global would be a Chromium change; fail loudly later.
+      // Non-configurable global is a Chromium change; fail loudly later.
     }
   })
 })
 
-test('WF-07: an all-fit view reads 1–N and the footer still fits at 1024×700', async ({ page }) => {
+test('WF-07: footer fits at 1024×700 and X–Y match the real viewport intersection', async ({
+  page,
+}) => {
+  // 1. uxv-3's accepted frame: the normal footer (edit hint + Keyboard +
+  // Diagnostics + the range label) is wholly inside the 700px viewport.
   await page.setViewportSize({ width: 1024, height: 700 })
   await openFixture(page, CUSTOMERS, { expandSections: false, assertFileNameHidden: true })
   await waitForReadyRow(page, 0)
 
-  await expect(rowRange(page)).toHaveText('Visible rows 1–5 of 5')
-  // Static text only: no live region and no focus target on the label.
-  await expect(rowRange(page)).not.toHaveAttribute('aria-live', /.*/)
-  await expect(rowRange(page)).not.toHaveAttribute('role', /.*/)
-
-  // uxv-3's accepted frame: the normal footer (edit hint + Keyboard +
-  // Diagnostics + the new range label) is wholly inside the 700px viewport.
   const footer = page.locator('.grid-footer')
   await expect(footer).toBeInViewport({ ratio: 1 })
   await expect(rowRange(page)).toBeInViewport({ ratio: 1 })
@@ -101,11 +96,9 @@ test('WF-07: an all-fit view reads 1–N and the footer still fits at 1024×700'
     box.y + box.height,
     `grid footer bottom: measured ${String(box.y + box.height)}px of a 700px viewport`,
   ).toBeLessThanOrEqual(700)
-})
 
-test('WF-07: X–Y match the real viewport intersection and never the overscan tail', async ({
-  page,
-}) => {
+  // 2. X/Y in a real layout equal the rows whose data area actually
+  // intersects the scroll viewport, recomputed from the rendered row boxes.
   await openFixture(page, WIDE, { expandSections: false, assertFileNameHidden: true })
   await waitForReadyRow(page, 0)
 

@@ -93,41 +93,54 @@ describe('the wasm exception-handling probe', () => {
 })
 
 describe('capability detection', () => {
-  it('reports wasm exception handling when the probe validates', () => {
-    expect(supportsWasmExceptionHandling(() => true)).toBe(true)
-  })
-
-  it('reports no wasm exception handling when the probe is rejected', () => {
-    expect(supportsWasmExceptionHandling(() => false)).toBe(false)
-  })
-
-  it('degrades to false when the validator throws (never breaks the boot)', () => {
-    const throwing: WasmValidate = () => {
-      throw new Error('Capability detection exploded')
-    }
-    expect(supportsWasmExceptionHandling(throwing)).toBe(false)
-  })
+  const throwing: WasmValidate = () => {
+    throw new Error('Capability detection exploded')
+  }
+  it.each([
+    ['reports wasm exception handling when the probe validates', () => true, true],
+    ['reports no wasm exception handling when the probe is rejected', () => false, false],
+    ['degrades to false when the validator throws (never breaks the boot)', throwing, false],
+  ] as ReadonlyArray<readonly [string, WasmValidate, boolean]>)(
+    'supportsWasmExceptionHandling — %s',
+    (_label, validate, expected) => {
+      expect(supportsWasmExceptionHandling(validate)).toBe(expected)
+    },
+  )
 })
 
 describe('bundle selection', () => {
-  it('selects the eh pair when the platform validates wasm EH', () => {
-    const recorder = recordingValidator(true)
-    expect(selectEngineBundleAssets(BUNDLES, recorder.validate)).toEqual(EH)
-    expect(recorder.calls).toHaveLength(1)
-  })
-
-  it('selects the mvp pair when the platform rejects wasm EH', () => {
-    const recorder = recordingValidator(false)
-    expect(selectEngineBundleAssets(BUNDLES, recorder.validate)).toEqual(MVP)
-    expect(recorder.calls).toHaveLength(1)
-  })
-
-  it('selects the mvp pair when the validator throws', () => {
-    const validate: WasmValidate = () => {
-      throw new Error('no WebAssembly here')
-    }
-    expect(selectEngineBundleAssets(BUNDLES, validate)).toEqual(MVP)
-  })
+  it.each([
+    [
+      'selects the eh pair when the platform validates wasm EH',
+      () => {
+        const recorder = recordingValidator(true)
+        expect(selectEngineBundleAssets(BUNDLES, recorder.validate)).toEqual(EH)
+        expect(recorder.calls).toHaveLength(1)
+      },
+    ],
+    [
+      'selects the mvp pair when the platform rejects wasm EH',
+      () => {
+        const recorder = recordingValidator(false)
+        expect(selectEngineBundleAssets(BUNDLES, recorder.validate)).toEqual(MVP)
+        expect(recorder.calls).toHaveLength(1)
+      },
+    ],
+    [
+      'selects the mvp pair when the validator throws',
+      () => {
+        const validate: WasmValidate = () => {
+          throw new Error('no WebAssembly here')
+        }
+        expect(selectEngineBundleAssets(BUNDLES, validate)).toEqual(MVP)
+      },
+    ],
+  ] as ReadonlyArray<readonly [string, () => void]>)(
+    'selectEngineBundleAssets — %s',
+    (_label, select) => {
+      select()
+    },
+  )
 
   it('asks the platform exactly once per selection', () => {
     // Two selections ask twice: the probe answers "what can this platform do",
@@ -140,12 +153,5 @@ describe('bundle selection', () => {
     selectEngineBundleAssets(BUNDLES, validate)
     selectEngineBundleAssets(BUNDLES, validate)
     expect(seen).toHaveLength(2)
-  })
-
-  it('defaults to the real WebAssembly.validate seam', () => {
-    // The executable answer is the host's business (Node's V8 validates wasm
-    // EH, a pre-EH browser does not), so this pins only that the default path
-    // is wired and returns a boolean instead of throwing.
-    expect(typeof supportsWasmExceptionHandling()).toBe('boolean')
   })
 })

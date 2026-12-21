@@ -64,23 +64,32 @@ describe('composeWindowSql — backward compatibility (byte-identical legacy SQL
 })
 
 describe('whereClauseSql — predicate placement and identifier quoting', () => {
-  it('places the quoted column before the verbatim predicate, parenthesized', () => {
-    expect(whereClauseSql([{ column: 'income', predicate: '> 50000' }])).toBe('("income" > 50000)')
-  })
-
-  it('AND-composes multiple predicates, including duplicate columns', () => {
-    expect(
-      whereClauseSql([
+  const WHERE_CASES: ReadonlyArray<
+    readonly [
+      string,
+      readonly { readonly column: string; readonly predicate: string }[] | undefined,
+      string | null,
+    ]
+  > = [
+    [
+      'places the quoted column before the verbatim predicate, parenthesized',
+      [{ column: 'income', predicate: '> 50000' }],
+      '("income" > 50000)',
+    ],
+    [
+      'AND-composes multiple predicates, including duplicate columns',
+      [
         { column: 'country', predicate: "= 'SG'" },
         { column: 'income', predicate: 'IS NOT NULL' },
         { column: 'income', predicate: '< 60000' },
-      ]),
-    ).toBe('("country" = \'SG\') AND ("income" IS NOT NULL) AND ("income" < 60000)')
-  })
-
-  it('returns null for absent and empty filter lists', () => {
-    expect(whereClauseSql(undefined)).toBeNull()
-    expect(whereClauseSql([])).toBeNull()
+      ],
+      '("country" = \'SG\') AND ("income" IS NOT NULL) AND ("income" < 60000)',
+    ],
+    ['returns null for an absent filter list', undefined, null],
+    ['returns null for an empty filter list', [], null],
+  ]
+  it.each(WHERE_CASES)('whereClauseSql — %s', (_label, filters, expected) => {
+    expect(whereClauseSql(filters)).toBe(expected)
   })
 
   it.each(HOSTILE_COLUMNS)('keeps hostile column %j inside identifier quotes', (column) => {
@@ -99,25 +108,36 @@ describe('whereClauseSql — predicate placement and identifier quoting', () => 
 })
 
 describe('orderByClauseSql — sort keys', () => {
-  it('composes explicit directions over quoted columns', () => {
-    expect(orderByClauseSql([{ column: 'income', direction: 'desc' }])).toBe('"income" desc')
-    expect(
-      orderByClauseSql([
+  const ORDER_CASES: ReadonlyArray<
+    readonly [
+      string,
+      readonly { readonly column: string; readonly direction: 'asc' | 'desc' }[] | undefined,
+      string | null,
+    ]
+  > = [
+    [
+      'a single explicit direction over a quoted column',
+      [{ column: 'income', direction: 'desc' }],
+      '"income" desc',
+    ],
+    [
+      'composes explicit directions over quoted columns',
+      [
         { column: 'country', direction: 'asc' },
         { column: 'income', direction: 'desc' },
-      ]),
-    ).toBe('"country" asc, "income" desc')
-  })
-
-  it('quotes hostile sort columns like filter columns', () => {
-    expect(orderByClauseSql([{ column: 'x" ; DROP TABLE t; --', direction: 'asc' }])).toBe(
+      ],
+      '"country" asc, "income" desc',
+    ],
+    [
+      'quotes hostile sort columns like filter columns',
+      [{ column: 'x" ; DROP TABLE t; --', direction: 'asc' }],
       '"x"" ; DROP TABLE t; --" asc',
-    )
-  })
-
-  it('returns null for absent and empty sort lists', () => {
-    expect(orderByClauseSql(undefined)).toBeNull()
-    expect(orderByClauseSql([])).toBeNull()
+    ],
+    ['returns null for an absent sort list', undefined, null],
+    ['returns null for an empty sort list', [], null],
+  ]
+  it.each(ORDER_CASES)('orderByClauseSql — %s', (_label, sort, expected) => {
+    expect(orderByClauseSql(sort)).toBe(expected)
   })
 })
 

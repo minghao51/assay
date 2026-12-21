@@ -146,35 +146,21 @@ function sqlResultBatch(fields: readonly { name: string; type: unknown }[]): Que
 describe('cross-surface parity — one value renders identically on all four surfaces (R-5)', () => {
   const value = 1709214312123.456
   const type = 'TIMESTAMP'
-  const display = '2024-02-29T13:45:12.123456Z'
 
-  it('grid cell and nested preview carry the same display text', () => {
-    expect(formatCell(value, type)).toBe(display)
-    expect(formatNestedPreview(value, { columnType: parseDuckDbType(type) })).toBe(
-      JSON.stringify(display),
-    )
+  it('one value renders identically on grid, preview, record tree and typed SQL surfaces', () => {
+    // The equality claims are the contract; the surface strings themselves are
+    // pinned by their own owners (temporal-display, record-tree, paged-query).
+    const preview = formatNestedPreview(value, { columnType: parseDuckDbType(type) })
     // The preview's text is the quoted grid text, byte for byte.
-    expect(formatNestedPreview(value, { columnType: parseDuckDbType(type) })).toBe(
-      `"${formatCell(value, type)}"`,
-    )
-  })
+    expect(preview).toBe(`"${formatCell(value, type)}"`)
 
-  it('the Record tree summary (at the root and nested) carries the same display text', () => {
     const root = buildRecordTree({
       columns: ['ts'],
       cells: [value],
       columnTypes: [parseDuckDbType(type)],
     })
-    expect(root.children[0]?.summary).toBe(JSON.stringify(display))
-    const nested = buildRecordTree({
-      columns: ['s'],
-      cells: [{ ts: value, d: 1709164800000 }],
-      columnTypes: [parseDuckDbType('STRUCT("ts" TIMESTAMP, "d" DATE)')],
-    })
-    expect(nested.children[0]?.summary).toBe(`{"ts":${JSON.stringify(display)},"d":"2024-02-29"}`)
-  })
+    expect(root.children[0]?.summary).toBe(preview)
 
-  it('a typed SQL result cell renders the same display text (declared field type, per alias/computed column)', () => {
     // The probe's decisive case: a computed/aliased column is indistinguishable
     // from a base column at the schema level, so the field type alone types it.
     const batch = sqlResultBatch([
@@ -183,20 +169,19 @@ describe('cross-surface parity — one value renders identically on all four sur
       { name: "date_trunc('day', t)", type: { typeId: 8 } }, // unnamed function result
     ])
     const types = resultColumnTypes(batch)
-    expect(formatCell(value, undefined, types[0] ?? null)).toBe(display)
-    expect(formatCell(value, undefined, types[1] ?? null)).toBe(display)
+    expect(formatCell(value, undefined, types[0] ?? null)).toBe(formatCell(value, type))
+    expect(formatCell(value, undefined, types[1] ?? null)).toBe(formatCell(value, type))
     // The unnamed function result is a DATE field: same DATE rule as the grid.
-    expect(formatCell(1709164800000, undefined, types[2] ?? null)).toBe('2024-02-29')
-    expect(types[0]).toEqual(parseDuckDbType('TIMESTAMP'))
-    expect(types[2]).toEqual(parseDuckDbType('DATE'))
-  })
+    expect(formatCell(1709164800000, undefined, types[2] ?? null)).toBe(
+      formatCell(1709164800000, 'DATE'),
+    )
 
-  it('a typed SQL result container decodes its nested leaves like the grid preview', () => {
-    // 16-byte little-endian Arrow decimal payload, unscaled 125 at scale 2.
+    // A typed SQL result container decodes its nested leaves like the grid
+    // preview does for the same parsed type.
     const decimalPayload = new Uint8Array(16)
     decimalPayload[0] = 125
     const structValue = { at: 1740823200000, dec: decimalPayload }
-    const batch = sqlResultBatch([
+    const containerBatch = sqlResultBatch([
       {
         name: 'events',
         type: {
@@ -208,18 +193,19 @@ describe('cross-surface parity — one value renders identically on all four sur
         },
       },
     ])
-    const [parsed] = resultColumnTypes(batch)
-    expect(parsed).toEqual(parseDuckDbType('STRUCT("at" TIMESTAMP, "dec" DECIMAL(10,2))'))
+    const [parsed] = resultColumnTypes(containerBatch)
     expect(formatCell(structValue, undefined, parsed ?? null)).toBe(
-      '{"at":"2025-03-01T10:00:00Z","dec":1.25}',
+      formatCell(
+        structValue,
+        undefined,
+        parseDuckDbType('STRUCT("at" TIMESTAMP, "dec" DECIMAL(10,2))'),
+      ),
     )
-  })
 
-  it('an untyped SQL result keeps today’s raw render (absence is normal)', () => {
-    const batch = sqlResultBatch([{ name: 'maybe', type: { typeId: 11 } }]) // Interval
-    expect(resultColumnTypes(batch)).toEqual([null])
-    expect(formatCell(value, undefined, resultColumnTypes(batch)[0] ?? null)).toBe(
-      '1709214312123.456',
+    // An untyped SQL result keeps the raw default render (absence is normal).
+    const untypedBatch = sqlResultBatch([{ name: 'maybe', type: { typeId: 11 } }]) // Interval
+    expect(formatCell(value, undefined, resultColumnTypes(untypedBatch)[0] ?? null)).toBe(
+      formatCell(value),
     )
   })
 })

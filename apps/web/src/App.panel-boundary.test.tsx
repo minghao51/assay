@@ -14,15 +14,17 @@ import type { ArrowTableLike } from './grid/provider'
  * ug-7/R-06–R-07 integration pins through the REAL App composition root:
  *
  * - a mounted tool panel throw is contained to that section while the grid,
- *   pending-changes summary and committed history stay usable;
+ *   pending-changes summary and committed history stay usable, and the
+ *   reachable fallback takes focus (the fallback's exact copy is
+ *   `ErrorBoundary.test.tsx`'s claim, so it is not re-derived here);
  * - Try again recovers a transient fault without `beginSession()` / a
  *   dataset reopen, and a deterministic fault stays contained;
  * - Close section hides the body (still mounted), focuses the existing nav
- *   link, and nav reopen shows the retained fallback without auto-retrying;
- * - external SQL requests are claimed BEFORE the query: a true remount with
- *   the same consumed sequence runs ZERO additional `engineClient.query`
- *   calls, a new sequence runs exactly one, and a replacement dataset cannot
- *   run a stale request.
+ *   link, and nav reopen shows the retained fallback without auto-retrying —
+ *   driven for an inner-disclosure section and a managed one;
+ * - a boundary remount replays ZERO additional `engineClient.query` calls and
+ *   keeps the requested statement. What the App-owned ledger consumes, and the
+ *   replaced-session guard, are `sql/SqlPanel.reveal.test.tsx`'s claims.
  */
 
 const h = vi.hoisted(() => {
@@ -364,18 +366,31 @@ describe('ug-7 panel-scoped recovery (R-06)', () => {
 
       // The test-local wrapper throws from the actual component slot in App;
       // the real ErrorBoundary, section visibility and session remain in play.
-      await injectPanelCrash(panelId)
-      const panel = await screen.findByTestId('error-boundary-panel')
-      expect(panel).toBe(fallback(panelId))
-      expect(panel.getAttribute('data-section')).toBe(panelId)
-      expect(panel.textContent).toBe(
-        'This section could not render' +
-          'The grid and staged changes remain available. The opened file was not changed.' +
-          "Try again resets this section's local state. If the error returns, close the section and use another tool." +
-          'Try again' +
-          'Close section',
+      // Focus is recorded as a PATH: `componentDidCatch` focuses the reachable
+      // fallback (`isReachable` + `fallback.focus()`, tabIndex -1), and a
+      // failed dialog's own unmount cleanup may then re-take focus (Export).
+      const focusPath: string[] = []
+      const recordFocus = (event: Event): void => {
+        const target = event.target
+        if (target instanceof HTMLElement) focusPath.push(target.getAttribute('data-testid') ?? '')
+      }
+      document.addEventListener('focusin', recordFocus, true)
+      // Causality: focus must NOT already be on a fallback before the crash, or
+      // `focusPath[0]` could be satisfied without the boundary moving anything.
+      const beforeCrash = document.activeElement
+      expect(beforeCrash === null || beforeCrash.getAttribute('data-testid')).not.toBe(
+        'error-boundary-panel',
       )
+      await injectPanelCrash(panelId)
+      document.removeEventListener('focusin', recordFocus, true)
+      const panel = await screen.findByTestId('error-boundary-panel')
+      // Containment: the ONLY fallback is this section's (the `fallback()`
+      // lookup filters on `data-section`, so a body belonging to another
+      // section would throw there instead of matching).
+      expect(panel).toBe(fallback(panelId))
       expect(panel.textContent).not.toContain(`test-only panel crash: ${panelId}`)
+      // The failure moved focus onto the fallback before anything else did.
+      expect(focusPath[0]).toBe('error-boundary-panel')
       expect(screen.queryByTestId('error-boundary-app')).toBeNull()
       expect(screen.getByTestId('grid')).toBeTruthy()
       if (panelId !== 'editing') {
@@ -416,32 +431,65 @@ describe('ug-7 panel-scoped recovery (R-06)', () => {
   )
 })
 
+/**
+ * The two section kinds "Close section" can hide: an inner disclosure
+ * (Schema/Filters/Profile) and a managed section. `firstControl` is the first
+ * focusable control inside the recovered body — the target
+ * `ErrorBoundary.focusAfterRetry` picks after a successful retry.
+ */
+const RECOVERY_SECTIONS = [
+  { section: 'filters', kind: 'inner', body: 'filter-bar', firstControl: 'filter-toggle' },
+  { section: 'history', kind: 'managed', body: 'history-panel', firstControl: 'history-undo' },
+] as const
+
 describe('ug-7 recoverable close/reopen (R-07)', () => {
-  it('closes an inner-disclosure section, focuses its nav link, and does not retry on reopen', async () => {
-    await open()
-    await injectPanelCrash('filters')
-    await insertRows(1, 1)
-    expect(fallback('filters')).toBeTruthy()
+  it.each(RECOVERY_SECTIONS)(
+    'closes a $kind section, focuses its nav link, and reopens the retained fallback without retrying',
+    async ({ section, kind, body, firstControl }) => {
+      await open()
+      if (kind === 'managed') {
+        // A managed section starts collapsed; its own shell toggle opens it.
+        await act(async () => {
+          fireEvent.click(screen.getByTestId(`section-toggle-${section}`))
+        })
+      }
+      await insertRows(1, 1)
 
-    fireEvent.click(screen.getByTestId('error-boundary-close'))
-    expect(document.getElementById('section-filters-content')?.hasAttribute('hidden')).toBe(true)
-    expect(document.activeElement).toBe(screen.getByTestId('section-nav-filters'))
-    // The body stays mounted (the fallback is retained, not unmounted).
-    expect(fallback('filters')).toBeTruthy()
+      await injectPanelCrash(section)
+      expect(fallback(section)).toBeTruthy()
 
-    // A now-healthy panel would recover on any auto-retry; nav reopen must
-    // show the retained fallback and run nothing until the explicit action.
-    await injectPanelCrash(null)
-    fireEvent.click(screen.getByTestId('section-nav-filters'))
-    expect(document.getElementById('section-filters-content')?.hasAttribute('hidden')).toBe(false)
-    expect(fallback('filters')).toBeTruthy()
-    expect(screen.queryByTestId('filter-bar')).toBeNull()
+      fireEvent.click(screen.getByTestId('error-boundary-close'))
+      expect(document.getElementById(`section-${section}-content`)?.hasAttribute('hidden')).toBe(
+        true,
+      )
+      // Close hands focus to the section's EXISTING nav link.
+      expect(document.activeElement).toBe(screen.getByTestId(`section-nav-${section}`))
+      // The body stays mounted (the fallback is retained, not unmounted).
+      expect(fallback(section)).toBeTruthy()
 
-    fireEvent.click(screen.getByTestId('error-boundary-retry'))
-    expect(await screen.findByTestId('filter-bar')).toBeTruthy()
-    expect(screen.queryByTestId('error-boundary-panel')).toBeNull()
-    expect(document.getElementById('section-filters-content')?.hasAttribute('hidden')).toBe(false)
-  })
+      // A now-healthy panel would recover on any auto-retry; nav reopen must
+      // show the retained fallback and run nothing until the explicit action.
+      await injectPanelCrash(null)
+      fireEvent.click(screen.getByTestId(`section-nav-${section}`))
+      expect(document.getElementById(`section-${section}-content`)?.hasAttribute('hidden')).toBe(
+        false,
+      )
+      expect(fallback(section)).toBeTruthy()
+      expect(screen.queryByTestId(body)).toBeNull()
+
+      fireEvent.click(screen.getByTestId('error-boundary-retry'))
+      expect(await screen.findByTestId(body)).toBeTruthy()
+      expect(screen.queryByTestId('error-boundary-panel')).toBeNull()
+      expect(document.getElementById(`section-${section}-content`)?.hasAttribute('hidden')).toBe(
+        false,
+      )
+      // The recovered panel's first control is focused, not the removed retry
+      // button.
+      await waitFor(() => {
+        expect(document.activeElement).toBe(screen.getByTestId(firstControl))
+      })
+    },
+  )
 
   it('clears an inner-disclosure recovery close when a replacement dataset opens', async () => {
     await open()
@@ -468,42 +516,10 @@ describe('ug-7 recoverable close/reopen (R-07)', () => {
     fireEvent.click(screen.getByTestId('error-boundary-retry'))
     expect(await screen.findByTestId('filter-bar')).toBeTruthy()
   })
-
-  it('closes a managed section, focuses its nav link, and reopens the retained fallback', async () => {
-    await open()
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('section-toggle-history'))
-    })
-    await insertRows(1, 1)
-    expect(screen.getAllByTestId('history-item')).toHaveLength(1)
-
-    await injectPanelCrash('history')
-    await insertRows(1, 2)
-    expect(fallback('history')).toBeTruthy()
-
-    fireEvent.click(screen.getByTestId('error-boundary-close'))
-    expect(document.getElementById('section-history-content')?.hasAttribute('hidden')).toBe(true)
-    expect(document.activeElement).toBe(screen.getByTestId('section-nav-history'))
-    expect(fallback('history')).toBeTruthy()
-
-    await injectPanelCrash(null)
-    fireEvent.click(screen.getByTestId('section-nav-history'))
-    expect(document.getElementById('section-history-content')?.hasAttribute('hidden')).toBe(false)
-    expect(fallback('history')).toBeTruthy()
-    expect(screen.queryByTestId('history-panel')).toBeNull()
-
-    fireEvent.click(screen.getByTestId('error-boundary-retry'))
-    expect(await screen.findByTestId('history-panel')).toBeTruthy()
-    expect(screen.queryByTestId('error-boundary-panel')).toBeNull()
-    expect(screen.getAllByTestId('history-item')).toHaveLength(2)
-    await waitFor(() => {
-      expect(document.activeElement).toBe(screen.getByTestId('history-undo'))
-    })
-  })
 })
 
 describe('ug-7 SQL request lifetime in App (R-07)', () => {
-  it('claims a consumed nested request before querying, so a boundary remount replays zero queries', async () => {
+  it('replays zero queries across a boundary remount and keeps the requested statement', async () => {
     await open()
     expect(screen.getByTestId('sql-input')).toBeTruthy()
 
@@ -517,9 +533,10 @@ describe('ug-7 SQL request lifetime in App (R-07)', () => {
     expect(screen.getByTestId('sql-input')).toBeTruthy()
 
     // Inject a render failure into the real SQL child, then retry it with the
-    // SAME App-owned runRequest state.
+    // SAME App-owned runRequest state. What the ledger claims (and when) is
+    // `sql/SqlPanel.reveal.test.tsx`'s rule; this level pins the App wiring: a
+    // remount must not re-run the request.
     await injectPanelCrash('sql')
-    await insertRows(1, 1)
     expect(fallback('sql')).toBeTruthy()
 
     await injectPanelCrash(null)
@@ -530,38 +547,5 @@ describe('ug-7 SQL request lifetime in App (R-07)', () => {
     expect(h.query).toHaveBeenCalledTimes(1)
     // The composed statement stays visible for an explicit Run.
     expect((screen.getByTestId('sql-input') as HTMLTextAreaElement).value).toContain('meta')
-
-    // Manual Run is still permitted after recovery: exactly one more query.
-    fireEvent.click(screen.getByTestId('sql-run'))
-    await waitFor(() => {
-      expect(h.query).toHaveBeenCalledTimes(2)
-    })
-
-    // A genuinely new sequence runs exactly once.
-    const nextAction = screen.getAllByTestId('schema-node-action')[0]
-    if (nextAction === undefined) throw new Error('expected a nested schema action')
-    fireEvent.click(nextAction)
-    await waitFor(() => {
-      expect(h.query).toHaveBeenCalledTimes(3)
-    })
-  })
-
-  it('does not run a request from a replaced dataset session', async () => {
-    await open()
-    const action = screen.getAllByTestId('schema-node-action')[0]
-    if (action === undefined) throw new Error('expected a nested schema action')
-    fireEvent.click(action)
-    await waitFor(() => {
-      expect(h.query).toHaveBeenCalledTimes(1)
-    })
-
-    // A replacement dataset starts a new session; the open flow nulls the
-    // request and the App-owned ledger resets. The SQL pane is still mounted
-    // (same instance), so no stale request can be replayed into the new data.
-    await chooseFile('replacement.jsonl')
-    expect(h.beginSession).toHaveBeenCalledTimes(2)
-    await act(async () => {})
-    expect(h.query).toHaveBeenCalledTimes(1)
-    expect(h.open).toHaveBeenCalledTimes(2)
   })
 })

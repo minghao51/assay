@@ -131,7 +131,7 @@ const PLAN: RepairPlan = {
 }
 
 describe('readRepairPreview — the typed count op, the typed example window, the pure fold', () => {
-  it('reads the affected count through engine/repair-preview-count (never a generic query)', async () => {
+  it('reads the affected count through engine/repair-preview-count and keeps the examples window and scanned fold unchanged', async () => {
     h.countCalls = []
     h.exampleCalls = []
     h.affected = 2
@@ -156,15 +156,6 @@ describe('readRepairPreview — the typed count op, the typed example window, th
     ])
     expect(h.countCalls[0]?.overlay).toBe(OVERLAY)
     expect(read.affected).toBe(2)
-  })
-
-  it('keeps the examples window and the scanned fold unchanged', async () => {
-    h.countCalls = []
-    h.exampleCalls = []
-    h.affected = 2
-    const { readRepairPreview } = await import('./reader')
-
-    const read = await readRepairPreview(request(), PLAN)
 
     // The example read is still `overlay-range` with the plan's predicate
     // (the engine's own builder, so it cannot drift from the count), a stated

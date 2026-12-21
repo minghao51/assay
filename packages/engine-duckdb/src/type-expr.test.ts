@@ -378,7 +378,7 @@ describe('parseEngineTypeExpression — accept battery', () => {
 })
 
 describe('parseEngineTypeExpression — reject battery (typed EngineTypeError)', () => {
-  it('rejects the reviewer payload and every injection-shaped spelling', () => {
+  it('rejects the reviewer payload, every injection-shaped spelling, and non-strings with a typed EngineTypeError', () => {
     for (const type of REJECTED_TYPES) {
       let thrown: unknown
       try {
@@ -388,15 +388,11 @@ describe('parseEngineTypeExpression — reject battery (typed EngineTypeError)',
       }
       expect(thrown, type).toBeInstanceOf(EngineTypeError)
     }
-  })
-
-  it('rejects non-strings', () => {
     for (const value of [null, undefined, 42, {}, [], true]) {
       expect(() => parseEngineTypeExpression(value)).toThrow(EngineTypeError)
     }
-  })
-
-  it('exposes validateEngineTypeExpression as the throwing side-effect form', () => {
+    // `validateEngineTypeExpression` is the throwing side-effect form: it
+    // accepts a valid type and throws the typed error on the rejected ones.
     expect(() => validateEngineTypeExpression('VARCHAR')).not.toThrow()
     expect(() => validateEngineTypeExpression(REVIEWER_PAYLOAD)).toThrow(EngineTypeError)
     expect(() => validateEngineTypeExpression('DECIMAL(1,2,3)')).toThrow(EngineTypeError)
@@ -505,76 +501,71 @@ describe('isBlobLikeEngineType — scalar binary/BLOB alias classification (AR-E
 /**
  * Real-engine agreement for the two validator boundaries (pinned CLI 1.5.5,
  * ADR 0038). Skipped only when the binary is absent, as the other agreement
- * suites do; where it exists these pins must run.
+ * suites do; where it exists these pins must run. The validator-side bounds
+ * themselves are owned by the unit blocks above; these rows pin that the
+ * engine's own parser/binder agrees with them.
  */
 describe.skipIf(!hasDuckDbCli)('type-expression agreement with the pinned DuckDB CLI', () => {
-  it('pins the CLI dialect', () => {
-    expect(execFileSync(DUCKDB_CLI, ['--version'], { encoding: 'utf8' })).toMatch(/v1\.5\./)
-  })
-
-  it('VARCHAR(<huge>) was a late engine failure, now refused before SQL (defect 1)', () => {
-    // The pre-fix path accepted the expression and interpolated it into a SQL
-    // type position; the failure belonged to the engine's parser, not to
-    // validation:
-    expect(cliFailure('SELECT 1::VARCHAR(999999999999)')).toMatch(/Parser Error/)
-    expect(cliFailure('SELECT 1::VARCHAR(999999999999)')).toMatch(/syntax error/)
-    // Expressible modifiers are accepted by the engine, so 0..2147483647 is
-    // the honest bound:
-    expect(cli('SELECT 1::VARCHAR(0)').trim()).toBe('1')
-    expect(cli('SELECT 1::VARCHAR(2147483647)').trim()).toBe('1')
-    // Post-fix the same spelling never composes: validation throws first.
-    expect(() => parseEngineTypeExpression('VARCHAR(999999999999)')).toThrow(
-      /between 0 and 2147483647/,
-    )
-  })
-
-  it("TIMESTAMP precision 0..9 and TIME's no-parameter rule agree with the binder (R-12)", () => {
-    // The engine owns these tighter per-type bounds; the validator now encodes
-    // exactly what the pinned binder does, so neither spelling is composed.
-    expect(cliFailure("SELECT TIMESTAMP '2020-01-01 00:00:00'::TIMESTAMP(10)")).toMatch(
-      /Binder Error/,
-    )
-    expect(cliFailure("SELECT TIMESTAMP '2020-01-01 00:00:00'::TIMESTAMP(10)")).toMatch(
-      /nano-second precision \(9\)/,
-    )
-    expect(cliFailure("SELECT '12:00:00'::TIME(3)")).toMatch(/Binder Error/)
-    expect(cliFailure("SELECT '12:00:00'::TIME(3)")).toMatch(
-      /Type 'TIME' does not take any type parameters/,
-    )
-    // Both accepted ends really bind at the engine, so the validator is not
-    // over-restrictive: bare TIME and TIMESTAMP(0..9).
-    expect(cli("SELECT '12:00:00'::TIME").trim()).toBe('12:00:00')
-    expect(cli("SELECT TIMESTAMP '2020-01-01 00:00:00'::TIMESTAMP(9)").trim()).toBe(
-      '2020-01-01 00:00:00',
-    )
-    expect(cli("SELECT TIMESTAMP '2020-01-01 00:00:00'::TIMESTAMP(0)").trim()).toBe(
-      '2020-01-01 00:00:00',
-    )
-    // Post-fix the rejected spellings never compose: validation throws first.
-    for (const type of ['TIMESTAMP(10)', 'TIME(0)', 'TIME(3)']) {
-      expect(() => parseEngineTypeExpression(type), type).toThrow(EngineTypeError)
-    }
-    for (const type of ['TIMESTAMP(0)', 'TIMESTAMP(9)', 'TIME']) {
-      expect(() => parseEngineTypeExpression(type), type).not.toThrow()
-    }
-  })
-
-  it('VARBIT and BIT VARYING do not exist in the engine; BIT and CHARACTER VARYING do', () => {
-    // Pre-fix these spellings passed validation and the Catalog Error arrived
-    // after SQL composition:
-    expect(cliFailure('SELECT 1::VARBIT')).toMatch(/Catalog Error/)
-    expect(cliFailure('SELECT 1::VARBIT')).toMatch(/VARBIT does not exist/)
-    expect(cliFailure('SELECT 1::BIT VARYING(10)')).toMatch(/Catalog Error/)
-    expect(cliFailure('SELECT 1::BIT VARYING(10)')).toMatch(/does not exist/)
-    // What the engine really has stays accepted:
-    expect(cli("SELECT '101'::BIT(10)").trim()).toBe('101')
-    expect(cli("SELECT '1'::BIT").trim()).toBe('1')
-    expect(cli("SELECT 'abc'::CHARACTER VARYING").trim()).toBe('abc')
-    // Post-fix the unsupported spellings never compose: validation throws.
-    for (const type of ['VARBIT', 'VARBIT(10)', 'BIT VARYING', 'BIT VARYING(10)']) {
-      expect(() => parseEngineTypeExpression(type), type).toThrow(
-        /outside the supported materialization/,
-      )
-    }
-  })
+  it.each([
+    [
+      'VARCHAR(<huge>) was a late engine failure (defect 1)',
+      () => {
+        // The pre-fix path accepted the expression and interpolated it into a
+        // SQL type position; the failure belonged to the engine's parser, not
+        // to validation:
+        expect(cliFailure('SELECT 1::VARCHAR(999999999999)')).toMatch(/Parser Error/)
+        expect(cliFailure('SELECT 1::VARCHAR(999999999999)')).toMatch(/syntax error/)
+        // Expressible modifiers are accepted by the engine, so 0..2147483647
+        // is the honest bound:
+        expect(cli('SELECT 1::VARCHAR(0)').trim()).toBe('1')
+        expect(cli('SELECT 1::VARCHAR(2147483647)').trim()).toBe('1')
+      },
+    ],
+    [
+      "TIMESTAMP precision 0..9 and TIME's no-parameter rule (R-12)",
+      () => {
+        // The engine owns these tighter per-type bounds; the validator encodes
+        // exactly what the pinned binder does, so neither spelling is composed.
+        expect(cliFailure("SELECT TIMESTAMP '2020-01-01 00:00:00'::TIMESTAMP(10)")).toMatch(
+          /Binder Error/,
+        )
+        expect(cliFailure("SELECT TIMESTAMP '2020-01-01 00:00:00'::TIMESTAMP(10)")).toMatch(
+          /nano-second precision \(9\)/,
+        )
+        expect(cliFailure("SELECT '12:00:00'::TIME(3)")).toMatch(/Binder Error/)
+        expect(cliFailure("SELECT '12:00:00'::TIME(3)")).toMatch(
+          /Type 'TIME' does not take any type parameters/,
+        )
+        // Both accepted ends really bind at the engine, so the validator is not
+        // over-restrictive: bare TIME and TIMESTAMP(0..9).
+        expect(cli("SELECT '12:00:00'::TIME").trim()).toBe('12:00:00')
+        expect(cli("SELECT TIMESTAMP '2020-01-01 00:00:00'::TIMESTAMP(9)").trim()).toBe(
+          '2020-01-01 00:00:00',
+        )
+        expect(cli("SELECT TIMESTAMP '2020-01-01 00:00:00'::TIMESTAMP(0)").trim()).toBe(
+          '2020-01-01 00:00:00',
+        )
+      },
+    ],
+    [
+      'VARBIT and BIT VARYING do not exist in the engine; BIT and CHARACTER VARYING do',
+      () => {
+        // Pre-fix these spellings passed validation and the Catalog Error
+        // arrived after SQL composition:
+        expect(cliFailure('SELECT 1::VARBIT')).toMatch(/Catalog Error/)
+        expect(cliFailure('SELECT 1::VARBIT')).toMatch(/VARBIT does not exist/)
+        expect(cliFailure('SELECT 1::BIT VARYING(10)')).toMatch(/Catalog Error/)
+        expect(cliFailure('SELECT 1::BIT VARYING(10)')).toMatch(/does not exist/)
+        // What the engine really has stays accepted:
+        expect(cli("SELECT '101'::BIT(10)").trim()).toBe('101')
+        expect(cli("SELECT '1'::BIT").trim()).toBe('1')
+        expect(cli("SELECT 'abc'::CHARACTER VARYING").trim()).toBe('abc')
+      },
+    ],
+  ] as ReadonlyArray<readonly [string, () => void]>)(
+    'agreement with the pinned CLI binder: %s',
+    (_label, probe) => {
+      probe()
+    },
+  )
 })

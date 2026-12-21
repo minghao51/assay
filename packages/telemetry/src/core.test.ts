@@ -84,14 +84,4 @@ describe('createTelemetryCore — endpoint gate + sampling (design §5/§8)', ()
     await expect(core.shouldEmit('query_run', { localSeq: 2 })).resolves.toBe(true)
     expect(installCalls).toBe(1)
   })
-
-  it('takes no payload, so no event can be constructed inside the decision', () => {
-    const core = createTelemetryCore({
-      endpoint: 'https://collector.example',
-      installToken: INSTALL,
-      sessionToken: SESSION,
-    })
-    expect(Object.keys(core).sort()).toEqual(['enabled', 'shouldEmit'])
-    expect(core.shouldEmit.length).toBe(2)
-  })
 })

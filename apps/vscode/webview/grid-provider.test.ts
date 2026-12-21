@@ -99,18 +99,15 @@ describe('EngineGridProvider.replaceFilters (C02c) — atomic whole-list capabil
   const FIRST: FilterSpec = { column: 'country', predicate: "= 'US'" }
   const SECOND: FilterSpec = { column: 'income', predicate: '> 50000' }
 
-  it('implements the optional capability and still supports the legacy filter path', () => {
-    const { client } = fakeClient()
-    const provider: GridDataProvider = baseProvider(client)
-    expect(typeof provider.replaceFilters).toBe('function')
-    expect(typeof provider.filter).toBe('function')
-  })
-
-  it('stores the list in exactly the given order and every later ask carries it', async () => {
+  it('implements the optional capability, still supports the legacy filter path, and stores the list in exactly the given order', async () => {
     const { client, windows, rowCountOptions } = fakeClient()
     const provider = baseProvider(client)
+    const capability: GridDataProvider = provider
+    expect(typeof capability.replaceFilters).toBe('function')
+    expect(typeof capability.filter).toBe('function')
     // Pushed in this order even though the columns sort differently: the
-    // provider neither sorts nor de-duplicates (opaque predicate text).
+    // provider neither sorts nor de-duplicates (opaque predicate text), and
+    // every later ask carries the list.
     await provider.replaceFilters([SECOND, FIRST])
     await readState(provider)
     expect(rowCountOptions).toEqual([[SECOND, FIRST]])
@@ -149,35 +146,45 @@ describe('EngineGridProvider.replaceFilters (C02c) — atomic whole-list capabil
     expect(atomic.windows).toEqual([{ startRow: 0, endRow: 2, filters: undefined }])
   })
 
-  it('validates every spec before the one assignment (all-before-commit)', async () => {
-    const { client, windows } = fakeClient()
-    const provider = baseProvider(client)
-    await provider.replaceFilters([FIRST])
+  it.each([
+    [
+      'the previously accepted list stays in effect',
+      [[FIRST]],
+      [
+        [SECOND, { column: '', predicate: '> 1' }],
+        [SECOND, { column: 'income', predicate: 7 as unknown as string }],
+      ],
+      [FIRST],
+    ],
+    [
+      'a clear stays effective',
+      [[FIRST], []],
+      [[{ column: 'id', predicate: 1 as unknown as string }]],
+      undefined,
+    ],
+  ] as readonly [
+    string,
+    readonly (readonly FilterSpec[])[],
+    readonly (readonly FilterSpec[])[],
+    readonly FilterSpec[] | undefined,
+  ][])(
+    'validates every spec before the one assignment (all-before-commit): %s',
+    async (_label, prior, malformed, expected) => {
+      const { client, windows } = fakeClient()
+      const provider = baseProvider(client)
+      for (const list of prior) await provider.replaceFilters([...list])
 
-    // Two ways a list can be malformed mid-way: the rejected list must never
-    // be partially stored — the previously accepted list stays in effect.
-    await expect(
-      provider.replaceFilters([SECOND, { column: '', predicate: '> 1' }]),
-    ).rejects.toBeInstanceOf(TypeError)
-    await expect(
-      provider.replaceFilters([SECOND, { column: 'income', predicate: 7 as unknown as string }]),
-    ).rejects.toBeInstanceOf(TypeError)
+      // A list malformed mid-way must never be partially stored — the prior
+      // accepted state stays in effect.
+      for (const list of malformed) {
+        await expect(provider.replaceFilters([...list])).rejects.toBeInstanceOf(TypeError)
+      }
 
-    await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
-    expect(windows[0]?.filters).toEqual([FIRST])
-  })
-
-  it('keeps a clear effective when a later malformed list is refused', async () => {
-    const { client, windows } = fakeClient()
-    const provider = baseProvider(client)
-    await provider.replaceFilters([FIRST])
-    await provider.replaceFilters([])
-    await expect(
-      provider.replaceFilters([{ column: 'id', predicate: 1 as unknown as string }]),
-    ).rejects.toBeInstanceOf(TypeError)
-    await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
-    expect(windows[0]?.filters).toBeUndefined()
-  })
+      await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
+      if (expected === undefined) expect(windows[0]?.filters).toBeUndefined()
+      else expect(windows[0]?.filters).toEqual(expected)
+    },
+  )
 
   it('carries the list through the overlay route unchanged (same capability, same order)', async () => {
     const { client } = fakeClient()

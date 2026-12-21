@@ -64,18 +64,16 @@ describe('desktop dataset format bridge', () => {
     expect(neutralDatasetName('json')).not.toContain('events')
   })
 
-  it('keeps contributed editor patterns in sync with supported aliases', () => {
-    expect(SUPPORTED_FILENAME_PATTERNS).toEqual(
-      aliases.map(([name]) => `*.${name.split('.').pop()!.toLowerCase()}`),
-    )
-  })
-
   it('declares only engine-proven input formats in the manifest (D-10)', () => {
     const contributed = manifest.contributes.customEditors.flatMap((editor) =>
       editor.selector.map((selector) => selector.filenamePattern),
     )
     // The extension must not offer its read-only editor for a file the engine
-    // will reject: the manifest and this module stay in lockstep.
+    // will reject: the manifest and this module stay in lockstep, and the
+    // module's patterns stay in sync with its supported aliases.
+    expect(SUPPORTED_FILENAME_PATTERNS).toEqual(
+      aliases.map(([name]) => `*.${name.split('.').pop()!.toLowerCase()}`),
+    )
     expect(contributed).toEqual([...SUPPORTED_FILENAME_PATTERNS])
     for (const pattern of contributed) {
       expect(pattern).not.toMatch(ARROW_FAMILY_INPUT_CLAIM)

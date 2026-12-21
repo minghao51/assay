@@ -18,6 +18,10 @@ import { makeTestRng, type TestRng } from './property-testing'
  *
  * Conventions mirror the m5-0 test files: mulberry32 PRNG with fixed
  * date-of-work-derived seeds committed here, no `Math.random`.
+ *
+ * Folded into row tables (unsupported keys, type mapping, enum, bounds,
+ * required, metadata, simple hostile inputs), each row carrying its own
+ * expected contract/error subset, plus merged bespoke hostile blocks.
  */
 
 /** Run a conversion that must fail; narrows the union for the pins below. */
@@ -40,6 +44,67 @@ function convertOk(schema: unknown): { ok: true; contract: ContractV1 } {
 /** A minimal in-subset object schema around the given properties. */
 function objectSchema(properties: Record<string, unknown>, extra: Record<string, unknown> = {}) {
   return { title: 't', type: 'object', properties, ...extra }
+}
+
+/**
+ * The subset of error fields a row pins. Omitted fields were not asserted by
+ * the original per-shape pins either; listed fields keep their exact value.
+ */
+type ErrorExpectation = {
+  code?: string
+  path?: string
+  messageContains?: readonly string[]
+}
+
+function expectErrors(
+  errors: readonly JsonSchemaAdapterError[],
+  expected: readonly ErrorExpectation[],
+  label?: string,
+): void {
+  expect(errors, label).toHaveLength(expected.length)
+  expected.forEach((want, index) => {
+    const actual = errors[index]
+    if (want.code !== undefined) expect(actual?.code, label).toBe(want.code)
+    if (want.path !== undefined) expect(actual?.path, label).toBe(want.path)
+    for (const fragment of want.messageContains ?? []) {
+      expect(actual?.message, label).toContain(fragment)
+    }
+  })
+}
+
+type ConversionRow =
+  | {
+      name: string
+      schema: unknown
+      expectedContract: ContractV1
+      canonicalEquals?: string
+      canonicalNotContains?: string
+      roundTrips?: boolean
+    }
+  | { name: string; schema: unknown; expectedErrors: readonly ErrorExpectation[] }
+
+function assertConversionRow(row: ConversionRow): void {
+  if ('expectedErrors' in row) {
+    const { errors } = convertFailing(row.schema)
+    expectErrors(errors, row.expectedErrors, row.name)
+    return
+  }
+  const result = convertOk(row.schema)
+  expect(result, row.name).toEqual({ ok: true, contract: row.expectedContract })
+  if (row.roundTrips) {
+    expect(parseContract(serializeContract(row.expectedContract)), row.name).toEqual({
+      ok: true,
+      contract: row.expectedContract,
+    })
+  }
+  if (row.canonicalEquals !== undefined) {
+    expect(serializeContract(row.expectedContract), row.name).toBe(row.canonicalEquals)
+  }
+  if (row.canonicalNotContains !== undefined) {
+    expect(serializeContract(row.expectedContract), row.name).not.toContain(
+      row.canonicalNotContains,
+    )
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -100,11 +165,8 @@ describe('golden: full-subset conversion', () => {
     ],
   }
 
-  it('converts to the exact AST', () => {
+  it('converts to the exact AST and serializes to the exact canonical bytes', () => {
     expect(convertOk(GOLDEN_A_SCHEMA)).toEqual({ ok: true, contract: GOLDEN_A_AST })
-  })
-
-  it('serializes to the exact canonical bytes', () => {
     const { contract } = convertOk(GOLDEN_A_SCHEMA)
     const canonical = serializeContract(contract)
     expect(canonical).toBe(
@@ -144,12 +206,6 @@ describe('golden: full-subset conversion', () => {
       ].join('\n'),
     )
   })
-
-  it('the conversion round-trips through the m5-0 parser (identity)', () => {
-    const { contract } = convertOk(GOLDEN_A_SCHEMA)
-    const text = serializeContract(contract)
-    expect(parseContract(text)).toEqual({ ok: true, contract })
-  })
 })
 
 describe('golden: minimal and boundary conversions', () => {
@@ -161,20 +217,6 @@ describe('golden: minimal and boundary conversions', () => {
       columns: [],
     })
     expect(serializeContract(contract)).toBe('format: v1\nname: empty\nversion: 1\n')
-  })
-
-  it('the type-array form (["object"] root, ["integer"] property) matches the string form', () => {
-    const stringForm = convertOk({
-      title: 'a',
-      type: 'object',
-      properties: { n: { type: 'integer' } },
-    }).contract
-    const arrayForm = convertOk({
-      title: 'a',
-      type: ['object'],
-      properties: { n: { type: ['integer'] } },
-    }).contract
-    expect(arrayForm).toEqual(stringForm)
   })
 
   it('a property constrained only by required becomes a required-only column', () => {
@@ -198,136 +240,148 @@ describe('golden: minimal and boundary conversions', () => {
 // Unsupported-key matrix — nothing is ever silently dropped
 // ---------------------------------------------------------------------------
 
+/** 202: every unsupported root key is reported at /key, naming the key. */
+const ROOT_KEY_ROWS: readonly ConversionRow[] = [
+  '$id',
+  '$defs',
+  'additionalProperties',
+  'allOf',
+  'anyOf',
+  'oneOf',
+  'not',
+  'default',
+  'examples',
+  'if',
+  'unevaluatedProperties',
+  '$comment',
+  'const',
+].map((key) => {
+  const schema: Record<string, unknown> = { title: 't', type: 'object', properties: {} }
+  schema[key] = { anything: true }
+  return {
+    name: `root key ${key}`,
+    schema,
+    expectedErrors: [{ code: 'unsupported-key', path: `/${key}`, messageContains: [`"${key}"`] }],
+  }
+})
+
+/** 228: all unsupported property keys are collected in document order. */
+const PROPERTY_KEY_PATHS = [
+  'format',
+  'minLength',
+  'maxLength',
+  'multipleOf',
+  'default',
+  'examples',
+  'items',
+  'patternProperties',
+  'propertyNames',
+  'const',
+  'title',
+  'description',
+  'uniqueItems',
+  'minItems',
+  '$ref',
+] as const
+
+const PROPERTY_KEY_ROW: ConversionRow = {
+  name: 'property keys: all collected with pointer paths in order',
+  schema: objectSchema(
+    {
+      when: {
+        format: 'date-time',
+        minLength: 1,
+        maxLength: 10,
+        multipleOf: 0.01,
+        default: 5,
+        examples: [1],
+        items: { type: 'string' },
+        patternProperties: { '^x': {} },
+        propertyNames: {},
+        const: 5,
+        title: 'annotated',
+        description: 'annotated',
+        uniqueItems: true,
+        minItems: 1,
+        $ref: '#/$defs/x',
+      },
+    },
+    { required: ['when'] },
+  ),
+  expectedErrors: PROPERTY_KEY_PATHS.map((key) => ({
+    code: 'unsupported-key',
+    path: `/properties/when/${key}`,
+  })),
+}
+
+/** 274: exclusive bounds are reported with the inclusivity-gap message. */
+const EXCLUSIVE_BOUNDS_ROW: ConversionRow = {
+  name: 'exclusive bounds name the inclusivity gap',
+  schema: objectSchema({ age: { exclusiveMinimum: 0, exclusiveMaximum: 100 } }),
+  expectedErrors: [
+    {
+      code: 'unsupported-key',
+      path: '/properties/age/exclusiveMinimum',
+      messageContains: ['no honest inclusive mapping'],
+    },
+    {
+      code: 'unsupported-key',
+      path: '/properties/age/exclusiveMaximum',
+      messageContains: ['no honest inclusive mapping'],
+    },
+  ],
+}
+
+/** 287: unsafe patterns are refused with the dialect reason and gap text. */
+const UNSAFE_PATTERN_ROWS: readonly ConversionRow[] = [
+  ['(?=.*[a-z])', 'lookaround'],
+  ['(?<=a)b', 'lookbehind'],
+  ['(a)\\1', 'backreference'],
+  ['\\u0041', 'RE2 has no \\u escape'],
+  ['\\x41', 'conservative filter'],
+  ['a*+', 'possessive'],
+  ['[[:digit:]]', 'POSIX'],
+].map(([pattern, fragment]) => ({
+  name: `unsafe pattern ${pattern}`,
+  schema: objectSchema({ code: { pattern } }),
+  expectedErrors: [
+    {
+      code: 'unsupported-key',
+      path: '/properties/code/pattern',
+      messageContains: [fragment, 'nothing is approximated'],
+    },
+  ],
+}))
+
+/** 306: independent unsupported keys across the document are all collected. */
+const CROSS_DOCUMENT_ROW: ConversionRow = {
+  name: 'independent unsupported keys across the document all collected',
+  schema: {
+    title: 't',
+    type: 'object',
+    $id: 'https://example.com/x',
+    additionalProperties: false,
+    properties: { a: { type: 'string', format: 'uuid' }, b: { minimum: 0, multipleOf: 2 } },
+  },
+  expectedErrors: [
+    { code: 'unsupported-key', path: '/$id' },
+    { code: 'unsupported-key', path: '/additionalProperties' },
+    { code: 'unsupported-key', path: '/properties/a/format' },
+    { code: 'unsupported-key', path: '/properties/b/multipleOf' },
+  ],
+}
+
+const UNSUPPORTED_KEY_ROWS: readonly ConversionRow[] = [
+  ...ROOT_KEY_ROWS,
+  PROPERTY_KEY_ROW,
+  EXCLUSIVE_BOUNDS_ROW,
+  ...UNSAFE_PATTERN_ROWS,
+  CROSS_DOCUMENT_ROW,
+]
+
 describe('unsupported keys: every key outside the subset is reported', () => {
-  it('reports unsupported root keys with their pointer paths', () => {
-    for (const key of [
-      '$id',
-      '$defs',
-      'additionalProperties',
-      'allOf',
-      'anyOf',
-      'oneOf',
-      'not',
-      'default',
-      'examples',
-      'if',
-      'unevaluatedProperties',
-      '$comment',
-      'const',
-    ]) {
-      const schema: Record<string, unknown> = { title: 't', type: 'object', properties: {} }
-      schema[key] = { anything: true }
-      const { errors } = convertFailing(schema)
-      const unsupported = errors.filter((error) => error.code === 'unsupported-key')
-      expect(unsupported, `root key ${key}`).toHaveLength(1)
-      expect(unsupported[0]?.path, `root key ${key}`).toBe(`/${key}`)
-      expect(unsupported[0]?.message, `root key ${key}`).toContain(`"${key}"`)
-    }
-  })
-
-  it('reports unsupported property keys with their pointer paths, all collected', () => {
-    const { errors } = convertFailing(
-      objectSchema(
-        {
-          when: {
-            format: 'date-time',
-            minLength: 1,
-            maxLength: 10,
-            multipleOf: 0.01,
-            default: 5,
-            examples: [1],
-            items: { type: 'string' },
-            patternProperties: { '^x': {} },
-            propertyNames: {},
-            const: 5,
-            title: 'annotated',
-            description: 'annotated',
-            uniqueItems: true,
-            minItems: 1,
-            $ref: '#/$defs/x',
-          },
-        },
-        { required: ['when'] },
-      ),
-    )
-    const unsupported = errors.filter((error) => error.code === 'unsupported-key')
-    const paths = unsupported.map((error) => error.path)
-    expect(paths).toEqual([
-      '/properties/when/format',
-      '/properties/when/minLength',
-      '/properties/when/maxLength',
-      '/properties/when/multipleOf',
-      '/properties/when/default',
-      '/properties/when/examples',
-      '/properties/when/items',
-      '/properties/when/patternProperties',
-      '/properties/when/propertyNames',
-      '/properties/when/const',
-      '/properties/when/title',
-      '/properties/when/description',
-      '/properties/when/uniqueItems',
-      '/properties/when/minItems',
-      '/properties/when/$ref',
-    ])
-  })
-
-  it('reports exclusive bounds as unsupported keys, naming the inclusivity gap', () => {
-    const { errors } = convertFailing(
-      objectSchema({ age: { exclusiveMinimum: 0, exclusiveMaximum: 100 } }),
-    )
-    const unsupported = errors.filter((error) => error.code === 'unsupported-key')
-    expect(unsupported).toHaveLength(2)
-    expect(unsupported[0]?.path).toBe('/properties/age/exclusiveMinimum')
-    expect(unsupported[1]?.path).toBe('/properties/age/exclusiveMaximum')
-    for (const error of unsupported) {
-      expect(error.message).toContain('no honest inclusive mapping')
-    }
-  })
-
-  it('reports pattern as an unsupported key when it is not RE2-subset-safe (dialect honesty)', () => {
-    for (const [pattern, fragment] of [
-      ['(?=.*[a-z])', 'lookaround'],
-      ['(?<=a)b', 'lookbehind'],
-      ['(a)\\1', 'backreference'],
-      ['\\u0041', 'RE2 has no \\u escape'],
-      ['\\x41', 'conservative filter'],
-      ['a*+', 'possessive'],
-      ['[[:digit:]]', 'POSIX'],
-    ] as const) {
-      const { errors } = convertFailing(objectSchema({ code: { pattern } }))
-      const unsupported = errors.filter((error) => error.code === 'unsupported-key')
-      expect(unsupported, `pattern ${pattern}`).toHaveLength(1)
-      expect(unsupported[0]?.path, `pattern ${pattern}`).toBe('/properties/code/pattern')
-      expect(unsupported[0]?.message, `pattern ${pattern}`).toContain(fragment)
-      expect(unsupported[0]?.message, `pattern ${pattern}`).toContain('nothing is approximated')
-    }
-  })
-
-  it('collects all independent unsupported keys across the whole document', () => {
-    const { errors } = convertFailing({
-      title: 't',
-      type: 'object',
-      $id: 'https://example.com/x',
-      additionalProperties: false,
-      properties: { a: { type: 'string', format: 'uuid' }, b: { minimum: 0, multipleOf: 2 } },
-    })
-    expect(errors.map((error) => [error.code, error.path])).toEqual([
-      ['unsupported-key', '/$id'],
-      ['unsupported-key', '/additionalProperties'],
-      ['unsupported-key', '/properties/a/format'],
-      ['unsupported-key', '/properties/b/multipleOf'],
-    ])
-  })
-
-  it('property title/description are unsupported (contract v1 has no per-column docs)', () => {
-    const { errors } = convertFailing(
-      objectSchema({ a: { type: 'string', title: 'A', description: 'the a column' } }),
-    )
-    const unsupported = errors.filter((error) => error.code === 'unsupported-key')
-    expect(unsupported.map((error) => error.path)).toEqual([
-      '/properties/a/title',
-      '/properties/a/description',
-    ])
+  it.each(UNSUPPORTED_KEY_ROWS)('$name', (row) => {
+    assertConversionRow(row)
   })
 })
 
@@ -335,67 +389,85 @@ describe('unsupported keys: every key outside the subset is reported', () => {
 // Type mapping
 // ---------------------------------------------------------------------------
 
+/** 356: non-object-rooted schemas stop at the root with a single error. */
+const NON_OBJECT_ROOT_ROWS: readonly ConversionRow[] = [
+  { root: {}, fragment: 'declares no "type"', label: 'no type' },
+  { root: { type: 'array' }, fragment: 'only object-rooted', label: 'type array' },
+  {
+    root: { type: ['object', 'string'] },
+    fragment: 'only object-rooted',
+    label: 'type union including string',
+  },
+  { root: { type: 'string' }, fragment: 'only object-rooted', label: 'type string' },
+].map(({ root, fragment, label }) => ({
+  name: `non-object-rooted root (${label})`,
+  schema: { title: 't', ...root, properties: { a: { type: 'string' } } },
+  expectedErrors: [{ code: 'unsupported-type', path: '/type', messageContains: [fragment] }],
+}))
+
+/** 375: property types with no honest vocabulary target. */
+const UNMAPPABLE_TYPE_ROWS: readonly ConversionRow[] = ['array', 'object', 'null'].map((type) => ({
+  name: `property type ${type} has no vocabulary target`,
+  schema: objectSchema({ a: { type } }),
+  expectedErrors: [
+    {
+      code: 'unsupported-type',
+      path: '/properties/a/type',
+      messageContains: ['no honest target in the contract type vocabulary'],
+    },
+  ],
+}))
+
+const TYPE_MAPPING_ROWS: readonly ConversionRow[] = [
+  // 166: the type-array form matches the string form.
+  {
+    name: 'type-array form: string form ["object"]/["integer"]',
+    schema: { title: 'a', type: 'object', properties: { n: { type: 'integer' } } },
+    expectedContract: {
+      format: 'v1',
+      metadata: { name: 'a', version: 1 },
+      columns: [{ name: 'n', type: 'BIGINT' }],
+    },
+  },
+  {
+    name: 'type-array form: array form ["object"]/["integer"]',
+    schema: { title: 'a', type: ['object'], properties: { n: { type: ['integer'] } } },
+    expectedContract: {
+      format: 'v1',
+      metadata: { name: 'a', version: 1 },
+      columns: [{ name: 'n', type: 'BIGINT' }],
+    },
+  },
+  ...NON_OBJECT_ROOT_ROWS,
+  ...UNMAPPABLE_TYPE_ROWS,
+  // 388: unions beyond the single-element array form (no silent null-stripping)
+  {
+    name: 'type union with null: no single honest declared-type',
+    schema: objectSchema({ a: { type: ['string', 'null'] } }),
+    expectedErrors: [
+      { code: 'unsupported-type', messageContains: ['no single honest declared-type'] },
+    ],
+  },
+  {
+    name: 'empty type array: empty type array',
+    schema: objectSchema({ a: { type: [] } }),
+    expectedErrors: [{ messageContains: ['empty type array'] }],
+  },
+  // 396: a property without type simply has no declared-type rule.
+  {
+    name: 'property without type has no declared-type rule',
+    schema: objectSchema({ a: { minimum: 0 } }),
+    expectedContract: {
+      format: 'v1',
+      metadata: { name: 't', version: 1 },
+      columns: [{ name: 'a', min: 0 }],
+    },
+  },
+]
+
 describe('type mapping', () => {
-  it('maps the four scalar spellings (pinned via the golden above)', () => {
-    const { contract } = convertOk(
-      objectSchema({
-        s: { type: 'string' },
-        i: { type: 'integer' },
-        n: { type: 'number' },
-        b: { type: 'boolean' },
-      }),
-    )
-    expect(contract.columns.map((column) => column.type)).toEqual([
-      'VARCHAR',
-      'BIGINT',
-      'DOUBLE',
-      'BOOLEAN',
-    ])
-  })
-
-  it('stops at the root when the schema is not object-rooted', () => {
-    for (const [root, fragment] of [
-      [{}, 'declares no "type"'],
-      [{ type: 'array' }, 'only object-rooted'],
-      [{ type: ['object', 'string'] }, 'only object-rooted'],
-      [{ type: 'string' }, 'only object-rooted'],
-    ] as const) {
-      const { errors } = convertFailing({
-        title: 't',
-        ...root,
-        properties: { a: { type: 'string' } },
-      })
-      expect(errors, JSON.stringify(root)).toHaveLength(1)
-      expect(errors[0]?.code, JSON.stringify(root)).toBe('unsupported-type')
-      expect(errors[0]?.path, JSON.stringify(root)).toBe('/type')
-      expect(errors[0]?.message, JSON.stringify(root)).toContain(fragment)
-    }
-  })
-
-  it('reports property types with no honest vocabulary target', () => {
-    for (const type of ['array', 'object', 'null']) {
-      const { errors } = convertFailing(objectSchema({ a: { type } }))
-      expect(errors, type).toEqual([
-        expect.objectContaining({
-          code: 'unsupported-type',
-          path: `/properties/a/type`,
-          message: expect.stringContaining('no honest target in the contract type vocabulary'),
-        }),
-      ])
-    }
-  })
-
-  it('refuses type unions beyond the single-element array form (no silent null-stripping)', () => {
-    const { errors } = convertFailing(objectSchema({ a: { type: ['string', 'null'] } }))
-    expect(errors[0]?.code).toBe('unsupported-type')
-    expect(errors[0]?.message).toContain('no single honest declared-type')
-    const empty = convertFailing(objectSchema({ a: { type: [] } }))
-    expect(empty.errors[0]?.message).toContain('empty type array')
-  })
-
-  it('a property without type simply has no declared-type rule', () => {
-    const { contract } = convertOk(objectSchema({ a: { minimum: 0 } }))
-    expect(contract.columns).toEqual([{ name: 'a', min: 0 }])
+  it.each(TYPE_MAPPING_ROWS)('$name', (row) => {
+    assertConversionRow(row)
   })
 })
 
@@ -404,151 +476,231 @@ describe('type mapping', () => {
 // ---------------------------------------------------------------------------
 
 describe('enum mapping', () => {
-  it('maps string, number, boolean and mixed-kind enums (m5-0 entry kinds allow all)', () => {
-    const { contract } = convertOk(
-      objectSchema({
-        c: { enum: ['US', 'GB'] },
-        n: { enum: [0, 1.5, -3] },
-        b: { enum: [true, false] },
-        m: { enum: ['US', 5, true] },
-      }),
-    )
-    expect(contract.columns.map((column) => column.allowedValues)).toEqual([
-      ['US', 'GB'],
-      [0, 1.5, -3],
-      [true, false],
-      ['US', 5, true],
-    ])
+  it.each<[name: string, property: unknown, expectedAllowedValues: readonly unknown[]]>([
+    // maps string, number, boolean and mixed-kind enums (m5-0 entry kinds allow all)
+    ['string enum', { enum: ['US', 'GB'] }, ['US', 'GB']],
+    ['number enum', { enum: [0, 1.5, -3] }, [0, 1.5, -3]],
+    ['boolean enum', { enum: [true, false] }, [true, false]],
+    ['mixed-kind enum', { enum: ['US', 5, true] }, ['US', 5, true]],
+    // preserves an empty enum as the real constraint allowed-values: []
+    ['empty enum', { enum: [] }, []],
+  ])('accepts %s and preserves its entries', (_name, property, expectedAllowedValues) => {
+    const { contract } = convertOk(objectSchema({ a: property }))
+    expect(contract.columns).toEqual([{ name: 'a', allowedValues: expectedAllowedValues }])
   })
 
-  it('preserves an empty enum as the real constraint allowed-values: []', () => {
-    const { contract } = convertOk(objectSchema({ never: { enum: [] } }))
-    expect(contract.columns).toEqual([{ name: 'never', allowedValues: [] }])
-  })
-
-  it('rejects null entries (nullness is required/max-null-share territory), objects and arrays', () => {
-    for (const [entry, fragment] of [
-      [null, 'null membership is not expressible'],
-      [{ nested: true }, 'got an object'],
-      [[1], 'got an array'],
-      [['nested'], 'got an array'],
-    ] as const) {
-      const { errors } = convertFailing(objectSchema({ a: { enum: ['ok', entry] } }))
-      expect(errors, JSON.stringify(entry)).toEqual([
-        expect.objectContaining({
+  it.each<[name: string, schema: unknown, expectedErrors: readonly ErrorExpectation[]]>([
+    // rejects null entries (nullness is required/max-null-share territory), objects and arrays
+    [
+      'null entry',
+      objectSchema({ a: { enum: ['ok', null] } }),
+      [
+        {
           code: 'wrong-type',
           path: '/properties/a/enum/1',
-          message: expect.stringContaining(fragment),
-        }),
-      ])
-    }
-  })
-
-  it('a non-array enum is a wrong-type error', () => {
-    const { errors } = convertFailing(objectSchema({ a: { enum: 'US' } }))
-    expect(errors[0]?.code).toBe('wrong-type')
-    expect(errors[0]?.path).toBe('/properties/a/enum')
+          messageContains: ['null membership is not expressible'],
+        },
+      ],
+    ],
+    [
+      'object entry',
+      objectSchema({ a: { enum: ['ok', { nested: true }] } }),
+      [
+        {
+          code: 'wrong-type',
+          path: '/properties/a/enum/1',
+          messageContains: ['got an object'],
+        },
+      ],
+    ],
+    [
+      'array entry [1]',
+      objectSchema({ a: { enum: ['ok', [1]] } }),
+      [
+        {
+          code: 'wrong-type',
+          path: '/properties/a/enum/1',
+          messageContains: ['got an array'],
+        },
+      ],
+    ],
+    [
+      'array entry ["nested"]',
+      objectSchema({ a: { enum: ['ok', ['nested']] } }),
+      [
+        {
+          code: 'wrong-type',
+          path: '/properties/a/enum/1',
+          messageContains: ['got an array'],
+        },
+      ],
+    ],
+    // a non-array enum is a wrong-type error
+    [
+      'non-array enum',
+      objectSchema({ a: { enum: 'US' } }),
+      [{ code: 'wrong-type', path: '/properties/a/enum' }],
+    ],
+  ])('rejects %s', (_name, schema, expectedErrors) => {
+    const { errors } = convertFailing(schema)
+    expectErrors(errors, expectedErrors)
   })
 })
 
-describe('minimum/maximum mapping', () => {
-  it('maps inclusive bounds and keeps derived min>max an error (mirrors m5-0)', () => {
-    const { errors } = convertFailing(objectSchema({ a: { minimum: 10, maximum: 5 } }))
-    expect(errors).toEqual([
-      expect.objectContaining({
+const TWO_TO_53 = 9007199254740992
+
+/** Hostile Infinity bound built with an own property so it survives object literals. */
+const NON_FINITE_BOUND_SCHEMA = objectSchema({})
+Object.defineProperty(NON_FINITE_BOUND_SCHEMA.properties, 'a', {
+  enumerable: true,
+  value: { minimum: Number.POSITIVE_INFINITY },
+})
+
+const BOUNDS_ROWS: readonly ConversionRow[] = [
+  // maps inclusive bounds and keeps derived min>max an error (mirrors m5-0)
+  {
+    name: 'min > max: derived error points at maximum',
+    schema: objectSchema({ a: { minimum: 10, maximum: 5 } }),
+    expectedErrors: [
+      {
         code: 'out-of-range',
         path: '/properties/a/maximum',
-        message: expect.stringContaining('maximum (5) must be ≥ minimum (10)'),
-      }),
-    ])
-    const equal = convertOk(objectSchema({ a: { minimum: 5, maximum: 5 } }))
-    expect(equal.contract.columns).toEqual([{ name: 'a', min: 5, max: 5 }])
-  })
+        messageContains: ['maximum (5) must be ≥ minimum (10)'],
+      },
+    ],
+  },
+  {
+    name: 'equal min and max accepted',
+    schema: objectSchema({ a: { minimum: 5, maximum: 5 } }),
+    expectedContract: {
+      format: 'v1',
+      metadata: { name: 't', version: 1 },
+      columns: [{ name: 'a', min: 5, max: 5 }],
+    },
+  },
+  // bounds carry exactly the numbers given (2^53 boundary pin): 2^53 is
+  // exactly representable and round-trips through m5-0's comparator (the
+  // written-literal gate's acceptance, scoped to parsed values — see the
+  // module doc's numerics section).
+  {
+    name: '2^53 bounds accepted exactly and round-trip',
+    schema: objectSchema({ a: { minimum: TWO_TO_53, maximum: TWO_TO_53 } }),
+    expectedContract: {
+      format: 'v1',
+      metadata: { name: 't', version: 1 },
+      columns: [{ name: 'a', min: TWO_TO_53, max: TWO_TO_53 }],
+    },
+    roundTrips: true,
+  },
+  // non-numbers and non-finite numbers (hostile) are typed errors
+  {
+    name: 'string minimum: wrong-type',
+    schema: objectSchema({ a: { minimum: '0' } }),
+    expectedErrors: [{ code: 'wrong-type', path: '/properties/a/minimum' }],
+  },
+  {
+    name: 'non-finite Infinity minimum: out-of-range',
+    schema: NON_FINITE_BOUND_SCHEMA,
+    expectedErrors: [{ code: 'out-of-range', path: '/properties/a/minimum' }],
+  },
+]
 
-  it('bounds carry exactly the numbers given (2^53 boundary pin)', () => {
-    // 2^53 is exactly representable and round-trips through m5-0's
-    // comparator (the written-literal gate's acceptance, scoped to parsed
-    // values — see the module doc's numerics section).
-    const twoTo53 = 9007199254740992
-    const { contract } = convertOk(objectSchema({ a: { minimum: twoTo53, maximum: twoTo53 } }))
-    expect(contract.columns[0]?.min).toBe(twoTo53)
-    expect(contract.columns[0]?.max).toBe(twoTo53)
-    expect(parseContract(serializeContract(contract))).toEqual({ ok: true, contract })
-  })
-
-  it('non-numbers and non-finite numbers (hostile) are typed errors', () => {
-    const { errors } = convertFailing(objectSchema({ a: { minimum: '0' } }))
-    expect(errors[0]).toMatchObject({ code: 'wrong-type', path: '/properties/a/minimum' })
-    const hostile = objectSchema({})
-    Object.defineProperty(hostile.properties, 'a', {
-      enumerable: true,
-      value: { minimum: Number.POSITIVE_INFINITY },
-    })
-    const nonFinite = convertFailing(hostile)
-    expect(nonFinite.errors[0]).toMatchObject({
-      code: 'out-of-range',
-      path: '/properties/a/minimum',
-    })
+describe('minimum/maximum mapping', () => {
+  it.each(BOUNDS_ROWS)('$name', (row) => {
+    assertConversionRow(row)
   })
 })
 
+const REQUIRED_ROWS: readonly ConversionRow[] = [
+  // marks the named properties required
+  {
+    name: 'marks the named properties required',
+    schema: objectSchema(
+      { a: { type: 'string' }, b: { type: 'string' }, c: { type: 'string' } },
+      { required: ['a', 'c'] },
+    ),
+    expectedContract: {
+      format: 'v1',
+      metadata: { name: 't', version: 1 },
+      columns: [
+        { name: 'a', type: 'VARCHAR', required: true },
+        { name: 'b', type: 'VARCHAR' },
+        { name: 'c', type: 'VARCHAR', required: true },
+      ],
+    },
+  },
+  // an empty required array is fine
+  {
+    name: 'empty required array is fine',
+    schema: objectSchema({ a: { type: 'string' } }, { required: [] }),
+    expectedContract: {
+      format: 'v1',
+      metadata: { name: 't', version: 1 },
+      columns: [{ name: 'a', type: 'VARCHAR' }],
+    },
+  },
+  // names without a properties entry are unknown-key errors (m5-0 unknown-column strictness)
+  {
+    name: 'name without properties entry is unknown-key',
+    schema: objectSchema({ a: {} }, { required: ['ghost'] }),
+    expectedErrors: [{ code: 'unknown-key', path: '/required/0', messageContains: ['"ghost"'] }],
+  },
+  // duplicate names are duplicate-key errors at the second occurrence
+  {
+    name: 'duplicate required name reported at second occurrence',
+    schema: objectSchema({ a: {} }, { required: ['a', 'a'] }),
+    expectedErrors: [{ code: 'duplicate-key', path: '/required/1' }],
+  },
+  // non-string entries and non-array values are wrong-type errors
+  {
+    name: 'non-string required entry: wrong-type',
+    schema: objectSchema({ a: {} }, { required: ['a', 5] }),
+    expectedErrors: [{ code: 'wrong-type', path: '/required/1' }],
+  },
+  {
+    name: 'non-array required value: wrong-type',
+    schema: objectSchema({ a: {} }, { required: 'a' }),
+    expectedErrors: [{ code: 'wrong-type', path: '/required' }],
+  },
+  // Round-2 review pin: `required` used to be walked only when a readable
+  // `properties` existed, so this shape converted (wrongly) to a
+  // validates-nothing `columns: []` contract.
+  {
+    name: 'non-empty required without properties errors for every name',
+    schema: { title: 't', type: 'object', required: ['ghost'] },
+    expectedErrors: [{ code: 'unknown-key', path: '/required/0', messageContains: ['"ghost"'] }],
+  },
+  // An empty `required` carries no constraint, so there is nothing to drop:
+  // it converts, exactly like the no-required empty schema.
+  {
+    name: 'empty required without properties converts with columns: []',
+    schema: { title: 't', type: 'object', required: [] },
+    expectedContract: {
+      format: 'v1',
+      metadata: { name: 't', version: 1 },
+      columns: [],
+    },
+    canonicalEquals: 'format: v1\nname: t\nversion: 1\n',
+  },
+  // required is walked even when properties is malformed (all independent errors collected)
+  {
+    name: 'required walked even when properties is malformed',
+    schema: {
+      title: 't',
+      type: 'object',
+      properties: 5,
+      required: ['ghost'],
+    },
+    expectedErrors: [
+      { code: 'wrong-type', path: '/properties' },
+      { code: 'unknown-key', path: '/required/0' },
+    ],
+  },
+]
+
 describe('required mapping', () => {
-  it('marks the named properties required', () => {
-    const { contract } = convertOk(
-      objectSchema(
-        { a: { type: 'string' }, b: { type: 'string' }, c: { type: 'string' } },
-        { required: ['a', 'c'] },
-      ),
-    )
-    expect(contract.columns.map((column) => [column.name, column.required])).toEqual([
-      ['a', true],
-      ['b', undefined],
-      ['c', true],
-    ])
-  })
-
-  it('an empty required array is fine', () => {
-    const { contract } = convertOk(objectSchema({ a: { type: 'string' } }, { required: [] }))
-    expect(contract.columns).toEqual([{ name: 'a', type: 'VARCHAR' }])
-  })
-
-  it('names without a properties entry are unknown-key errors (m5-0 unknown-column strictness)', () => {
-    const { errors } = convertFailing(objectSchema({ a: {} }, { required: ['ghost'] }))
-    expect(errors).toEqual([
-      expect.objectContaining({
-        code: 'unknown-key',
-        path: '/required/0',
-        message: expect.stringContaining('"ghost"'),
-      }),
-    ])
-  })
-
-  it('duplicate names are duplicate-key errors at the second occurrence', () => {
-    const { errors } = convertFailing(objectSchema({ a: {} }, { required: ['a', 'a'] }))
-    expect(errors).toEqual([
-      expect.objectContaining({ code: 'duplicate-key', path: '/required/1' }),
-    ])
-  })
-
-  it('non-string entries and non-array values are wrong-type errors', () => {
-    const { errors } = convertFailing(objectSchema({ a: {} }, { required: ['a', 5] }))
-    expect(errors[0]).toMatchObject({ code: 'wrong-type', path: '/required/1' })
-    const notArray = convertFailing(objectSchema({ a: {} }, { required: 'a' }))
-    expect(notArray.errors[0]).toMatchObject({ code: 'wrong-type', path: '/required' })
-  })
-
-  it('non-empty required without properties errors for every name — never silently dropped', () => {
-    // Round-2 review pin: `required` used to be walked only when a readable
-    // `properties` existed, so this shape converted (wrongly) to a
-    // validates-nothing `columns: []` contract.
-    const { errors } = convertFailing({ title: 't', type: 'object', required: ['ghost'] })
-    expect(errors).toEqual([
-      expect.objectContaining({
-        code: 'unknown-key',
-        path: '/required/0',
-        message: expect.stringContaining('"ghost"'),
-      }),
-    ])
+  it.each(REQUIRED_ROWS)('$name', (row) => {
+    assertConversionRow(row)
   })
 
   it('required without properties behaves exactly like properties: {} (no unrelated-key dependence)', () => {
@@ -566,64 +718,61 @@ describe('required mapping', () => {
       ['wrong-type', '/required/3'],
     ])
   })
-
-  it('empty required without properties converts with columns: [] (nothing to lose)', () => {
-    // An empty `required` carries no constraint, so there is nothing to
-    // drop: it converts, exactly like the no-required empty schema.
-    const { contract } = convertOk({ title: 't', type: 'object', required: [] })
-    expect(contract).toEqual({
-      format: 'v1',
-      metadata: { name: 't', version: 1 },
-      columns: [],
-    })
-    expect(serializeContract(contract)).toBe('format: v1\nname: t\nversion: 1\n')
-  })
-
-  it('required is walked even when properties is malformed (all independent errors collected)', () => {
-    const { errors } = convertFailing({
-      title: 't',
-      type: 'object',
-      properties: 5,
-      required: ['ghost'],
-    })
-    expect(errors.map((error) => [error.code, error.path])).toEqual([
-      ['wrong-type', '/properties'],
-      ['unknown-key', '/required/0'],
-    ])
-  })
 })
 
-describe('metadata mapping', () => {
-  it('title is required — absent, empty and non-string are typed errors', () => {
-    const missing = convertFailing({ type: 'object', properties: {} })
-    expect(missing.errors).toEqual([
-      expect.objectContaining({ code: 'missing-key', path: '/title' }),
-    ])
-    const empty = convertFailing({ title: '', type: 'object', properties: {} })
-    expect(empty.errors).toEqual([
-      expect.objectContaining({ code: 'out-of-range', path: '/title' }),
-    ])
-    const nonString = convertFailing({ title: 5, type: 'object', properties: {} })
-    expect(nonString.errors).toEqual([
-      expect.objectContaining({ code: 'wrong-type', path: '/title' }),
-    ])
-  })
-
-  it('$schema is accepted and ignored when a string; non-strings are reported', () => {
-    const ok = convertOk({
+const METADATA_ROWS: readonly ConversionRow[] = [
+  // title is required — absent, empty and non-string are typed errors
+  {
+    name: 'title missing: missing-key',
+    schema: { type: 'object', properties: {} },
+    expectedErrors: [{ code: 'missing-key', path: '/title' }],
+  },
+  {
+    name: 'title empty: out-of-range',
+    schema: { title: '', type: 'object', properties: {} },
+    expectedErrors: [{ code: 'out-of-range', path: '/title' }],
+  },
+  {
+    name: 'title non-string: wrong-type',
+    schema: { title: 5, type: 'object', properties: {} },
+    expectedErrors: [{ code: 'wrong-type', path: '/title' }],
+  },
+  // $schema is accepted and ignored when a string; non-strings are reported
+  {
+    name: '$schema string accepted and ignored',
+    schema: {
       $schema: 'https://json-schema.org/draft/2020-12/schema',
       title: 't',
       type: 'object',
       properties: {},
-    })
-    expect(ok.contract.metadata.name).toBe('t')
-    expect(serializeContract(ok.contract)).not.toContain('json-schema.org')
-    const bad = convertFailing({ $schema: 42, title: 't', type: 'object', properties: {} })
-    expect(bad.errors).toEqual([expect.objectContaining({ code: 'wrong-type', path: '/$schema' })])
-  })
+    },
+    expectedContract: {
+      format: 'v1',
+      metadata: { name: 't', version: 1 },
+      columns: [],
+    },
+    canonicalNotContains: 'json-schema.org',
+  },
+  {
+    name: '$schema non-string: wrong-type',
+    schema: { $schema: 42, title: 't', type: 'object', properties: {} },
+    expectedErrors: [{ code: 'wrong-type', path: '/$schema' }],
+  },
+  // version is always 1 (JSON Schema has no contract-revision concept in the subset)
+  {
+    name: 'version is always 1',
+    schema: objectSchema({}),
+    expectedContract: {
+      format: 'v1',
+      metadata: { name: 't', version: 1 },
+      columns: [],
+    },
+  },
+]
 
-  it('version is always 1 (JSON Schema has no contract-revision concept in the subset)', () => {
-    expect(convertOk(objectSchema({})).contract.metadata.version).toBe(1)
+describe('metadata mapping', () => {
+  it.each(METADATA_ROWS)('$name', (row) => {
+    assertConversionRow(row)
   })
 })
 
@@ -647,35 +796,73 @@ describe('paths are RFC 6901 JSON Pointers with escaping', () => {
 // Hostile totality probes
 // ---------------------------------------------------------------------------
 
-describe('totality: hostile inputs produce typed errors, never throws', () => {
-  it('non-object inputs yield exactly one wrong-type error', () => {
-    for (const input of [null, undefined, 42, 'schema', true, [], ['a'], () => 1]) {
-      const { errors } = convertFailing(input)
-      expect(errors, String(input)).toHaveLength(1)
-      expect(errors[0]?.code, String(input)).toBe('wrong-type')
-      expect(errors[0]?.path, String(input)).toBe('')
-    }
+/** An object with an own enumerable `toString` key shadowing the inherited method. */
+const HOSTILE_TO_STRING_KEY_SCHEMA = (() => {
+  const hostile: Record<string, unknown> = { title: 't', type: 'object', properties: {} }
+  Object.defineProperty(hostile, 'toString', {
+    enumerable: true,
+    value: { not: 'a function' },
   })
+  return hostile
+})()
 
-  it('prototype-spelling keys are honest unsupported-key reports, never inherited lookups', () => {
-    // JSON.parse creates an *own* "__proto__" property — reported like any
-    // other key outside the subset.
-    const withProto = convertFailing(
-      JSON.parse('{"title":"t","type":"object","properties":{},"__proto__":{"polluted":1}}'),
-    )
-    expect(withProto.errors).toEqual([
-      expect.objectContaining({ code: 'unsupported-key', path: '/__proto__' }),
-    ])
-    // An own "toString" key (shadows the inherited method) likewise.
-    const hostile: Record<string, unknown> = { title: 't', type: 'object', properties: {} }
-    Object.defineProperty(hostile, 'toString', {
-      enumerable: true,
-      value: { not: 'a function' },
-    })
-    const withToString = convertFailing(hostile)
-    expect(withToString.errors).toEqual([
-      expect.objectContaining({ code: 'unsupported-key', path: '/toString' }),
-    ])
+const HOSTILE_SIMPLE_ROWS: readonly ConversionRow[] = [
+  // non-object inputs yield exactly one wrong-type error
+  { label: 'null', input: null },
+  { label: 'undefined', input: undefined },
+  { label: '42', input: 42 },
+  { label: 'string schema', input: 'schema' },
+  { label: 'true', input: true },
+  { label: 'empty array', input: [] },
+  { label: 'one-element array', input: ['a'] },
+  { label: 'function', input: () => 1 },
+].map(({ label, input }) => ({
+  name: `non-object input: ${label}`,
+  schema: input,
+  expectedErrors: [{ code: 'wrong-type', path: '' }],
+}))
+
+const HOSTILE_SIMPLE_ROWS_ALL: readonly ConversionRow[] = [
+  ...HOSTILE_SIMPLE_ROWS,
+  // prototype-spelling keys are honest unsupported-key reports, never inherited lookups
+  {
+    name: 'own __proto__ root key reported at /__proto__',
+    schema: JSON.parse('{"title":"t","type":"object","properties":{},"__proto__":{"polluted":1}}'),
+    expectedErrors: [{ code: 'unsupported-key', path: '/__proto__' }],
+  },
+  {
+    name: 'own toString root key reported at /toString',
+    schema: HOSTILE_TO_STRING_KEY_SCHEMA,
+    expectedErrors: [{ code: 'unsupported-key', path: '/toString' }],
+  },
+  // boolean schemas are reported (wrong-type), not treated as constraints
+  {
+    name: 'boolean property schema reported wrong-type',
+    schema: JSON.parse('{"title":"t","type":"object","properties":{"a":true}}'),
+    expectedErrors: [{ code: 'wrong-type', path: '/properties/a' }],
+  },
+  // a ["__proto__"] type array hits no prototype member — plain unsupported-type
+  {
+    name: 'type array ["__proto__"] has no prototype member',
+    schema: objectSchema({ a: { type: ['__proto__'] } }),
+    expectedErrors: [
+      {
+        code: 'unsupported-type',
+        path: '/properties/a/type',
+        messageContains: ['"__proto__"'],
+      },
+    ],
+  },
+  {
+    name: 'type array ["constructor"] has no prototype member',
+    schema: objectSchema({ a: { type: ['constructor'] } }),
+    expectedErrors: [{ code: 'unsupported-type' }],
+  },
+]
+
+describe('totality: hostile inputs produce typed errors, never throws', () => {
+  it.each(HOSTILE_SIMPLE_ROWS_ALL)('$name', (row) => {
+    assertConversionRow(row)
   })
 
   it('hostile property NAMES become plain column names and round-trip', () => {
@@ -745,7 +932,8 @@ describe('totality: hostile inputs produce typed errors, never throws', () => {
     ])
   })
 
-  it('a proxy that refuses key enumeration degrades to a typed error', () => {
+  it('hostile proxies refusing key enumeration and circular structures degrade to typed errors', () => {
+    // a proxy that refuses key enumeration degrades to a typed error
     const hostileProxy = new Proxy(
       {},
       {
@@ -761,9 +949,7 @@ describe('totality: hostile inputs produce typed errors, never throws', () => {
     expect(propertiesResult.errors).toEqual([
       expect.objectContaining({ code: 'wrong-type', path: '/properties' }),
     ])
-  })
-
-  it('circular structures are safe (the walk never recurses into unsupported values)', () => {
+    // circular structures are safe (the walk never recurses into unsupported values)
     const property: Record<string, unknown> = { properties: null }
     property.properties = property // self-referencing value under an unsupported key
     const result = jsonSchemaToContract(objectSchema({ a: property }))
@@ -773,7 +959,8 @@ describe('totality: hostile inputs produce typed errors, never throws', () => {
     }
   })
 
-  it('a proxy over an array that throws on any read degrades to typed errors', () => {
+  it('array proxies and throwing index getters degrade to typed errors', () => {
+    // a proxy over an array that throws on any read degrades to typed errors
     const hostileArrayProxy = new Proxy([] as unknown[], {
       get() {
         throw new Error('no reads')
@@ -787,35 +974,8 @@ describe('totality: hostile inputs produce typed errors, never throws', () => {
     expect(requiredResult.errors).toEqual([
       expect.objectContaining({ code: 'wrong-type', path: '/required' }),
     ])
-  })
 
-  it('boolean schemas are reported (wrong-type), not treated as constraints', () => {
-    const { errors } = convertFailing(
-      JSON.parse('{"title":"t","type":"object","properties":{"a":true}}'),
-    )
-    expect(errors).toEqual([expect.objectContaining({ code: 'wrong-type', path: '/properties/a' })])
-  })
-})
-
-describe('adversarial hardening: prototype lookups, throwing index getters, ±0', () => {
-  it('a ["__proto__"] type array hits no prototype member — plain unsupported-type', () => {
-    const { errors } = convertFailing(objectSchema({ a: { type: ['__proto__'] } }))
-    expect(errors).toEqual([
-      expect.objectContaining({
-        code: 'unsupported-type',
-        path: '/properties/a/type',
-        message: expect.stringContaining('"__proto__"'),
-      }),
-    ])
-    // The same for the constructor spelling (would also be inherited by a
-    // plain-record index).
-    const { errors: constructorErrors } = convertFailing(
-      objectSchema({ a: { type: ['constructor'] } }),
-    )
-    expect(constructorErrors[0]?.code).toBe('unsupported-type')
-  })
-
-  it('throwing index getters on arrays degrade to typed errors', () => {
+    // throwing index getters on arrays degrade to typed errors
     const arrayWithThrowingGetter = (): unknown[] => {
       const array: unknown[] = []
       Object.defineProperty(array, 0, {
@@ -851,8 +1011,10 @@ describe('adversarial hardening: prototype lookups, throwing index getters, ±0'
         throw new Error('boom')
       },
     })
-    const requiredResult = convertFailing(objectSchema({ a: {} }, { required: requiredArray }))
-    expect(requiredResult.errors).toEqual([
+    const requiredElementResult = convertFailing(
+      objectSchema({ a: {} }, { required: requiredArray }),
+    )
+    expect(requiredElementResult.errors).toEqual([
       expect.objectContaining({ code: 'wrong-type', path: '/required/0' }),
     ])
     // root type array
@@ -865,7 +1027,9 @@ describe('adversarial hardening: prototype lookups, throwing index getters, ±0'
       expect.objectContaining({ code: 'unsupported-type', path: '/type' }),
     ])
   })
+})
 
+describe('adversarial hardening: prototype lookups, throwing index getters, ±0', () => {
   it('-0 normalizes to 0 (the m5-0 ±0-is-one-value rule; keeps the round trip exact)', () => {
     const { contract } = convertOk(objectSchema({ a: { enum: [-0], minimum: -0 } }))
     expect(contract.columns[0]?.allowedValues).toEqual([0])

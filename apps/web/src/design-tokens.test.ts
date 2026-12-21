@@ -172,21 +172,21 @@ describe('uxv-2 design tokens: the scale is declared once and scheme-independent
     'radius-lg': 8,
   } as const
 
-  for (const [token, expected] of Object.entries(SCALE)) {
-    it(`--${token} is declared once at ${String(expected)}px and does not vary by scheme`, () => {
-      const light = tokenValues(LIGHT_SOURCE, token)
-      expect(light, `--${token} must be declared exactly once (light/neutral layer)`).toHaveLength(
-        1,
-      )
-      expect(px(light[0] as string), `--${token}`).toBe(expected)
-      // Spacing/size tokens are scheme-INDEPENDENT: a value in the dark block
-      // would mean the scale silently forks per scheme.
-      expect(
-        tokenValues(DARK_SOURCE, token),
-        `--${token} must not appear in the dark block`,
-      ).toEqual([])
-    })
-  }
+  const SCALE_ROWS = Object.entries(SCALE).map(([token, expected]) => ({
+    token,
+    expected,
+    name: `--${token} is declared once at ${String(expected)}px and does not vary by scheme`,
+  }))
+  it.each(SCALE_ROWS)('$name', ({ token, expected }) => {
+    const light = tokenValues(LIGHT_SOURCE, token)
+    expect(light, `--${token} must be declared exactly once (light/neutral layer)`).toHaveLength(1)
+    expect(px(light[0] as string), `--${token}`).toBe(expected)
+    // Spacing/size tokens are scheme-INDEPENDENT: a value in the dark block
+    // would mean the scale silently forks per scheme.
+    expect(tokenValues(DARK_SOURCE, token), `--${token} must not appear in the dark block`).toEqual(
+      [],
+    )
+  })
 
   it('declares the UI / body / metadata / page-title type aliases in the agreed ranges', () => {
     const sizes = {
@@ -224,6 +224,9 @@ describe('uxv-2 design tokens: the scale is declared once and scheme-independent
     expect(TOKEN_BLOCK, 'the token layer must add no external font/image').not.toMatch(
       /@import|url\(|@font-face/,
     )
+    expect(TOKEN_BLOCK, 'the token layer must add no motion').not.toMatch(
+      /transition|animation|@keyframes/,
+    )
   })
 })
 
@@ -256,19 +259,23 @@ describe('uxv-2 adoption: the named controls read the aliases', () => {
     ['.export-staged-count', 'margin', '0 0 var(--space-2)'],
   ]
 
-  for (const [selector, property, value] of ADOPTIONS) {
-    it(`${selector} adopts ${property}: ${value}`, () => {
-      const bodies = bodiesFor(selector)
-      expect(bodies.length, `${selector} must have a rule`).toBeGreaterThan(0)
-      const declared = bodies
-        .filter((body) => declaration(body, property) !== null)
-        .map((body) => declaration(body, property))
-      expect(
-        declared,
-        `${selector} must declare ${property} through the aliases, not literals`,
-      ).toContain(value)
-    })
-  }
+  const ADOPTION_ROWS = ADOPTIONS.map(([selector, property, value]) => ({
+    selector,
+    property,
+    value,
+    name: `${selector} adopts ${property}: ${value}`,
+  }))
+  it.each(ADOPTION_ROWS)('$name', ({ selector, property, value }) => {
+    const bodies = bodiesFor(selector)
+    expect(bodies.length, `${selector} must have a rule`).toBeGreaterThan(0)
+    const declared = bodies
+      .filter((body) => declaration(body, property) !== null)
+      .map((body) => declaration(body, property))
+    expect(
+      declared,
+      `${selector} must declare ${property} through the aliases, not literals`,
+    ).toContain(value)
+  })
 
   it('every adopted control gets the shared 36px control height and UI type', () => {
     for (const selector of ALL_ADOPTED_CONTROLS) {
@@ -309,7 +316,7 @@ describe('uxv-2 semantics: one accent, neutral secondaries, visible focus', () =
     }
   })
 
-  it('keeps the secondaries on the neutral surface/text tokens', () => {
+  it('keeps the secondaries on the neutral surface/text tokens and never biases consent with the accent', () => {
     for (const selector of SECONDARY_CONTROLS) {
       const neutral = bodiesFor(selector).find(
         (body) =>
@@ -318,9 +325,7 @@ describe('uxv-2 semantics: one accent, neutral secondaries, visible focus', () =
       )
       expect(neutral, `${selector} must take the neutral secondary treatment`).toBeDefined()
     }
-  })
 
-  it('does not bias the telemetry consent choice with the accent', () => {
     // Both consent affordances share one neutral class: neither answer is
     // visually promoted (ADR 0037 — the opt-out is a real choice, not a
     // de-emphasised one).
@@ -364,18 +369,18 @@ describe('2026-11-27 usability pass: one focus treatment across the panels', () 
    * shared-token, focus-only and scoped, and keep it from becoming the global
    * control restyle uxv-2 rules out.
    */
-  it('scopes the shared ring by container so panel and dialog controls inherit it', () => {
+  it('scopes the shared ring by container and keeps it a focus-only rule, never a global control selector', () => {
     const ringRules = RULES.filter(
       (rule) => declaration(rule.body, 'outline') === '2px solid var(--color-focus)',
     )
     // The container-scoped rule is the one whose selectors are all descendant
     // (`<container> <control>:focus-visible`), never a single renamed class.
-    const scoped = ringRules.find((rule) =>
+    const scopedRing = ringRules.find((rule) =>
       rule.selectors.every(
         (selector) => selector.endsWith(':focus-visible') && selector.includes(' '),
       ),
     )
-    expect(scoped, 'a container-scoped focus rule must exist').toBeDefined()
+    expect(scopedRing, 'a container-scoped focus rule must exist').toBeDefined()
     for (const container of [
       '.workbench-section',
       '.workbench-nav',
@@ -383,14 +388,12 @@ describe('2026-11-27 usability pass: one focus treatment across the panels', () 
       '.error-boundary-actions',
     ]) {
       expect(
-        scoped?.selectors.some((selector) => selector.startsWith(`${container} `)),
+        scopedRing?.selectors.some((selector) => selector.startsWith(`${container} `)),
         `${container} must inherit the shared ring`,
       ).toBe(true)
     }
-    expect(declaration(scoped?.body ?? '', 'outline-offset')).toBe('2px')
-  })
+    expect(declaration(scopedRing?.body ?? '', 'outline-offset')).toBe('2px')
 
-  it('stays a focus-only rule, never a global control selector', () => {
     const bare = /^(button|input|select|textarea|label|fieldset|a|p|span|div)$/i
     const scoped = RULES.find((rule) =>
       rule.selectors.every(
@@ -445,20 +448,6 @@ describe('uxv-2 scope: no global control selector, no grid/schema/filter/SQL res
           (ALL_ADOPTED_CONTROLS as readonly string[]).includes(base) ||
           base.startsWith('.export-format-option ')
         expect(named, `"${selector}" is outside the uxv-2 adoption list`).toBe(true)
-      }
-    }
-  })
-
-  it('leaves the grid, schema, filter and SQL surfaces without any adopted control class', () => {
-    const forbiddenPrefixes = ['.grid-', '.schema-', '.filter-', '.sql-']
-    for (const rule of parseRules(ADOPTED_BLOCK)) {
-      for (const selector of rule.selectors) {
-        for (const prefix of forbiddenPrefixes) {
-          expect(
-            selector.startsWith(prefix),
-            `the adopted block must not restyle ${prefix}* (got "${selector}")`,
-          ).toBe(false)
-        }
       }
     }
   })

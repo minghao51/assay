@@ -14,13 +14,7 @@ import {
   repairOpFingerprint,
   repairPlanOp,
 } from './plan'
-import type { RepairPlan } from './plan'
-import {
-  REPAIR_MAPPING_SEPARATOR,
-  REPAIR_REFUSAL_COLUMN_MISSING,
-  REPAIR_REFUSAL_DUPLICATE_KEY,
-  REPAIR_REFUSAL_MAPPING_LINE,
-} from './copy'
+import type { RepairPlan, RepairPlanDraft } from './plan'
 
 /**
  * EW-04I plan capture. The literals below are asserted independently of
@@ -36,20 +30,41 @@ const PLAN: RepairPlan = {
 }
 
 describe('parseMappingLine — the one-pair-per-line grammar', () => {
-  it(`splits at the first "${REPAIR_MAPPING_SEPARATOR}" and never trims either side`, () => {
-    expect(parseMappingLine('SG => Singapore')).toEqual(['SG', 'Singapore'])
-    // Spaces are part of the value: the plan captures exact whole values.
-    expect(parseMappingLine(' SG  =>  Singapore ')).toEqual([' SG ', ' Singapore '])
-    // Only the FIRST separator splits, so a replacement may contain one.
-    expect(parseMappingLine('a => b => c')).toEqual(['a', 'b => c'])
-  })
+  const rows: readonly {
+    readonly name: string
+    readonly line: string
+    readonly expected: readonly [string, string] | null
+  }[] = [
+    {
+      name: 'splits at the first " => " and never trims either side',
+      line: 'SG => Singapore',
+      expected: ['SG', 'Singapore'],
+    },
+    {
+      // Spaces are part of the value: the plan captures exact whole values.
+      name: 'keeps surrounding spaces as part of the value',
+      line: ' SG  =>  Singapore ',
+      expected: [' SG ', ' Singapore '],
+    },
+    {
+      // Only the FIRST separator splits, so a replacement may contain one.
+      name: 'splits only at the first separator so a replacement may contain one',
+      line: 'a => b => c',
+      expected: ['a', 'b => c'],
+    },
+    { name: 'expresses the empty string on the left side', line: ' => x', expected: ['', 'x'] },
+    { name: 'expresses the empty string on the right side', line: 'x => ', expected: ['x', ''] },
+    { name: 'refuses a line without the separator', line: 'SG', expected: null },
+    { name: 'refuses an arrow without spaces', line: 'SG -> Singapore', expected: null },
+    {
+      name: 'refuses the separator without surrounding spaces',
+      line: 'SG=>Singapore',
+      expected: null,
+    },
+  ]
 
-  it('expresses the empty string on either side, and refuses a line without the separator', () => {
-    expect(parseMappingLine(' => x')).toEqual(['', 'x'])
-    expect(parseMappingLine('x => ')).toEqual(['x', ''])
-    expect(parseMappingLine('SG')).toBeNull()
-    expect(parseMappingLine('SG -> Singapore')).toBeNull()
-    expect(parseMappingLine('SG=>Singapore')).toBeNull()
+  it.each(rows)('$name', (row) => {
+    expect(parseMappingLine(row.line), row.name).toEqual(row.expected)
   })
 })
 
@@ -103,39 +118,42 @@ describe('parseRepairPlan — the draft becomes the op payload', () => {
     expect(parsed.plan.trim).toBe(' \u00a0')
   })
 
-  it('refuses a missing column, a malformed line and a repeated left-hand value', () => {
-    const noColumn = parseRepairPlan({ ...EMPTY_REPAIR_DRAFT, mappingText: 'SG => Singapore' })
-    expect(noColumn.ok).toBe(false)
-    if (noColumn.ok) return
-    expect(noColumn.refusal.code).toBe('column-missing')
-    expect(noColumn.refusal.message).toBe('Choose the column to repair.')
-    expect(noColumn.refusal.message).toBe(REPAIR_REFUSAL_COLUMN_MISSING)
+  const refusalRows: readonly {
+    readonly name: string
+    readonly draft: RepairPlanDraft
+    readonly code: 'column-missing' | 'mapping-line' | 'mapping-duplicate-key'
+    readonly message: string
+  }[] = [
+    {
+      name: 'refuses a missing column',
+      draft: { ...EMPTY_REPAIR_DRAFT, mappingText: 'SG => Singapore' },
+      code: 'column-missing',
+      message: 'Choose the column to repair.',
+    },
+    {
+      name: 'refuses a malformed line',
+      draft: { ...EMPTY_REPAIR_DRAFT, column: 'country', mappingText: 'SG => Singapore\nnonsense' },
+      code: 'mapping-line',
+      message: 'Each line must read value => replacement. A line without => is refused.',
+    },
+    {
+      name: 'refuses a repeated left-hand value',
+      draft: {
+        ...EMPTY_REPAIR_DRAFT,
+        column: 'country',
+        mappingText: 'SG => Singapore\nSG => Singapura',
+      },
+      code: 'mapping-duplicate-key',
+      message: 'Two lines use the same left-hand value. Each value may appear in the mapping once.',
+    },
+  ]
 
-    const badLine = parseRepairPlan({
-      ...EMPTY_REPAIR_DRAFT,
-      column: 'country',
-      mappingText: 'SG => Singapore\nnonsense',
-    })
-    expect(badLine.ok).toBe(false)
-    if (badLine.ok) return
-    expect(badLine.refusal.code).toBe('mapping-line')
-    expect(badLine.refusal.message).toBe(
-      'Each line must read value => replacement. A line without => is refused.',
-    )
-    expect(badLine.refusal.message).toBe(REPAIR_REFUSAL_MAPPING_LINE)
-
-    const duplicate = parseRepairPlan({
-      ...EMPTY_REPAIR_DRAFT,
-      column: 'country',
-      mappingText: 'SG => Singapore\nSG => Singapura',
-    })
-    expect(duplicate.ok).toBe(false)
-    if (duplicate.ok) return
-    expect(duplicate.refusal.code).toBe('mapping-duplicate-key')
-    expect(duplicate.refusal.message).toBe(
-      'Two lines use the same left-hand value. Each value may appear in the mapping once.',
-    )
-    expect(duplicate.refusal.message).toBe(REPAIR_REFUSAL_DUPLICATE_KEY)
+  it.each(refusalRows)('$name', (row) => {
+    const parsed = parseRepairPlan(row.draft)
+    expect(parsed.ok, row.name).toBe(false)
+    if (parsed.ok) return
+    expect(parsed.refusal.code, row.name).toBe(row.code)
+    expect(parsed.refusal.message, row.name).toBe(row.message)
   })
 
   it('does not refuse an empty pair list — that is the domain identity rule', () => {

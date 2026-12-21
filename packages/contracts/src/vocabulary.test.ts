@@ -16,19 +16,16 @@ import {
  * rely on them.
  */
 describe('CONTRACT_TYPE_VOCABULARY', () => {
-  it('is non-empty, unique, and sorted ascending (canonical-list discipline)', () => {
+  it('list invariants: non-empty, unique, sorted ascending, bare uppercase ASCII, covering the v1 scalar spaces', () => {
+    // non-empty, unique, sorted ascending (canonical-list discipline)
     expect(CONTRACT_TYPE_VOCABULARY.length).toBeGreaterThan(0)
     expect([...CONTRACT_TYPE_VOCABULARY]).toEqual([...new Set(CONTRACT_TYPE_VOCABULARY)])
     expect([...CONTRACT_TYPE_VOCABULARY]).toEqual([...CONTRACT_TYPE_VOCABULARY].sort())
-  })
-
-  it('every entry is a bare uppercase ASCII identifier (canonical spelling, no parameters)', () => {
+    // every entry is a bare uppercase ASCII identifier (canonical spelling, no parameters)
     for (const spelling of CONTRACT_TYPE_VOCABULARY) {
       expect(spelling).toMatch(/^[A-Z0-9]+$/)
     }
-  })
-
-  it('covers the scalar spaces a v1 contract realistically constrains', () => {
+    // covers the scalar spaces a v1 contract realistically constrains
     for (const expected of [
       'BOOLEAN',
       'INTEGER',
@@ -67,19 +64,17 @@ describe('isKnownContractType', () => {
 })
 
 describe('CONTRACT_TYPE_ALIASES', () => {
-  it('maps every alias to a vocabulary member (hints never suggest an unknown type)', () => {
+  it('maps every alias to a vocabulary member and invents no hint for unknown non-alias spellings', () => {
     const vocabulary = new Set<string>(CONTRACT_TYPE_VOCABULARY)
     for (const [alias, canonical] of Object.entries(CONTRACT_TYPE_ALIASES)) {
       expect(vocabulary.has(canonical)).toBe(true)
       expect(isKnownContractType(alias)).toBe(false) // aliases are hints, never accepted spellings
       expect(contractTypeHint(alias)).toBe(canonical)
     }
-  })
-
-  it('returns null for unknown non-alias spellings (no invented suggestions)', () => {
-    expect(contractTypeHint('VARCHARX')).toBeNull()
-    expect(contractTypeHint('varchar')).toBeNull()
-    expect(contractTypeHint('')).toBeNull()
+    // unknown non-alias spellings get no invented suggestions
+    for (const spelling of ['VARCHARX', 'varchar', '']) {
+      expect(contractTypeHint(spelling), spelling).toBeNull()
+    }
   })
 
   it('adversarial spellings find no inherited members (own-property lookup only)', () => {

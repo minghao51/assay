@@ -48,134 +48,250 @@ function elementStub(
 }
 
 describe('ug-6 — undo/redo shortcut classification', () => {
-  it('accepts ctrl+z and meta+z as undo', () => {
-    expect(classifyHistoryShortcut(keydown({ key: 'z', ctrlKey: true }))).toBe('undo')
-    expect(classifyHistoryShortcut(keydown({ key: 'z', metaKey: true }))).toBe('undo')
-  })
-
-  it('accepts ctrl+shift+z and meta+shift+z as redo (either letter case)', () => {
-    expect(classifyHistoryShortcut(keydown({ key: 'z', ctrlKey: true, shiftKey: true }))).toBe(
-      'redo',
-    )
-    expect(classifyHistoryShortcut(keydown({ key: 'Z', metaKey: true, shiftKey: true }))).toBe(
-      'redo',
-    )
-  })
-
-  it('accepts ctrl+y and meta+y as redo — the non-macOS convention', () => {
-    expect(classifyHistoryShortcut(keydown({ key: 'y', ctrlKey: true }))).toBe('redo')
-    expect(classifyHistoryShortcut(keydown({ key: 'Y', metaKey: true }))).toBe('redo')
-  })
-
-  it('rejects plain keys, alt combinations and ctrl+shift+y', () => {
-    expect(classifyHistoryShortcut(keydown({ key: 'z' }))).toBeNull()
-    expect(classifyHistoryShortcut(keydown({ key: 'y' }))).toBeNull()
-    expect(classifyHistoryShortcut(keydown({ key: 'z', ctrlKey: true, altKey: true }))).toBeNull()
-    expect(
-      classifyHistoryShortcut(keydown({ key: 'z', metaKey: true, altKey: true, shiftKey: true })),
-    ).toBeNull()
+  const CLASSIFY_ROWS: readonly {
+    readonly name: string
+    readonly event: HistoryShortcutEvent
+    readonly expected: 'undo' | 'redo' | null
+  }[] = [
+    {
+      name: 'ctrl+z → undo',
+      event: keydown({ key: 'z', ctrlKey: true }),
+      expected: 'undo',
+    },
+    {
+      name: 'meta+z → undo',
+      event: keydown({ key: 'z', metaKey: true }),
+      expected: 'undo',
+    },
+    {
+      name: 'ctrl+shift+z → redo',
+      event: keydown({ key: 'z', ctrlKey: true, shiftKey: true }),
+      expected: 'redo',
+    },
+    {
+      name: 'meta+shift+Z (uppercase) → redo',
+      event: keydown({ key: 'Z', metaKey: true, shiftKey: true }),
+      expected: 'redo',
+    },
+    {
+      name: 'ctrl+y → redo (the non-macOS convention)',
+      event: keydown({ key: 'y', ctrlKey: true }),
+      expected: 'redo',
+    },
+    {
+      name: 'meta+Y (uppercase) → redo',
+      event: keydown({ key: 'Y', metaKey: true }),
+      expected: 'redo',
+    },
+    {
+      name: 'plain z → null',
+      event: keydown({ key: 'z' }),
+      expected: null,
+    },
+    {
+      name: 'plain y → null',
+      event: keydown({ key: 'y' }),
+      expected: null,
+    },
+    {
+      name: 'ctrl+alt+z → null',
+      event: keydown({ key: 'z', ctrlKey: true, altKey: true }),
+      expected: null,
+    },
+    {
+      name: 'meta+alt+shift+z → null',
+      event: keydown({ key: 'z', metaKey: true, altKey: true, shiftKey: true }),
+      expected: null,
+    },
     // Ctrl+Shift+Y is NOT the redo gesture (it is browser history/DevTools in
     // common browsers); only the documented combinations are claimed.
-    expect(classifyHistoryShortcut(keydown({ key: 'y', ctrlKey: true, shiftKey: true }))).toBeNull()
-    expect(classifyHistoryShortcut(keydown({ key: 'c', ctrlKey: true }))).toBeNull()
-  })
+    {
+      name: 'ctrl+shift+y → null',
+      event: keydown({ key: 'y', ctrlKey: true, shiftKey: true }),
+      expected: null,
+    },
+    {
+      name: 'ctrl+c → null',
+      event: keydown({ key: 'c', ctrlKey: true }),
+      expected: null,
+    },
+    {
+      name: 'already prevented ctrl+z → null',
+      event: keydown({ key: 'z', ctrlKey: true, defaultPrevented: true }),
+      expected: null,
+    },
+  ]
 
-  it('ignores events another handler already prevented', () => {
-    expect(
-      classifyHistoryShortcut(keydown({ key: 'z', ctrlKey: true, defaultPrevented: true })),
-    ).toBeNull()
+  it.each(CLASSIFY_ROWS)('$name', ({ event, expected }) => {
+    expect(classifyHistoryShortcut(event)).toBe(expected)
   })
+})
 
-  it('returns null for editable targets (native text undo wins)', () => {
-    expect(
-      classifyHistoryShortcut(keydown({ key: 'z', ctrlKey: true, target: elementStub('INPUT') })),
-    ).toBeNull()
-    expect(
-      classifyHistoryShortcut(
-        keydown({ key: 'z', ctrlKey: true, target: elementStub('TEXTAREA') }),
-      ),
-    ).toBeNull()
-    expect(
-      classifyHistoryShortcut(keydown({ key: 'z', metaKey: true, target: elementStub('SELECT') })),
-    ).toBeNull()
+describe('ug-6 — editable and non-editable targets', () => {
+  type TargetRow =
+    | {
+        readonly kind: 'classify'
+        readonly name: string
+        readonly event: HistoryShortcutEvent
+        readonly expected: 'undo' | 'redo' | null
+      }
+    | {
+        readonly kind: 'editable'
+        readonly name: string
+        readonly target: EventTarget | null | undefined
+        readonly expected: boolean
+      }
+
+  const TARGET_ROWS: readonly TargetRow[] = [
+    {
+      kind: 'classify',
+      name: 'INPUT target returns null (native text undo wins)',
+      event: keydown({ key: 'z', ctrlKey: true, target: elementStub('INPUT') }),
+      expected: null,
+    },
+    {
+      kind: 'classify',
+      name: 'TEXTAREA target returns null (native text undo wins)',
+      event: keydown({ key: 'z', ctrlKey: true, target: elementStub('TEXTAREA') }),
+      expected: null,
+    },
+    {
+      kind: 'classify',
+      name: 'SELECT target returns null (native text undo wins)',
+      event: keydown({ key: 'z', metaKey: true, target: elementStub('SELECT') }),
+      expected: null,
+    },
     // A contenteditable host…
-    expect(
-      classifyHistoryShortcut(
-        keydown({
-          key: 'z',
-          ctrlKey: true,
-          target: elementStub('DIV', { isContentEditable: true }),
-        }),
-      ),
-    ).toBeNull()
+    {
+      kind: 'classify',
+      name: 'DIV contenteditable host returns null',
+      event: keydown({
+        key: 'z',
+        ctrlKey: true,
+        target: elementStub('DIV', { isContentEditable: true }),
+      }),
+      expected: null,
+    },
     // …and a nested child of one (no own contenteditable attribute).
-    expect(
-      classifyHistoryShortcut(
-        keydown({
-          key: 'z',
-          ctrlKey: true,
-          shiftKey: true,
-          target: elementStub('SPAN', { inContentEditable: true }),
-        }),
-      ),
-    ).toBeNull()
-  })
-
-  it('handles non-editable targets: cells, body, window and detached nodes', () => {
-    expect(
-      classifyHistoryShortcut(keydown({ key: 'z', ctrlKey: true, target: elementStub('TD') })),
-    ).toBe('undo')
-    expect(classifyHistoryShortcut(keydown({ key: 'z', ctrlKey: true, target: null }))).toBe('undo')
+    {
+      kind: 'classify',
+      name: 'SPAN inside contenteditable host returns null',
+      event: keydown({
+        key: 'z',
+        ctrlKey: true,
+        shiftKey: true,
+        target: elementStub('SPAN', { inContentEditable: true }),
+      }),
+      expected: null,
+    },
+    {
+      kind: 'classify',
+      name: 'TD cell target classifies as undo',
+      event: keydown({ key: 'z', ctrlKey: true, target: elementStub('TD') }),
+      expected: 'undo',
+    },
+    {
+      kind: 'classify',
+      name: 'null target classifies as undo',
+      event: keydown({ key: 'z', ctrlKey: true, target: null }),
+      expected: 'undo',
+    },
     // `window`/`document`/text nodes carry no `closest`, so they are not
     // editable targets (and must not throw).
-    expect(isEditableTarget({} as unknown as EventTarget)).toBe(false)
-    expect(isEditableTarget({ closest: () => null, tagName: 'TD' } as unknown as EventTarget)).toBe(
-      false,
-    )
-  })
+    {
+      kind: 'editable',
+      name: 'empty object target is not editable',
+      target: {} as unknown as EventTarget,
+      expected: false,
+    },
+    {
+      kind: 'editable',
+      name: 'closest-only stub with tagName TD is not editable',
+      target: { closest: () => null, tagName: 'TD' } as unknown as EventTarget,
+      expected: false,
+    },
+    {
+      kind: 'editable',
+      name: 'input tag is editable',
+      target: elementStub('input'),
+      expected: true,
+    },
+    {
+      kind: 'editable',
+      name: 'TEXTAREA tag is editable',
+      target: elementStub('TEXTAREA'),
+      expected: true,
+    },
+    {
+      kind: 'editable',
+      name: 'Select tag is editable',
+      target: elementStub('Select'),
+      expected: true,
+    },
+    {
+      kind: 'editable',
+      name: 'DIV contenteditable host is editable',
+      target: elementStub('DIV', { isContentEditable: true }),
+      expected: true,
+    },
+    {
+      kind: 'editable',
+      name: 'SPAN inside contenteditable host is editable',
+      target: elementStub('SPAN', { inContentEditable: true }),
+      expected: true,
+    },
+    {
+      kind: 'editable',
+      name: 'TD cell is not editable',
+      target: elementStub('TD'),
+      expected: false,
+    },
+    {
+      kind: 'editable',
+      name: 'null target is not editable',
+      target: null,
+      expected: false,
+    },
+    {
+      kind: 'editable',
+      name: 'undefined target is not editable',
+      target: undefined,
+      expected: false,
+    },
+  ]
 
-  it('treats input/textarea/select/contenteditable as editable and a cell as not', () => {
-    for (const tag of ['input', 'TEXTAREA', 'Select']) {
-      expect(isEditableTarget(elementStub(tag))).toBe(true)
+  it.each(TARGET_ROWS)('$name', (row) => {
+    if (row.kind === 'classify') {
+      expect(classifyHistoryShortcut(row.event)).toBe(row.expected)
+    } else {
+      expect(isEditableTarget(row.target)).toBe(row.expected)
     }
-    expect(isEditableTarget(elementStub('DIV', { isContentEditable: true }))).toBe(true)
-    expect(isEditableTarget(elementStub('SPAN', { inContentEditable: true }))).toBe(true)
-    expect(isEditableTarget(elementStub('TD'))).toBe(false)
-    expect(isEditableTarget(null)).toBe(false)
-    expect(isEditableTarget(undefined)).toBe(false)
   })
 })
 
 describe('ug-6 — first-append History cue transition', () => {
-  it('fires only on the first 0 → >0 append', () => {
-    expect(
-      shouldAutoExpandHistory({ previousEntries: 0, nextEntries: 1, alreadyCued: false }),
-    ).toBe(true)
-    expect(
-      shouldAutoExpandHistory({ previousEntries: 0, nextEntries: 4, alreadyCued: false }),
-    ).toBe(true)
+  const CUE_ROWS: readonly {
+    readonly previousEntries: number
+    readonly nextEntries: number
+    readonly alreadyCued: boolean
+    readonly expected: boolean
+  }[] = [
+    { previousEntries: 0, nextEntries: 1, alreadyCued: false, expected: true },
+    { previousEntries: 0, nextEntries: 4, alreadyCued: false, expected: true },
     // Later appends (previous > 0) never re-fire.
-    expect(
-      shouldAutoExpandHistory({ previousEntries: 1, nextEntries: 2, alreadyCued: false }),
-    ).toBe(false)
+    { previousEntries: 1, nextEntries: 2, alreadyCued: false, expected: false },
     // Undo/redo leave the length alone; a dataset open/reset moves it to 0.
-    expect(
-      shouldAutoExpandHistory({ previousEntries: 3, nextEntries: 3, alreadyCued: false }),
-    ).toBe(false)
-    expect(
-      shouldAutoExpandHistory({ previousEntries: 3, nextEntries: 0, alreadyCued: false }),
-    ).toBe(false)
-    expect(
-      shouldAutoExpandHistory({ previousEntries: 0, nextEntries: 0, alreadyCued: false }),
-    ).toBe(false)
-  })
+    { previousEntries: 3, nextEntries: 3, alreadyCued: false, expected: false },
+    { previousEntries: 3, nextEntries: 0, alreadyCued: false, expected: false },
+    { previousEntries: 0, nextEntries: 0, alreadyCued: false, expected: false },
+    { previousEntries: 0, nextEntries: 1, alreadyCued: true, expected: false },
+    { previousEntries: 0, nextEntries: 5, alreadyCued: true, expected: false },
+  ]
 
-  it('never fires again once the cue is spent (the user collapsed History)', () => {
-    expect(shouldAutoExpandHistory({ previousEntries: 0, nextEntries: 1, alreadyCued: true })).toBe(
-      false,
-    )
-    expect(shouldAutoExpandHistory({ previousEntries: 0, nextEntries: 5, alreadyCued: true })).toBe(
-      false,
-    )
-  })
+  it.each(CUE_ROWS)(
+    'cue from $previousEntries → $nextEntries entries (alreadyCued $alreadyCued) is $expected',
+    ({ previousEntries, nextEntries, alreadyCued, expected }) => {
+      expect(shouldAutoExpandHistory({ previousEntries, nextEntries, alreadyCued })).toBe(expected)
+    },
+  )
 })

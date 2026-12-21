@@ -1,90 +1,136 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest'
-import { isTelemetryEnabled, validateEndpoint } from './index.js'
+import { isTelemetryEnabled, validateEndpoint, type EndpointValidation } from './index.js'
+
+interface EndpointCase {
+  readonly name: string
+  readonly endpoint: unknown
+  readonly expected: EndpointValidation
+}
+
+const ENDPOINT_CASES: readonly EndpointCase[] = [
+  {
+    name: 'missing: undefined',
+    endpoint: undefined,
+    expected: { ok: false, reason: 'missing' },
+  },
+  { name: 'missing: null', endpoint: null, expected: { ok: false, reason: 'missing' } },
+  { name: 'missing: empty string', endpoint: '', expected: { ok: false, reason: 'missing' } },
+  { name: 'missing: blank', endpoint: '   ', expected: { ok: false, reason: 'missing' } },
+  { name: 'missing: non-string', endpoint: 42, expected: { ok: false, reason: 'missing' } },
+
+  {
+    name: 'malformed: not a url',
+    endpoint: 'not a url',
+    expected: { ok: false, reason: 'malformed' },
+  },
+  {
+    name: 'malformed: scheme-only prefix',
+    endpoint: '://x',
+    expected: { ok: false, reason: 'malformed' },
+  },
+  {
+    name: 'malformed: https without host',
+    endpoint: 'https://',
+    expected: { ok: false, reason: 'malformed' },
+  },
+
+  {
+    name: 'unsupported-scheme: ftp',
+    endpoint: 'ftp://example.com',
+    expected: { ok: false, reason: 'unsupported-scheme' },
+  },
+  {
+    name: 'unsupported-scheme: file',
+    endpoint: 'file:///etc/passwd',
+    expected: { ok: false, reason: 'unsupported-scheme' },
+  },
+  {
+    name: 'unsupported-scheme: javascript',
+    endpoint: 'javascript:alert(1)',
+    expected: { ok: false, reason: 'unsupported-scheme' },
+  },
+
+  {
+    name: 'https anywhere',
+    endpoint: 'https://collector.example/ingest',
+    expected: { ok: true, href: 'https://collector.example/ingest' },
+  },
+  {
+    name: 'https case-insensitively normalized',
+    endpoint: 'HTTPS://Example.COM',
+    expected: { ok: true, href: 'https://example.com/' },
+  },
+
+  {
+    name: 'http loopback: localhost',
+    endpoint: 'http://localhost:8080',
+    expected: { ok: true, href: 'http://localhost:8080/' },
+  },
+  {
+    name: 'http loopback: 127.0.0.1',
+    endpoint: 'http://127.0.0.1:9000',
+    expected: { ok: true, href: 'http://127.0.0.1:9000/' },
+  },
+  {
+    name: 'http loopback: [::1]',
+    endpoint: 'http://[::1]:9000',
+    expected: { ok: true, href: 'http://[::1]:9000/' },
+  },
+
+  {
+    name: 'cleartext non-loopback: domain',
+    endpoint: 'http://example.com',
+    expected: { ok: false, reason: 'insecure-cleartext' },
+  },
+  {
+    name: 'cleartext non-loopback: 0.0.0.0',
+    endpoint: 'http://0.0.0.0:8080',
+    expected: { ok: false, reason: 'insecure-cleartext' },
+  },
+  {
+    name: 'cleartext non-loopback: sub.localhost',
+    endpoint: 'http://sub.localhost',
+    expected: { ok: false, reason: 'insecure-cleartext' },
+  },
+  {
+    name: 'cleartext non-loopback: 127.0.0.2',
+    endpoint: 'http://127.0.0.2',
+    expected: { ok: false, reason: 'insecure-cleartext' },
+  },
+
+  {
+    name: 'credentials: user and password',
+    endpoint: 'https://user:pass@collector.example',
+    expected: { ok: false, reason: 'credentials' },
+  },
+  {
+    name: 'credentials: user only',
+    endpoint: 'https://user@collector.example',
+    expected: { ok: false, reason: 'credentials' },
+  },
+  {
+    name: 'credentials: token on loopback http',
+    endpoint: 'http://token@localhost:8080',
+    expected: { ok: false, reason: 'credentials' },
+  },
+]
+
+const ENABLED_CASES: readonly (readonly [string, unknown, boolean])[] = [
+  ['https endpoint', 'https://collector.example', true],
+  ['http loopback endpoint', 'http://localhost:8080', true],
+  ['http non-loopback endpoint', 'http://example.com', false],
+  ['undefined endpoint', undefined, false],
+  ['empty endpoint', '', false],
+]
 
 describe('validateEndpoint — inert-by-default endpoint gate (design §8.2)', () => {
-  it('treats unset/blank/non-string endpoints as missing (disabled)', () => {
-    expect(validateEndpoint(undefined)).toEqual({ ok: false, reason: 'missing' })
-    expect(validateEndpoint(null)).toEqual({ ok: false, reason: 'missing' })
-    expect(validateEndpoint('')).toEqual({ ok: false, reason: 'missing' })
-    expect(validateEndpoint('   ')).toEqual({ ok: false, reason: 'missing' })
-    expect(validateEndpoint(42)).toEqual({ ok: false, reason: 'missing' })
+  it.each(ENDPOINT_CASES)('validates $name', ({ endpoint, expected }) => {
+    expect(validateEndpoint(endpoint)).toEqual(expected)
   })
 
-  it('rejects malformed URLs', () => {
-    expect(validateEndpoint('not a url')).toEqual({ ok: false, reason: 'malformed' })
-    expect(validateEndpoint('://x')).toEqual({ ok: false, reason: 'malformed' })
-    expect(validateEndpoint('https://')).toEqual({ ok: false, reason: 'malformed' })
-  })
-
-  it('rejects non-http(s) schemes', () => {
-    expect(validateEndpoint('ftp://example.com')).toEqual({
-      ok: false,
-      reason: 'unsupported-scheme',
-    })
-    expect(validateEndpoint('file:///etc/passwd')).toEqual({
-      ok: false,
-      reason: 'unsupported-scheme',
-    })
-    expect(validateEndpoint('javascript:alert(1)')).toEqual({
-      ok: false,
-      reason: 'unsupported-scheme',
-    })
-  })
-
-  it('permits https anywhere', () => {
-    const result = validateEndpoint('https://collector.example/ingest')
-    expect(result.ok).toBe(true)
-    if (result.ok) expect(result.href).toBe('https://collector.example/ingest')
-    expect(validateEndpoint('HTTPS://Example.COM').ok).toBe(true)
-  })
-
-  it('permits http only for loopback hosts', () => {
-    expect(validateEndpoint('http://localhost:8080').ok).toBe(true)
-    expect(validateEndpoint('http://127.0.0.1:9000').ok).toBe(true)
-    expect(validateEndpoint('http://[::1]:9000').ok).toBe(true)
-  })
-
-  it('rejects cleartext non-loopback hosts', () => {
-    expect(validateEndpoint('http://example.com')).toEqual({
-      ok: false,
-      reason: 'insecure-cleartext',
-    })
-    expect(validateEndpoint('http://0.0.0.0:8080')).toEqual({
-      ok: false,
-      reason: 'insecure-cleartext',
-    })
-    expect(validateEndpoint('http://sub.localhost')).toEqual({
-      ok: false,
-      reason: 'insecure-cleartext',
-    })
-    expect(validateEndpoint('http://127.0.0.2')).toEqual({
-      ok: false,
-      reason: 'insecure-cleartext',
-    })
-  })
-
-  it('rejects credentials embedded in the URL', () => {
-    expect(validateEndpoint('https://user:pass@collector.example')).toEqual({
-      ok: false,
-      reason: 'credentials',
-    })
-    expect(validateEndpoint('https://user@collector.example')).toEqual({
-      ok: false,
-      reason: 'credentials',
-    })
-    expect(validateEndpoint('http://token@localhost:8080')).toEqual({
-      ok: false,
-      reason: 'credentials',
-    })
-  })
-
-  it('isTelemetryEnabled mirrors validation', () => {
-    expect(isTelemetryEnabled('https://collector.example')).toBe(true)
-    expect(isTelemetryEnabled('http://localhost:8080')).toBe(true)
-    expect(isTelemetryEnabled('http://example.com')).toBe(false)
-    expect(isTelemetryEnabled(undefined)).toBe(false)
-    expect(isTelemetryEnabled('')).toBe(false)
+  it.each(ENABLED_CASES)('isTelemetryEnabled mirrors validation: %s', (name, endpoint, enabled) => {
+    expect(isTelemetryEnabled(endpoint), name).toBe(enabled)
   })
 })

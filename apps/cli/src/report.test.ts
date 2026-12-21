@@ -77,53 +77,53 @@ const plan: EngineValidationPlan = {
 }
 
 describe('severity ordering (the documented m5-3 clauses)', () => {
-  it('1 — failing rules sort before passing rules', () => {
-    const failing = row({ failCount: 1, failPercent: 1, failing: true })
-    const passing = row({})
-    expect(compareReportRules(failing, passing)).toBeLessThan(0)
-    expect(compareReportRules(passing, failing)).toBeGreaterThan(0)
-  })
-
-  it('2 — dataset facts sort before row rules within each group', () => {
-    const fact = row({ outcome: 'dataset-fact' })
-    const rowRule = row({ outcome: 'row-samples' })
-    expect(compareReportRules(fact, rowRule)).toBeLessThan(0)
-    expect(compareReportRules(rowRule, fact)).toBeGreaterThan(0)
-    // Within the FAILING group too: a passing fact still sorts by failing
-    // first, but two failing rules put the fact first regardless of percent? —
-    // no: failing is clause 1, fact is clause 2, percent is clause 3. A
-    // failing fact with a LOWER percent still precedes the failing row rule.
-    const failingFact = row({
-      outcome: 'dataset-fact',
-      failCount: 1,
-      failPercent: 1,
-      failing: true,
-    })
-    const failingRow = row({
-      outcome: 'row-samples',
-      failCount: 99,
-      failPercent: 99,
-      failing: true,
-    })
-    expect(compareReportRules(failingFact, failingRow)).toBeLessThan(0)
-  })
-
-  it('3 — higher frozen failPercent first', () => {
-    const high = row({ failCount: 9, failPercent: 50, failing: true })
-    const low = row({ failCount: 2, failPercent: 10, failing: true })
-    expect(compareReportRules(high, low)).toBeLessThan(0)
-    expect(compareReportRules(low, high)).toBeGreaterThan(0)
-  })
-
-  it('4 — ruleId ascending (code-unit order) is the total tiebreak', () => {
-    const a = row({ ruleId: 'columns[1].allowed-values' })
-    const b = row({ ruleId: 'columns[1].required' })
-    expect(compareReportRules(a, b)).toBeLessThan(0)
-    expect(compareReportRules(b, a)).toBeGreaterThan(0)
-    const datasetMax = row({ ruleId: 'dataset.max-rows', outcome: 'dataset-fact' })
-    const datasetMin = row({ ruleId: 'dataset.min-rows', outcome: 'dataset-fact' })
-    expect(compareReportRules(datasetMax, datasetMin)).toBeLessThan(0)
-    expect(compareReportRules(a, a)).toBe(0)
+  it.each([
+    [
+      'clause 1: failing rules sort before passing rules',
+      row({ failCount: 1, failPercent: 1, failing: true }),
+      row({}),
+      -1,
+    ],
+    [
+      'clause 2: dataset facts sort before row rules within the passing group',
+      row({ outcome: 'dataset-fact' }),
+      row({ outcome: 'row-samples' }),
+      -1,
+    ],
+    [
+      'clause 2: a failing fact with a lower percent still precedes a failing row rule',
+      row({ outcome: 'dataset-fact', failCount: 1, failPercent: 1, failing: true }),
+      row({ outcome: 'row-samples', failCount: 99, failPercent: 99, failing: true }),
+      -1,
+    ],
+    [
+      'clause 3: higher frozen failPercent sorts first',
+      row({ failCount: 9, failPercent: 50, failing: true }),
+      row({ failCount: 2, failPercent: 10, failing: true }),
+      -1,
+    ],
+    [
+      'clause 4: ruleId ascending (code-unit order) is the total tiebreak',
+      row({ ruleId: 'columns[1].allowed-values' }),
+      row({ ruleId: 'columns[1].required' }),
+      -1,
+    ],
+    [
+      'clause 4: ruleId ascending tiebreaks dataset facts too',
+      row({ ruleId: 'dataset.max-rows', outcome: 'dataset-fact' }),
+      row({ ruleId: 'dataset.min-rows', outcome: 'dataset-fact' }),
+      -1,
+    ],
+    [
+      'clause 4: a rule compares reflexive-equal to itself',
+      row({ ruleId: 'columns[1].allowed-values' }),
+      row({ ruleId: 'columns[1].allowed-values' }),
+      0,
+    ],
+  ])('%s', (_name, first, second, expectedSign) => {
+    const comparison = compareReportRules(first, second)
+    expect(Math.sign(comparison)).toBe(expectedSign)
+    if (expectedSign !== 0) expect(Math.sign(compareReportRules(second, first))).toBe(-expectedSign)
   })
 })
 
@@ -148,10 +148,21 @@ describe('canonical text renderings', () => {
     expect(exportRowKey('not-a-key')).toBe('unknown')
   })
 
-  it('ruleLabel: the documented label set, unknown degrades to Rule', () => {
-    expect(ruleLabel('allowed-values')).toBe('Allowed values')
-    expect(ruleLabel('max-null-share')).toBe('Maximum NULL share')
-    expect(ruleLabel('mystery')).toBe('Rule')
+  it.each([
+    ['declared-type', 'Declared type'],
+    ['required', 'Required (no NULLs)'],
+    ['unique', 'Unique values'],
+    ['min', 'Minimum bound'],
+    ['max', 'Maximum bound'],
+    ['allowed-values', 'Allowed values'],
+    ['regex', 'Pattern (RE2 full match)'],
+    ['max-null-share', 'Maximum NULL share'],
+    ['min-distinct-share', 'Minimum distinct share'],
+    ['min-rows', 'Minimum row count'],
+    ['max-rows', 'Maximum row count'],
+    ['mystery', 'Rule'],
+  ] as const)('ruleLabel: %s -> %s (unknown degrades to Rule)', (kind, label) => {
+    expect(ruleLabel(kind)).toBe(label)
   })
 })
 
@@ -161,19 +172,21 @@ describe('buildValidationReport', () => {
       valid: false,
       rowCount: 10,
       rules: [
-        // Plan order: min first (failing), max-rows second (passing).
-        {
-          ruleId: 'columns[0].min',
-          outcome: 'row-samples',
-          failCount: 2,
-          failPercent: 20,
-          sampleFailures: [],
-        },
+        // Input order is deliberately unsorted: the passing dataset fact is
+        // first and the failing row rule second, so only the severity
+        // comparator produces the documented failing-first output order.
         {
           ruleId: 'dataset.max-rows',
           outcome: 'dataset-fact',
           failCount: 0,
           failPercent: 0,
+          sampleFailures: [],
+        },
+        {
+          ruleId: 'columns[0].min',
+          outcome: 'row-samples',
+          failCount: 2,
+          failPercent: 20,
           sampleFailures: [],
         },
       ],
@@ -195,7 +208,10 @@ describe('buildValidationReport', () => {
     expect(report.rows[1]).toMatchObject({ column: null, outcome: 'dataset-fact', failing: false })
   })
 
-  it('marks the sample set partial when the count exceeds the returned samples', () => {
+  it.each([
+    ['marks partial when the failure count exceeds the returned samples', 110, false],
+    ['marks complete when the failure count equals the returned samples', 2, true],
+  ] as const)('%s', (_name, failCount, expectedComplete) => {
     const result: EngineValidationResult = {
       valid: false,
       rowCount: 100,
@@ -203,7 +219,7 @@ describe('buildValidationReport', () => {
         {
           ruleId: 'columns[0].min',
           outcome: 'row-samples',
-          failCount: 110,
+          failCount,
           failPercent: 92,
           sampleFailures: [
             { rowKey: 'base:#0', value: -1 },
@@ -213,7 +229,7 @@ describe('buildValidationReport', () => {
       ],
     }
     const report = buildValidationReport(plan, result)
-    expect(report.rows[0]?.samplesComplete).toBe(false)
+    expect(report.rows[0]?.samplesComplete).toBe(expectedComplete)
   })
 
   it('a FAILING dataset-fact is sample-complete with zero samples (facts never carry rows, m5-4)', () => {
@@ -266,8 +282,8 @@ describe('buildValidationReport', () => {
   })
 })
 
-describe('renderer determinism', () => {
-  it('the same report renders byte-identical JSON and human output', () => {
+describe('renderer contracts', () => {
+  it('renders the JSON envelope with the fixed key order and fields', () => {
     const report = buildValidationReport(plan, {
       valid: false,
       rowCount: 10,
@@ -277,24 +293,60 @@ describe('renderer determinism', () => {
           outcome: 'row-samples',
           failCount: 2,
           failPercent: 20,
-          sampleFailures: [],
+          sampleFailures: [{ rowKey: 'base:#0', value: 7 }],
         },
       ],
     })
-    expect(renderJsonReport(report, META)).toBe(renderJsonReport(report, META))
-    expect(renderHumanReport(report, META)).toBe(renderHumanReport(report, META))
-    // Fixed key order (not sorted): report first, baseViewOnly second.
     const json = renderJsonReport(report, META)
-    expect(json.indexOf('"report"')).toBeLessThan(json.indexOf('"baseViewOnly"'))
-    expect(json.indexOf('"baseViewOnly"')).toBeLessThan(json.indexOf('"contract"'))
+    const payload = JSON.parse(json) as Record<string, unknown>
+    // Fixed key order (not sorted): report first, baseViewOnly second.
+    expect(Object.keys(payload)).toEqual([
+      'report',
+      'reportVersion',
+      'baseViewOnly',
+      'contract',
+      'valid',
+      'stale',
+      'datasetRows',
+      'rules',
+    ])
     // The producer build is stamped from the single CLI-version source.
-    expect(json.indexOf('"report"')).toBeLessThan(json.indexOf('"reportVersion"'))
-    expect(json.indexOf('"reportVersion"')).toBeLessThan(json.indexOf('"baseViewOnly"'))
-    expect((JSON.parse(json) as { reportVersion: string }).reportVersion).toBe(readCliVersion())
-    // Trailing newline, no timestamps, no paths anywhere in the payload.
+    expect(payload.report).toBe('assay-validation-report')
+    expect(payload.reportVersion).toBe(readCliVersion())
+    expect(payload.baseViewOnly).toBe(true)
+    const contract = payload.contract as Record<string, unknown>
+    expect(Object.keys(contract)).toEqual(['name', 'version'])
+    expect(payload.valid).toBe(false)
+    expect(payload.stale).toBe(false)
+    expect(payload.datasetRows).toBe(10)
+    const rules = payload.rules as Record<string, unknown>[]
+    expect(Object.keys(rules[0] ?? {})).toEqual([
+      'ruleId',
+      'column',
+      'rule',
+      'label',
+      'failCount',
+      'failPercent',
+      'samplesReturned',
+      'samplesComplete',
+      'sampleRowKeys',
+      'sampleValues',
+    ])
+    expect(rules[0]).toEqual({
+      ruleId: 'columns[0].min',
+      column: 'amount',
+      rule: 'min',
+      label: 'Minimum bound',
+      failCount: 2,
+      failPercent: 20,
+      samplesReturned: 1,
+      samplesComplete: false,
+      sampleRowKeys: ['base:0'],
+      sampleValues: [7],
+    })
+    // Trailing newline, no paths anywhere in the payload.
     expect(json.endsWith('\n')).toBe(true)
     expect(json).not.toContain(META.datasetName)
-    expect(json).toContain('"failPercent": 20')
   })
 
   it('the human renderer states the clamp when the sample list is partial', () => {
@@ -322,7 +374,9 @@ describe('renderer determinism', () => {
     const clamped = renderHumanReport(report, {
       ...META,
       sampleLimitRequested: 500,
-      sampleLimitEffective: 100,
+      // Non-colliding with the hard cap (100): the line must name the
+      // constant, never the effective limit itself.
+      sampleLimitEffective: 80,
     })
     expect(clamped).toContain('… 108 more failures not shown (sample limit 500 clamped to 100)')
     const unclamped = renderHumanReport(report, {

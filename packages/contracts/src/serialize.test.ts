@@ -10,6 +10,10 @@ import { serializeContract } from './serialize'
  * byte-stable surface: fixed key order, only present rules emitted, flow
  * `allowed-values`, no folding, single trailing newline. See `serialize.ts`
  * for the full spec.
+ *
+ * Folded into tables where rows differ only by input shape (the ±0 source/AST
+ * rows, the defensive cast rows, the hostile name-slot rows) plus one
+ * combined equivalent-source block.
  */
 
 const GOLDEN_A_YAML = `format: v1
@@ -38,21 +42,15 @@ dataset:
   max-rows: 1000000
 `
 
-describe('serializeContract — ±0 is one value (AR-V5)', () => {
-  it('serializes a contract authored with -0 byte-identically to the same contract authored with 0', () => {
-    const negZero = `format: v1
-name: c
-version: 1
-columns:
-  - name: id
-    min: -0
-    max: -0
-    allowed-values: [ -0, 1 ]
-    max-null-share: -0
-dataset:
-  min-rows: -0
-`
-    const plain = `format: v1
+/** Parse text that must be a valid contract (for row inputs). */
+function parsedContract(text: string): ContractV1 {
+  const result = parseContract(text)
+  expect(result.ok).toBe(true)
+  if (!result.ok) throw new Error('expected a valid contract')
+  return result.contract
+}
+
+const ZERO_CANONICAL = `format: v1
 name: c
 version: 1
 columns:
@@ -64,40 +62,66 @@ columns:
 dataset:
   min-rows: 0
 `
-    const neg = parseContract(negZero)
-    const pos = parseContract(plain)
-    expect(neg.ok).toBe(true)
-    expect(pos.ok).toBe(true)
-    if (!neg.ok || !pos.ok) return
-    expect(serializeContract(neg.contract)).toBe(serializeContract(pos.contract))
-    expect(serializeContract(neg.contract)).not.toContain('-0')
-    // Round-trip stable.
-    const again = parseContract(serializeContract(neg.contract))
-    expect(again.ok).toBe(true)
-    if (again.ok) expect(serializeContract(again.contract)).toBe(serializeContract(neg.contract))
-  })
 
-  it('normalizes a caller-bug -0 in the AST too (defensive read)', () => {
-    const contract: ContractV1 = {
-      format: 'v1',
-      metadata: { name: 'c', version: 1 },
-      columns: [{ name: 'id', min: -0, max: -0, allowedValues: [-0, 1], maxNullShare: -0 }],
-      dataset: { minRows: -0 },
-    }
-    const text = serializeContract(contract)
+const NEG_ZERO_SOURCE = `format: v1
+name: c
+version: 1
+columns:
+  - name: id
+    min: -0
+    max: -0
+    allowed-values: [ -0, 1 ]
+    max-null-share: -0
+dataset:
+  min-rows: -0
+`
+
+const PLAIN_ZERO_SOURCE = `format: v1
+name: c
+version: 1
+columns:
+  - name: id
+    min: 0
+    max: 0
+    allowed-values: [ 0, 1 ]
+    max-null-share: 0
+dataset:
+  min-rows: 0
+`
+
+describe('serializeContract — ±0 is one value (AR-V5)', () => {
+  it.each([
+    {
+      name: 'parsed from a YAML source authored with -0',
+      contract: () => parsedContract(NEG_ZERO_SOURCE),
+      expected: ZERO_CANONICAL,
+    },
+    {
+      name: 'parsed from the same YAML source authored with 0',
+      contract: () => parsedContract(PLAIN_ZERO_SOURCE),
+      expected: ZERO_CANONICAL,
+    },
+    {
+      name: 'caller-bug -0 in the AST (defensive read)',
+      contract: (): ContractV1 => ({
+        format: 'v1',
+        metadata: { name: 'c', version: 1 },
+        columns: [{ name: 'id', min: -0, max: -0, allowedValues: [-0, 1], maxNullShare: -0 }],
+        dataset: { minRows: -0 },
+      }),
+      expected: ZERO_CANONICAL,
+    },
+  ])('normalizes ±0: $name', ({ contract, expected }) => {
+    const text = serializeContract(contract())
+    expect(text).toBe(expected)
     expect(text).not.toContain('-0')
-    expect(text).toContain('min: 0')
+    // Round-trip stable.
+    const again = parsedContract(text)
+    expect(serializeContract(again)).toBe(text)
   })
 })
 
 describe('serializeContract — canonical byte pins', () => {
-  it('serializes golden A byte-exactly (the same pin parse.test.ts parses)', () => {
-    const result = parseContract(GOLDEN_A_YAML)
-    expect(result.ok).toBe(true)
-    if (!result.ok) return
-    expect(serializeContract(result.contract)).toBe(GOLDEN_A_YAML)
-  })
-
   it('a metadata-only contract serializes to exactly three lines', () => {
     const contract: ContractV1 = {
       format: 'v1',
@@ -184,14 +208,11 @@ describe('serializeContract — canonical stability across equivalent sources', 
       `columns:\n    - name: customer_id\n      type: BIGINT\n      required: true\n      unique: true\n    - name: email\n      required: true\n      regex: "^[^@]+@[^@]+\\\\.[^@]+$"\n      max-null-share: 0\n    - name: country\n      type: VARCHAR\n      allowed-values:\n        - US\n        - GB\n        - DE\n      min-distinct-share: 0.5\n    - name: age\n      type: INTEGER\n      min: 0\n      max: 120\ndataset:\n  min-rows: 1\n  max-rows: 1000000\n`,
   ]
 
-  it('every equivalent source parses to the identical AST', () => {
+  it('every equivalent source parses to the identical AST and serializes to the identical bytes', () => {
     const parsed = sources.map((source) => parseContract(source))
     for (const result of parsed) expect(result.ok).toBe(true)
     expect(parsed[0]).toEqual(parsed[1])
     expect(parsed[0]).toEqual(parsed[2])
-  })
-
-  it('every equivalent source serializes to the identical bytes', () => {
     const texts = sources.map((source) => {
       const result = parseContract(source)
       expect(result.ok).toBe(true)
@@ -200,19 +221,6 @@ describe('serializeContract — canonical stability across equivalent sources', 
     expect(texts[0]).toBe(GOLDEN_A_YAML)
     expect(texts[1]).toBe(GOLDEN_A_YAML)
     expect(texts[2]).toBe(GOLDEN_A_YAML)
-  })
-
-  it('serialization is a fixpoint: parse(serialize(parse(text))) is byte-identical', () => {
-    for (const source of sources) {
-      const once = parseContract(source)
-      expect(once.ok).toBe(true)
-      if (!once.ok) continue
-      const first = serializeContract(once.contract)
-      const again = parseContract(first)
-      expect(again.ok).toBe(true)
-      if (!again.ok) continue
-      expect(serializeContract(again.contract)).toBe(first)
-    }
   })
 })
 
@@ -223,16 +231,31 @@ describe('serializeContract — defensive reads (typed input, total function)', 
    * a cast does: deterministic, plain output that never throws (and is not
    * guaranteed to re-parse as a valid contract).
    */
-  it('never throws and is deterministic for a wildly non-conforming value', () => {
-    const garbage = {
-      format: 'v9',
-      metadata: { name: 42, version: 'x' },
-      columns: 'not-a-list',
-      dataset: { minRows: 'many' },
-    } as unknown as ContractV1
-    const first = serializeContract(garbage)
-    const second = serializeContract(garbage)
+  it.each([
+    {
+      name: 'wildly non-conforming value: deterministic, plain, JSON-renderable output',
+      contract: {
+        format: 'v9',
+        metadata: { name: 42, version: 'x' },
+        columns: 'not-a-list',
+        dataset: { minRows: 'many' },
+      } as unknown as ContractV1,
+      expected: 'format: v1\nname: "42"\nversion: 1\n',
+    },
+    {
+      name: 'a BigInt version (unconstructible via the format) falls back to the default',
+      contract: {
+        format: 'v1',
+        metadata: { name: 'c', version: 9007199254740993n },
+        columns: [],
+      } as unknown as ContractV1,
+      expected: 'format: v1\nname: c\nversion: 1\n',
+    },
+  ])('never throws and is deterministic: $name', ({ contract, expected }) => {
+    const first = serializeContract(contract)
+    const second = serializeContract(contract)
     expect(first).toBe(second)
+    expect(first).toBe(expected)
     expect(() => JSON.parse(JSON.stringify(first))).not.toThrow()
   })
 
@@ -256,15 +279,6 @@ describe('serializeContract — defensive reads (typed input, total function)', 
     )
   })
 
-  it('a BigInt version (unconstructible via the format) falls back to the default', () => {
-    const contract = {
-      format: 'v1',
-      metadata: { name: 'c', version: 9007199254740993n },
-      columns: [],
-    } as unknown as ContractV1
-    expect(serializeContract(contract)).toBe('format: v1\nname: c\nversion: 1\n')
-  })
-
   /**
    * The shapes that falsify the old `String(value)` renderer (S8): each one
    * makes JS's ToPrimitive throw, so the serializer must never route an
@@ -274,53 +288,92 @@ describe('serializeContract — defensive reads (typed input, total function)', 
    */
   const HOSTILE_OBJECT_TEXT = 'an object (no safe string form)'
 
-  it('never throws and renders a safe placeholder for the three hostile name shapes', () => {
-    const nullPrototype: unknown = Object.create(null)
-    const hostileGetter = {
-      get toString() {
-        throw new Error('getter-message-must-not-leak')
-      },
-    }
-    const toPrimitiveBomb = {
-      get [Symbol.toPrimitive]() {
-        throw new Error('to-primitive-message-must-not-leak')
-      },
-    }
-    const noToString = { toString: null }
-
-    for (const value of [nullPrototype, hostileGetter, toPrimitiveBomb, noToString]) {
-      const contract = {
-        format: 'v1',
-        metadata: { name: value, version: 1 },
-        columns: [],
-      } as unknown as ContractV1
-      const first = serializeContract(contract)
-      const second = serializeContract(contract)
-      expect(first).toBe(second)
-      expect(first).toBe(`format: v1\nname: ${HOSTILE_OBJECT_TEXT}\nversion: 1\n`)
-      expect(first).not.toContain('getter-message')
-      expect(first).not.toContain('to-primitive-message')
-    }
-  })
-
-  it('renders a safe placeholder for a hostile column name too (the same asText path)', () => {
-    const hostileGetter = {
-      get toString() {
-        throw new Error('column-getter-message-must-not-leak')
-      },
-    }
-    const contract = {
-      format: 'v1',
-      metadata: { name: 'c', version: 1 },
-      columns: [
-        { name: hostileGetter, type: 'BIGINT' },
-        { name: Object.create(null), required: true },
-      ],
-    } as unknown as ContractV1
-    const text = serializeContract(contract)
-    expect(text).toBe(
-      `format: v1\nname: c\nversion: 1\ncolumns:\n  - name: ${HOSTILE_OBJECT_TEXT}\n    type: BIGINT\n  - name: ${HOSTILE_OBJECT_TEXT}\n    required: true\n`,
-    )
-    expect(text).not.toContain('column-getter-message')
+  it.each([
+    {
+      name: 'metadata name: null-prototype object',
+      build: (): ContractV1 =>
+        ({
+          format: 'v1',
+          metadata: { name: Object.create(null), version: 1 },
+          columns: [],
+        }) as unknown as ContractV1,
+      expected: `format: v1\nname: ${HOSTILE_OBJECT_TEXT}\nversion: 1\n`,
+      notContains: ['getter-message', 'to-primitive-message'],
+    },
+    {
+      name: 'metadata name: throwing toString getter',
+      build: (): ContractV1 =>
+        ({
+          format: 'v1',
+          metadata: {
+            name: {
+              get toString() {
+                throw new Error('getter-message-must-not-leak')
+              },
+            },
+            version: 1,
+          },
+          columns: [],
+        }) as unknown as ContractV1,
+      expected: `format: v1\nname: ${HOSTILE_OBJECT_TEXT}\nversion: 1\n`,
+      notContains: ['getter-message', 'to-primitive-message'],
+    },
+    {
+      name: 'metadata name: throwing Symbol.toPrimitive bomb',
+      build: (): ContractV1 =>
+        ({
+          format: 'v1',
+          metadata: {
+            name: {
+              get [Symbol.toPrimitive]() {
+                throw new Error('to-primitive-message-must-not-leak')
+              },
+            },
+            version: 1,
+          },
+          columns: [],
+        }) as unknown as ContractV1,
+      expected: `format: v1\nname: ${HOSTILE_OBJECT_TEXT}\nversion: 1\n`,
+      notContains: ['getter-message', 'to-primitive-message'],
+    },
+    {
+      name: 'metadata name: object with null toString',
+      build: (): ContractV1 =>
+        ({
+          format: 'v1',
+          metadata: { name: { toString: null }, version: 1 },
+          columns: [],
+        }) as unknown as ContractV1,
+      expected: `format: v1\nname: ${HOSTILE_OBJECT_TEXT}\nversion: 1\n`,
+      notContains: ['getter-message', 'to-primitive-message'],
+    },
+    {
+      name: 'column name slots: hostile getter and null-prototype name',
+      build: (): ContractV1 =>
+        ({
+          format: 'v1',
+          metadata: { name: 'c', version: 1 },
+          columns: [
+            {
+              name: {
+                get toString() {
+                  throw new Error('column-getter-message-must-not-leak')
+                },
+              },
+              type: 'BIGINT',
+            },
+            { name: Object.create(null), required: true },
+          ],
+        }) as unknown as ContractV1,
+      expected: `format: v1\nname: c\nversion: 1\ncolumns:\n  - name: ${HOSTILE_OBJECT_TEXT}\n    type: BIGINT\n  - name: ${HOSTILE_OBJECT_TEXT}\n    required: true\n`,
+      notContains: ['column-getter-message'],
+    },
+  ])('never throws and renders safe placeholders: $name', ({ build, expected, notContains }) => {
+    const contract = build()
+    const first = serializeContract(contract)
+    const second = serializeContract(contract)
+    expect(first).toBe(second)
+    expect(first).toBe(expected)
+    for (const fragment of notContains) expect(first).not.toContain(fragment)
   })
 })

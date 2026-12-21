@@ -28,7 +28,10 @@ import type { ArrowTableLike } from './grid/provider'
  * 2. **Unrelated App-local state** (open the export dialog): nothing any
  *    panel receives changes, so all four counts must hold — this is what
  *    catches an unstable `onClosed` inline closure (an unstable prop would
- *    force the inspector to re-render despite the memo).
+ *    force the inspector to re-render despite the memo). The open is proved
+ *    by the rendered `export-dialog` (the click target `export-open` stays in
+ *    the DOM inside a mounted collapsed body, so querying it would be a
+ *    tautology and could pass without an App re-render).
  *
  * Non-vacuity (mutation-drilled in the task report): dropping any memo
  * wrapper, reverting `useStableColumns` (the schema array is re-projected on
@@ -170,7 +173,9 @@ describe('f-2 memoized panel boundaries', () => {
     await act(async () => {
       fireEvent.click(screen.getByTestId('export-open'))
     })
-    expect(screen.getByTestId('export-open')).toBeTruthy()
+    // Prove the dialog actually opened, so the App re-render (and all four
+    // frozen panel counts) cannot pass vacuously.
+    expect(screen.getByTestId('export-dialog')).toBeTruthy()
 
     // Nothing any panel receives changed; in particular the inspector's
     // `onClosed` must be a stable callback, not a per-render closure.

@@ -39,68 +39,75 @@ function copy(input: ProfileLabelInput) {
 }
 
 describe('profileLabelCopy — pre-run states', () => {
-  it('names the next run: the current dataset view is the default subject', () => {
-    expect(copy({ shown: null, next: 'current', stagedCount: 0 })).toEqual({
-      label: NEXT_CURRENT,
-      note: null,
-    })
-    expect(copy({ shown: null, next: 'opened', stagedCount: 0 })).toEqual({
-      label: 'Statistics will describe the file as opened.',
-      note: null,
-    })
-  })
-
-  it('says staged changes WILL be included when the current view is the subject', () => {
-    expect(copy({ shown: null, next: 'current', stagedCount: 1 })).toEqual({
-      label: NEXT_CURRENT,
-      note: '1 staged change will be included in these statistics.',
-    })
-    expect(copy({ shown: null, next: 'current', stagedCount: 3 }).note).toBe(
-      '3 staged changes will be included in these statistics.',
-    )
-  })
-
-  it('says staged changes are NOT included when the file is the subject', () => {
-    expect(copy({ shown: null, next: 'opened', stagedCount: 2 }).note).toBe(
-      '2 staged changes are not included in these statistics.',
-    )
+  it.each<[string, ProfileLabelInput, { label: string; note: string | null }]>([
+    [
+      'names the next run: the current dataset view is the default subject',
+      { shown: null, next: 'current', stagedCount: 0 },
+      { label: NEXT_CURRENT, note: null },
+    ],
+    [
+      'names the next run: file as opened when the opened view is the subject',
+      { shown: null, next: 'opened', stagedCount: 0 },
+      { label: 'Statistics will describe the file as opened.', note: null },
+    ],
+    [
+      'says staged changes WILL be included when the current view is the subject (singular)',
+      { shown: null, next: 'current', stagedCount: 1 },
+      { label: NEXT_CURRENT, note: '1 staged change will be included in these statistics.' },
+    ],
+    [
+      'says staged changes WILL be included when the current view is the subject (plural)',
+      { shown: null, next: 'current', stagedCount: 3 },
+      { label: NEXT_CURRENT, note: '3 staged changes will be included in these statistics.' },
+    ],
+    [
+      'says staged changes are NOT included when the file is the subject',
+      { shown: null, next: 'opened', stagedCount: 2 },
+      {
+        label: 'Statistics will describe the file as opened.',
+        note: '2 staged changes are not included in these statistics.',
+      },
+    ],
+  ])('%s', (_label, input, expected) => {
+    expect(copy(input)).toEqual(expected)
   })
 })
 
 describe('profileLabelCopy — the label follows the stamp, not live history', () => {
-  it('keeps describing the current view after an edit is staged post-run', () => {
-    // The run had zero staged entries; one is staged afterwards. The label must
-    // still name the view the NUMBERS describe, and the note must disclose the
-    // entry that is not in them.
-    expect(copy({ shown: currentStamp(0), next: 'current', stagedCount: 1 })).toEqual({
-      label: CURRENT,
-      note: '1 staged change is not included in these statistics.',
-    })
-  })
-
-  it('keeps the run count after an undo (the numbers still include it)', () => {
-    expect(copy({ shown: currentStamp(2), next: 'current', stagedCount: 1 })).toEqual({
-      label: CURRENT,
-      note: '2 staged changes were applied when these statistics were computed.',
-    })
-  })
-
-  it('states the run count for a current-view run that included edits', () => {
-    expect(copy({ shown: currentStamp(1), next: 'current', stagedCount: 1 })).toEqual({
-      label: CURRENT,
-      note: '1 staged change was applied when these statistics were computed.',
-    })
-    expect(copy({ shown: currentStamp(0), next: 'current', stagedCount: 0 })).toEqual({
-      label: CURRENT,
-      note: null,
-    })
-  })
-
-  it('file-as-opened numbers say the staged entries are not in them', () => {
-    expect(copy({ shown: openedStamp(1), next: 'opened', stagedCount: 1 })).toEqual({
-      label: OPENED,
-      note: '1 staged change is not included in these statistics.',
-    })
+  it.each<[string, ProfileLabelInput, { label: string; note: string | null }]>([
+    [
+      'keeps describing the current view after an edit is staged post-run',
+      { shown: currentStamp(0), next: 'current', stagedCount: 1 },
+      { label: CURRENT, note: '1 staged change is not included in these statistics.' },
+    ],
+    [
+      'keeps the run count after an undo (the numbers still include it)',
+      { shown: currentStamp(2), next: 'current', stagedCount: 1 },
+      {
+        label: CURRENT,
+        note: '2 staged changes were applied when these statistics were computed.',
+      },
+    ],
+    [
+      'states the run count for a current-view run that included edits',
+      { shown: currentStamp(1), next: 'current', stagedCount: 1 },
+      {
+        label: CURRENT,
+        note: '1 staged change was applied when these statistics were computed.',
+      },
+    ],
+    [
+      'renders no note for a current-view run with no staged entries on either side',
+      { shown: currentStamp(0), next: 'current', stagedCount: 0 },
+      { label: CURRENT, note: null },
+    ],
+    [
+      'file-as-opened numbers say the staged entries are not in them',
+      { shown: openedStamp(1), next: 'opened', stagedCount: 1 },
+      { label: OPENED, note: '1 staged change is not included in these statistics.' },
+    ],
+  ])('%s', (_label, input, expected) => {
+    expect(copy(input)).toEqual(expected)
   })
 })
 

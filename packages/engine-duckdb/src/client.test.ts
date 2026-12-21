@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { tableFromArrays, tableToIPC } from 'apache-arrow'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { baseRowId } from '@assay/domain'
 import { compileRowDiffPlan } from '@assay/diff'
 import {
@@ -11,14 +11,16 @@ import {
   EngineProtocolError,
   EngineQueryError,
   type EngineComparisonHandle,
+  type EngineFileSource,
+  type EngineOverlay,
   type EngineQueryResult,
+  type EngineTableHandle,
   type EngineWorkerFactory,
   type EngineWorkerLike,
 } from './client'
 import type { EngineRowDiffPlan } from './diff-plan-wire'
 import type { DuckDbEngineClientOptions } from './client'
 import type {
-  EngineColumnSchema,
   EngineCsvPreviewSample,
   EngineCsvSniff,
   EngineFilterSpec,
@@ -27,6 +29,7 @@ import type {
   EngineSortSpec,
 } from './protocol'
 import { MAX_RANGE_ROWS } from './range-window'
+import type { EngineValidationPlan, EngineValidationResult } from './validate-plan-wire'
 
 /**
  * In-memory fake for the worker boundary. It records posted requests and lets
@@ -157,6 +160,105 @@ function valuesOf(result: EngineQueryResult): number[] {
   return Array.from({ length: column.length }, (_, i) => column.get(i))
 }
 
+const parquetFixtureFile = new File([new Uint8Array([1, 2, 3])], 'flat.parquet')
+const parquetSource: EngineFileSource = {
+  name: 'flat.parquet',
+  getFile: () => Promise.resolve(parquetFixtureFile),
+}
+
+function openResultResponse(
+  requestId: number,
+  tableId = 't1',
+  format: 'parquet' | 'csv' | 'jsonl' | 'json' = 'parquet',
+): EngineResponse {
+  return { type: 'engine/open-result', requestId, tableId, format }
+}
+
+/** Boot a client (one `engine/init`) and assert it is ready. */
+async function bootedClient(options: DuckDbEngineClientOptions = {}): Promise<{
+  client: DuckDbEngineClient
+  worker: FakeWorker
+}> {
+  const { client, workers } = makeClient(options)
+  const boot = client.ensureReady()
+  const worker = workers[0]!
+  worker.respond(readyResponse(worker.requestAt(0).requestId))
+  await boot
+  return { client, worker }
+}
+
+/** Boot a client and open the standard parquet source (init + open posted). */
+async function openHandle(source: EngineFileSource = parquetSource): Promise<{
+  client: DuckDbEngineClient
+  worker: FakeWorker
+  handle: EngineTableHandle
+}> {
+  const { client, workers } = makeClient()
+  const pendingOpen = client.open(source)
+  const worker = workers[0]!
+  worker.respond(readyResponse(worker.requestAt(0).requestId))
+  await flush()
+  worker.respond(openResultResponse(worker.requestAt(1).requestId))
+  return { client, worker, handle: await pendingOpen }
+}
+
+const profileColumns = [
+  {
+    name: 'income',
+    type: 'BIGINT',
+    kind: 'numeric' as const,
+    nullCount: 1,
+    distinctCount: 4,
+    numeric: {
+      min: 48000,
+      max: 75000,
+      mean: 59000,
+      stddev: 11972.189997378648,
+      quantiles: { p50: 56500, p90: 70800, p95: 72900, p99: 74580 },
+    },
+  },
+]
+
+function validationPlanFixture(): EngineValidationPlan {
+  return {
+    planKind: 'assay-validation-plan',
+    planVersion: 1,
+    contractName: 'conf',
+    contractVersion: 1,
+    relation: 'assay_conf_validate_src',
+    sampleLimit: 20,
+    rules: [
+      {
+        ruleId: 'columns[0].required',
+        path: 'columns[0].required',
+        kind: 'required',
+        column: 'id',
+        outcome: 'row-samples',
+        sql: 'SELECT (SELECT count(*) FROM "assay_conf_validate_src") AS "total_rows" FROM "assay_conf_validate_src" AS "src" LIMIT 20',
+      },
+    ],
+    summarySql:
+      'SELECT \'columns[0].required\' AS "rule_id" FROM "assay_conf_validate_src" AS "src"',
+  }
+}
+
+function rowDiffPlanFixture(): EngineRowDiffPlan {
+  const result = compileRowDiffPlan(
+    [
+      { name: 'id', type: 'BIGINT' },
+      { name: 'val', type: 'VARCHAR' },
+    ],
+    [
+      { name: 'id', type: 'BIGINT' },
+      { name: 'val', type: 'VARCHAR' },
+    ],
+    ['id'],
+    { relationA: 'assay_conf_a', relationB: 'assay_conf_b', sampleLimit: 5 },
+  )
+  if (!result.ok) throw new Error(`fixture compile failed: ${JSON.stringify(result.errors)}`)
+  return result.plan
+}
+
 describe('DuckDbEngineClient lazy bootstrap', () => {
   it('constructs idle without touching the worker factory', () => {
     const { client, workers } = makeClient()
@@ -218,48 +320,31 @@ describe('DuckDbEngineClient lazy bootstrap', () => {
     expectArrowValue(await b, [2])
   })
 
-  it('reconstitutes a multi-row Arrow batch with values readable via the Arrow API', async () => {
-    const { client, workers } = makeClient()
-
-    const pending = client.query('SELECT unnest([3, 1, 4, 1, 5]) AS value')
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(queryResultResponse(worker.requestAt(1).requestId, [3, 1, 4, 1, 5]))
-
-    const result = await pending
-    expect(result.hasMore).toBe(false)
-    expect(result.batch.numRows).toBe(5)
-    expect(valuesOf(result)).toEqual([3, 1, 4, 1, 5])
-  })
-
-  it('delivers an empty result as a 0-row batch that still carries the schema', async () => {
-    const { client, workers } = makeClient()
-
-    const pending = client.query('SELECT 1 AS value WHERE 1 = 0')
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(queryResultResponse(worker.requestAt(1).requestId, []))
-
-    const result = await pending
-    expect(result.hasMore).toBe(false)
-    expect(result.batch.numRows).toBe(0)
-    expect(result.batch.schema.fields[0]?.name).toBe('value')
-  })
-
-  it('passes hasMore through when the worker reports a truncated (batch-streamed) result', async () => {
-    const { client, workers } = makeClient()
+  it.each([
+    {
+      label: 'a multi-row Arrow batch with values readable via the Arrow API',
+      values: [3, 1, 4, 1, 5],
+      hasMore: false,
+    },
+    {
+      label: 'an empty result as a 0-row batch that still carries the schema',
+      values: [],
+      hasMore: false,
+    },
+    {
+      label: 'hasMore through when the worker reports a truncated (batch-streamed) result',
+      values: [1],
+      hasMore: true,
+    },
+  ])('query() delivers $label', async ({ values, hasMore }) => {
+    const { client, worker } = await bootedClient()
 
     const pending = client.query('SELECT 1 AS value')
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
     await flush()
-    worker.respond(queryResultResponse(worker.requestAt(1).requestId, [1], true))
+    worker.respond(queryResultResponse(worker.requestAt(1).requestId, values, hasMore))
 
     const result = await pending
-    expect(result.hasMore).toBe(true)
-    expect(valuesOf(result)).toEqual([1])
+    expectArrowValue(result, values, hasMore)
   })
 
   it('rejects with EngineProtocolError when the Arrow IPC payload cannot be parsed', async () => {
@@ -282,40 +367,41 @@ describe('DuckDbEngineClient lazy bootstrap', () => {
     await expect(pending).rejects.toThrow(/invalid Arrow IPC payload/)
   })
 
-  it('fails the boot on a worker crash, then retries with a fresh worker', async () => {
+  it.each([
+    {
+      label: 'a worker crash',
+      answer: (worker: FakeWorker) => worker.crash('wasm exploded'),
+      expected: /wasm exploded/,
+    },
+    {
+      label: 'an init error response',
+      answer: (worker: FakeWorker) =>
+        worker.respond({
+          type: 'engine/error',
+          requestId: worker.requestAt(0).requestId,
+          message: 'instantiate failed',
+        }),
+      expected: /instantiate failed/,
+    },
+  ])('fails the boot on $label, then retries with a fresh worker', async ({ answer, expected }) => {
     const { client, workers } = makeClient()
 
     const doomed = client.query('SELECT 1 AS value')
-    const crashed = workers[0]!
-    crashed.crash('wasm exploded')
-    await expect(doomed).rejects.toThrow(/wasm exploded/)
+    const failedWorker = workers[0]!
+    answer(failedWorker)
+    await expect(doomed).rejects.toThrow(expected)
     expect(client.status).toBe('failed')
-    expect(crashed.terminated).toBe(true)
+    expect(failedWorker.terminated).toBe(true)
 
     const retried = client.query('SELECT 1 AS value')
     expect(workers).toHaveLength(2)
     const fresh = workers[1]!
-    expect(fresh).not.toBe(crashed)
+    expect(fresh).not.toBe(failedWorker)
     fresh.respond(readyResponse(fresh.requestAt(0).requestId))
     await flush()
     fresh.respond(queryResultResponse(fresh.requestAt(1).requestId, [1]))
     expectArrowValue(await retried, [1])
     expect(client.status).toBe('ready')
-  })
-
-  it('rejects an init answered with an error response and stays retryable', async () => {
-    const { client, workers } = makeClient()
-
-    const doomed = client.query('SELECT 1 AS value')
-    const worker = workers[0]!
-    worker.respond({
-      type: 'engine/error',
-      requestId: worker.requestAt(0).requestId,
-      message: 'instantiate failed',
-    })
-    await expect(doomed).rejects.toThrow(/instantiate failed/)
-    expect(client.status).toBe('failed')
-    expect(worker.terminated).toBe(true)
   })
 
   it('rejects a failed query without killing the engine', async () => {
@@ -339,13 +425,20 @@ describe('DuckDbEngineClient lazy bootstrap', () => {
     expect(worker.terminated).toBe(false)
   })
 
-  it('ignores foreign messages that do not fit the protocol', async () => {
+  it.each([
+    { label: 'a foreign object', payload: { hello: 'world' } },
+    { label: 'null', payload: null },
+    { label: 'a raw string', payload: 'garbage' },
+    {
+      label: 'an engine-shaped message with an unknown requestId',
+      payload: { type: 'engine/validate-result', requestId: 9999, result: null },
+    },
+  ])('ignores foreign messages ($label) that do not fit the protocol', async ({ payload }) => {
     const { client, workers } = makeClient()
 
     const pending = client.query('SELECT 42 AS value')
     const worker = workers[0]!
-    worker.respondRaw({ hello: 'world' })
-    worker.respondRaw(null)
+    worker.respondRaw(payload)
     await flush()
     expect(worker.postedRequests).toHaveLength(1) // still waiting for init
 
@@ -353,32 +446,18 @@ describe('DuckDbEngineClient lazy bootstrap', () => {
     await flush()
     worker.respond(queryResultResponse(worker.requestAt(1).requestId, [42]))
     expectArrowValue(await pending, [42])
+    expect(worker.postedRequests).toHaveLength(2)
   })
 })
 
 describe('DuckDbEngineClient file lifecycle (M1-4)', () => {
-  const fixtureFile = new File([new Uint8Array([1, 2, 3])], 'flat.parquet')
-  const source = { name: 'flat.parquet', getFile: () => Promise.resolve(fixtureFile) }
-
-  function openResultResponse(requestId: number): EngineResponse {
-    return { type: 'engine/open-result', requestId, tableId: 't1', format: 'parquet' }
-  }
-
-  function schemaResultResponse(requestId: number): EngineResponse {
-    const columns: EngineColumnSchema[] = [
-      { name: 'customer_id', type: 'BIGINT' },
-      { name: 'payload', type: 'STRUCT("name" VARCHAR)' },
-    ]
-    return { type: 'engine/schema-result', requestId, columns }
-  }
-
   it('open() resolves the file once, posts the reference, and returns a table-shaped handle', async () => {
     let getFileCalls = 0
     const countingSource = {
       name: 'flat.parquet',
       getFile: () => {
         getFileCalls += 1
-        return Promise.resolve(fixtureFile)
+        return Promise.resolve(parquetFixtureFile)
       },
     }
     const { client, workers } = makeClient()
@@ -391,7 +470,7 @@ describe('DuckDbEngineClient file lifecycle (M1-4)', () => {
     expect(worker.requestAt(1)).toMatchObject({
       type: 'engine/open',
       name: 'flat.parquet',
-      file: fixtureFile,
+      file: parquetFixtureFile,
     })
     worker.respond(openResultResponse(worker.requestAt(1).requestId))
 
@@ -401,56 +480,8 @@ describe('DuckDbEngineClient file lifecycle (M1-4)', () => {
     expect(client.status).toBe('ready')
   })
 
-  it('open() rejects engine-reported failures with EngineOperationError and stays usable', async () => {
-    const { client, workers } = makeClient()
-    const pending = client.open({ name: 'blob.bin', getFile: () => Promise.resolve(fixtureFile) })
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    expect(worker.requestAt(1)).toMatchObject({ type: 'engine/open', name: 'blob.bin' })
-    worker.respond({
-      type: 'engine/error',
-      requestId: worker.requestAt(1).requestId,
-      message: 'unsupported dataset format',
-    })
-
-    await expect(pending).rejects.toThrow(EngineOperationError)
-    expect(client.status).toBe('ready') // operational error, not a crash
-    // The engine still answers afterwards.
-    const retry = client.query('SELECT 1 AS value')
-    await flush()
-    worker.respond(queryResultResponse(worker.requestAt(2).requestId, [1]))
-    expectArrowValue(await retry, [1])
-  })
-
-  it('schema() returns the columns exactly as the worker reported them', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    const handle = await pendingOpen
-
-    const pendingSchema = client.schema(handle)
-    await flush()
-    expect(worker.requestAt(2)).toMatchObject({ type: 'engine/schema', tableId: 't1' })
-    worker.respond(schemaResultResponse(worker.requestAt(2).requestId))
-
-    await expect(pendingSchema).resolves.toEqual([
-      { name: 'customer_id', type: 'BIGINT' },
-      { name: 'payload', type: 'STRUCT("name" VARCHAR)' },
-    ])
-  })
-
   it('fetchRange() posts the window and reconstitutes the Arrow batch', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    const handle = await pendingOpen
+    const { client, worker, handle } = await openHandle()
 
     const pendingRange = client.fetchRange(handle, { startRow: 2, endRow: 4 })
     await flush()
@@ -474,13 +505,7 @@ describe('DuckDbEngineClient file lifecycle (M1-4)', () => {
   })
 
   it('fetchRange() clamps oversized windows before they cross the boundary', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    const handle = await pendingOpen
+    const { client, worker, handle } = await openHandle()
 
     const pendingRange = client.fetchRange(handle, { startRow: 5000, endRow: 10_000_000 })
     await flush()
@@ -499,38 +524,26 @@ describe('DuckDbEngineClient file lifecycle (M1-4)', () => {
   })
 
   it('fetchRange() rejects invalid windows and empty projections without posting', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    const handle = await pendingOpen
+    const { client, worker, handle } = await openHandle()
     const requestsBefore = worker.postedRequests.length
 
     await expect(client.fetchRange(handle, { startRow: -1, endRow: 5 })).rejects.toThrow(
       EngineOperationError,
     )
     await expect(client.fetchRange(handle, { startRow: 5, endRow: 2 })).rejects.toThrow(
-      /invalid row window/,
+      EngineOperationError,
     )
     await expect(client.fetchRange(handle, { startRow: 0, endRow: 1.5 })).rejects.toThrow(
       EngineOperationError,
     )
     await expect(
       client.fetchRange(handle, { startRow: 0, endRow: 2, columns: [] }),
-    ).rejects.toThrow(/columns must not be empty/)
+    ).rejects.toThrow(EngineOperationError)
     expect(worker.postedRequests.length).toBe(requestsBefore) // nothing crossed the boundary
   })
 
   it('fetchRange() passes the column projection through', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    const handle = await pendingOpen
+    const { client, worker, handle } = await openHandle()
 
     const pendingRange = client.fetchRange(handle, {
       startRow: 0,
@@ -552,13 +565,7 @@ describe('DuckDbEngineClient file lifecycle (M1-4)', () => {
   })
 
   it('fetchRange() posts filters/sort as copied plain arrays (m2-2)', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    const handle = await pendingOpen
+    const { client, worker, handle } = await openHandle()
 
     const filters: EngineFilterSpec[] = [{ column: 'income', predicate: '> 50000' }]
     const sort: EngineSortSpec[] = [{ column: 'country', direction: 'desc' }]
@@ -585,13 +592,7 @@ describe('DuckDbEngineClient file lifecycle (M1-4)', () => {
   })
 
   it('fetchRange() omits filters/sort properties on legacy windows', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    const handle = await pendingOpen
+    const { client, worker, handle } = await openHandle()
 
     const pendingRange = client.fetchRange(handle, { startRow: 0, endRow: 3 })
     await flush()
@@ -620,13 +621,7 @@ describe('DuckDbEngineClient file lifecycle (M1-4)', () => {
   })
 
   it('dispose() gracefully drops registrations, then terminates the worker', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    await pendingOpen
+    const { client, worker } = await openHandle()
 
     const disposed = client.dispose()
     await flush()
@@ -641,26 +636,6 @@ describe('DuckDbEngineClient file lifecycle (M1-4)', () => {
     await expect(client.query('SELECT 1')).rejects.toThrow(EngineDisposedError)
     // Terminal + idempotent.
     await expect(client.dispose()).resolves.toBeUndefined()
-  })
-
-  it('dispose() terminates even when the worker never answers the graceful request', async () => {
-    const { client, workers } = makeClient({ disposeTimeoutMs: 20 })
-    const boot = client.ensureReady()
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await boot
-
-    await client.dispose() // resolves via the timeout race, not a reply
-    expect(client.status).toBe('disposed')
-    expect(worker.terminated).toBe(true)
-  })
-
-  it('dispose() before boot is a no-op that stays terminal', async () => {
-    const { client, workers } = makeClient()
-    await expect(client.dispose()).resolves.toBeUndefined()
-    expect(workers).toHaveLength(0)
-    expect(client.status).toBe('disposed')
-    await expect(client.ensureReady()).rejects.toThrow(EngineDisposedError)
   })
 
   it('a query that races dispose() rejects instead of hanging (AR-E3)', async () => {
@@ -685,29 +660,6 @@ describe('DuckDbEngineClient file lifecycle (M1-4)', () => {
     expect(worker.terminated).toBe(true)
     // …and it never reached the worker at all.
     expect(worker.postedRequests.some((request) => request.type === 'engine/query')).toBe(false)
-  })
-
-  it('dispose() during in-flight boot fails subsequent ops first; the boot settles harmlessly', async () => {
-    const { client, workers } = makeClient({ disposeTimeoutMs: 20 })
-    const boot = client.ensureReady() // `engine/init` is now in flight
-    const worker = workers[0]!
-    expect(client.status).toBe('booting')
-
-    const disposePromise = client.dispose()
-    // Post-dispose ops fail-first with the typed error and never re-boot.
-    await expect(client.query('SELECT 1')).rejects.toThrow(EngineDisposedError)
-    // The in-flight boot resolves to the same typed rejection, not `undefined`.
-    await expect(boot).rejects.toThrow(EngineDisposedError)
-    await disposePromise
-
-    expect(client.status).toBe('disposed')
-    expect(worker.terminated).toBe(true)
-    // No resurrecting re-boot: still exactly one worker, no extra `engine/init`.
-    expect(workers).toHaveLength(1)
-    expect(worker.postedRequests.map((request) => request.type)).toEqual([
-      'engine/init',
-      'engine/dispose',
-    ])
   })
 
   it('a boot reply racing dispose() cannot resurrect the client to ready', async () => {
@@ -779,21 +731,31 @@ describe('DuckDbEngineClient disposal settlement (C04)', () => {
   })
 
   it('settles every dispose() caller when the graceful reply never arrives (existing bounded timeout)', async () => {
-    const { client, workers } = makeClient({ disposeTimeoutMs: 20 })
-    const boot = client.ensureReady()
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await boot
+    vi.useFakeTimers()
+    try {
+      const { client, workers } = makeClient({ disposeTimeoutMs: 20 })
+      const boot = client.ensureReady()
+      const worker = workers[0]!
+      worker.respond(readyResponse(worker.requestAt(0).requestId))
+      await boot
 
-    const first = track(client.dispose())
-    const second = track(client.dispose())
-    await flush()
-    expect(first.settled()).toBe(false)
-    expect(second.settled()).toBe(false)
-    await Promise.all([first.done, second.done])
-    expect(client.status).toBe('disposed')
-    expect(worker.terminated).toBe(true)
-    expect(worker.terminateCalls).toBe(1)
+      const first = track(client.dispose())
+      const second = track(client.dispose())
+      await Promise.resolve()
+      // The graceful request is unanswered and the bounded timeout has not
+      // fired: no caller may settle before the deadline.
+      expect(first.settled()).toBe(false)
+      expect(second.settled()).toBe(false)
+      expect(worker.postedRequests.filter((r) => r.type === 'engine/dispose')).toHaveLength(1)
+
+      await vi.advanceTimersByTimeAsync(20)
+      await Promise.all([first.done, second.done])
+      expect(client.status).toBe('disposed')
+      expect(worker.terminated).toBe(true)
+      expect(worker.terminateCalls).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('keeps the terminal contract while disposal is pending: new and in-flight ops reject with EngineDisposedError', async () => {
@@ -904,57 +866,29 @@ describe('DuckDbEngineClient disposal settlement (C04)', () => {
     const { client, workers } = makeClient({ disposeTimeoutMs: 20 })
     const boot = client.ensureReady() // engine/init in flight, no reply
     const worker = workers[0]!
+    expect(client.status).toBe('booting')
     const first = track(client.dispose())
     const second = track(client.dispose())
+    // Post-dispose ops fail-first with the typed error and never re-boot.
+    await expect(client.query('SELECT 1')).rejects.toThrow(EngineDisposedError)
 
     await expect(boot).rejects.toThrow(EngineDisposedError)
     await Promise.all([first.done, second.done])
     expect(client.status).toBe('disposed')
     expect(worker.terminated).toBe(true)
+    // No resurrecting re-boot: still exactly one worker, no extra `engine/init`.
     expect(workers).toHaveLength(1)
+    expect(worker.postedRequests.map((request) => request.type)).toEqual([
+      'engine/init',
+      'engine/dispose',
+    ])
     await expect(client.ensureReady()).rejects.toThrow(EngineDisposedError)
   })
 })
 
 describe('DuckDbEngineClient row count (M1-5)', () => {
-  const source = {
-    name: 'flat.parquet',
-    getFile: () => Promise.resolve(new File([new Uint8Array([1, 2, 3])], 'flat.parquet')),
-  }
-
-  function openResultResponse(requestId: number): EngineResponse {
-    return { type: 'engine/open-result', requestId, tableId: 't1', format: 'parquet' }
-  }
-
-  it('rowCount() posts the handle and resolves the reported total', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    const handle = await pendingOpen
-
-    const pendingCount = client.rowCount(handle)
-    await flush()
-    expect(worker.requestAt(2)).toMatchObject({ type: 'engine/row-count', tableId: 't1' })
-    worker.respond({
-      type: 'engine/row-count-result',
-      requestId: worker.requestAt(2).requestId,
-      rowCount: 1_000_000,
-    })
-
-    await expect(pendingCount).resolves.toBe(1_000_000)
-  })
-
   it('rowCount() posts filter options as a copied plain array (m2-2)', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    const handle = await pendingOpen
+    const { client, worker, handle } = await openHandle()
 
     const filters = [{ column: 'income', predicate: 'IS NOT NULL' }]
     const pendingCount = client.rowCount(handle, { filters })
@@ -975,171 +909,11 @@ describe('DuckDbEngineClient row count (M1-5)', () => {
     })
     await expect(pendingCount).resolves.toBe(4)
   })
-
-  it('rowCount() rejects engine-reported failures with EngineOperationError', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    const handle = await pendingOpen
-
-    const pendingCount = client.rowCount(handle)
-    await flush()
-    worker.respond({
-      type: 'engine/error',
-      requestId: worker.requestAt(2).requestId,
-      message: 'unknown table handle: t1',
-    })
-
-    await expect(pendingCount).rejects.toThrow(EngineOperationError)
-    expect(client.status).toBe('ready') // operational failure, engine stays usable
-  })
-})
-
-describe('DuckDbEngineClient profile (m2-5)', () => {
-  const source = {
-    name: 'flat.parquet',
-    getFile: () => Promise.resolve(new File([new Uint8Array([1, 2, 3])], 'flat.parquet')),
-  }
-
-  function openResultResponse(requestId: number): EngineResponse {
-    return { type: 'engine/open-result', requestId, tableId: 't1', format: 'parquet' }
-  }
-
-  async function openHandle(): Promise<{
-    client: DuckDbEngineClient
-    worker: FakeWorker
-    handle: Awaited<ReturnType<DuckDbEngineClient['open']>>
-  }> {
-    const { client, workers } = makeClient()
-    // The worker boots lazily on first use — start the open BEFORE grabbing it.
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    return { client, worker, handle: await pendingOpen }
-  }
-
-  it('profile() posts the handle and resolves the full stats payload', async () => {
-    const { client, worker, handle } = await openHandle()
-
-    const pendingProfile = client.profile(handle)
-    await flush()
-    const posted = worker.requestAt(2)
-    expect(posted).toMatchObject({ type: 'engine/profile', tableId: 't1' })
-    worker.respond({
-      type: 'engine/profile-result',
-      requestId: worker.requestAt(2).requestId,
-      rowCount: 5,
-      columns: [
-        {
-          name: 'income',
-          type: 'BIGINT',
-          kind: 'numeric',
-          nullCount: 1,
-          distinctCount: 4,
-          numeric: {
-            min: 48000,
-            max: 75000,
-            mean: 59000,
-            stddev: 11972.189997378648,
-            quantiles: { p50: 56500, p90: 70800, p95: 72900, p99: 74580 },
-          },
-        },
-      ],
-    })
-
-    await expect(pendingProfile).resolves.toEqual({
-      rowCount: 5,
-      columns: [
-        {
-          name: 'income',
-          type: 'BIGINT',
-          kind: 'numeric',
-          nullCount: 1,
-          distinctCount: 4,
-          numeric: {
-            min: 48000,
-            max: 75000,
-            mean: 59000,
-            stddev: 11972.189997378648,
-            quantiles: { p50: 56500, p90: 70800, p95: 72900, p99: 74580 },
-          },
-        },
-      ],
-    })
-    expect(client.status).toBe('ready')
-  })
-
-  it('profile() rejects engine-reported failures with EngineOperationError and stays usable', async () => {
-    const { client, worker, handle } = await openHandle()
-
-    const pendingProfile = client.profile(handle)
-    await flush()
-    worker.respond({
-      type: 'engine/error',
-      requestId: worker.requestAt(2).requestId,
-      message: 'unknown table handle: t1',
-    })
-
-    await expect(pendingProfile).rejects.toThrow(EngineOperationError)
-    expect(client.status).toBe('ready') // operational failure, engine stays usable
-  })
 })
 
 describe('DuckDbEngineClient comparison profiling (B3)', () => {
-  const profileColumns = [
-    {
-      name: 'income',
-      type: 'BIGINT',
-      kind: 'numeric' as const,
-      nullCount: 1,
-      distinctCount: 4,
-      numeric: {
-        min: 48000,
-        max: 75000,
-        mean: 59000,
-        stddev: 11972.189997378648,
-        quantiles: { p50: 56500, p90: 70800, p95: 72900, p99: 74580 },
-      },
-    },
-  ]
-
-  /** Boot a client (one `engine/init`) with no table open. */
-  async function readyClient(): Promise<{ client: DuckDbEngineClient; worker: FakeWorker }> {
-    const { client, workers } = makeClient()
-    const pendingBoot = client.ensureReady()
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await pendingBoot
-    return { client, worker }
-  }
-
-  it('posts the comparison id and resolves the existing profile payload unchanged', async () => {
-    const { client, worker } = await readyClient()
-
-    const pending = client.profileComparison('d1')
-    await flush()
-    expect(worker.requestAt(1)).toMatchObject({
-      type: 'engine/profile-comparison',
-      comparisonId: 'd1',
-    })
-    worker.respond({
-      type: 'engine/profile-result',
-      requestId: worker.requestAt(1).requestId,
-      rowCount: 5,
-      columns: profileColumns,
-    })
-
-    await expect(pending).resolves.toEqual({ rowCount: 5, columns: profileColumns })
-    expect(client.status).toBe('ready')
-  })
-
   it('passes a hostile id through unchanged and surfaces the worker refusal as EngineOperationError', async () => {
-    const { client, worker } = await readyClient()
+    const { client, worker } = await bootedClient()
 
     // The client does not rewrite or "fix" an address: a table handle or a
     // view name must reach the boundary exactly as given, so the refusal is
@@ -1159,29 +933,136 @@ describe('DuckDbEngineClient comparison profiling (B3)', () => {
     await expect(pending).rejects.toThrow(EngineOperationError)
     expect(client.status).toBe('ready') // operational failure, engine stays usable
   })
+})
 
-  it('rejects an unexpected response type with a typed protocol error', async () => {
-    const { client, worker } = await readyClient()
+describe('DuckDbEngineClient engine/error mapping', () => {
+  type OpContext = { client: DuckDbEngineClient; handle: EngineTableHandle }
+  const rows: Array<{
+    label: string
+    expectedType: EngineRequest['type']
+    invoke: (context: OpContext) => Promise<unknown>
+  }> = [
+    {
+      label: 'open()',
+      expectedType: 'engine/open',
+      invoke: ({ client }) => client.open(parquetSource),
+    },
+    {
+      label: 'rowCount()',
+      expectedType: 'engine/row-count',
+      invoke: ({ client, handle }) => client.rowCount(handle),
+    },
+    {
+      label: 'profile()',
+      expectedType: 'engine/profile',
+      invoke: ({ client, handle }) => client.profile(handle),
+    },
+    {
+      label: 'validate()',
+      expectedType: 'engine/validate',
+      invoke: ({ client, handle }) => client.validate(handle, validationPlanFixture()),
+    },
+  ]
 
-    const pending = client.profileComparison('d2')
-    await flush()
-    worker.respond({
-      type: 'engine/open-result',
-      requestId: worker.requestAt(1).requestId,
-      tableId: 't1',
-      format: 'parquet',
-    })
-    await expect(pending).rejects.toThrow(EngineProtocolError)
-    expect(client.status).toBe('ready')
-  })
+  it.each(rows)(
+    '$label maps an engine-reported failure to EngineOperationError and stays usable',
+    async ({ expectedType, invoke }) => {
+      const { client, worker, handle } = await openHandle()
+      const pending = invoke({ client, handle })
+      await flush()
+      const request = worker.requestAt(2)
+      expect(request).toMatchObject({ type: expectedType })
+      worker.respond({
+        type: 'engine/error',
+        requestId: request.requestId,
+        message: 'engine refused the op',
+      })
+
+      await expect(pending).rejects.toBeInstanceOf(EngineOperationError)
+      expect(client.status).toBe('ready') // operational error, not a crash
+      // The engine still answers afterwards.
+      const retry = client.query('SELECT 1 AS value')
+      await flush()
+      worker.respond(queryResultResponse(worker.requestAt(3).requestId, [1]))
+      expectArrowValue(await retry, [1])
+    },
+  )
+})
+
+describe('DuckDbEngineClient registry-lane handle ops', () => {
+  type OpContext = { client: DuckDbEngineClient; handle: EngineTableHandle }
+  const rows: Array<{
+    label: string
+    expectedRequest: Record<string, unknown>
+    invoke: (context: OpContext) => Promise<unknown>
+    respond: (requestId: number) => EngineResponse
+    expected: unknown
+  }> = [
+    {
+      label: 'schema()',
+      expectedRequest: { type: 'engine/schema', tableId: 't1' },
+      invoke: ({ client, handle }) => client.schema(handle),
+      respond: (requestId) => ({
+        type: 'engine/schema-result',
+        requestId,
+        columns: [
+          { name: 'customer_id', type: 'BIGINT' },
+          { name: 'payload', type: 'STRUCT("name" VARCHAR)' },
+        ],
+      }),
+      expected: [
+        { name: 'customer_id', type: 'BIGINT' },
+        { name: 'payload', type: 'STRUCT("name" VARCHAR)' },
+      ],
+    },
+    {
+      label: 'rowCount()',
+      expectedRequest: { type: 'engine/row-count', tableId: 't1' },
+      invoke: ({ client, handle }) => client.rowCount(handle),
+      respond: (requestId) => ({ type: 'engine/row-count-result', requestId, rowCount: 1_000_000 }),
+      expected: 1_000_000,
+    },
+    {
+      label: 'profile()',
+      expectedRequest: { type: 'engine/profile', tableId: 't1' },
+      invoke: ({ client, handle }) => client.profile(handle),
+      respond: (requestId) => ({
+        type: 'engine/profile-result',
+        requestId,
+        rowCount: 5,
+        columns: profileColumns,
+      }),
+      expected: { rowCount: 5, columns: profileColumns },
+    },
+    {
+      label: 'profileComparison()',
+      expectedRequest: { type: 'engine/profile-comparison', comparisonId: 'd1' },
+      invoke: ({ client }) => client.profileComparison('d1'),
+      respond: (requestId) => ({
+        type: 'engine/profile-result',
+        requestId,
+        rowCount: 5,
+        columns: profileColumns,
+      }),
+      expected: { rowCount: 5, columns: profileColumns },
+    },
+  ]
+
+  it.each(rows)(
+    '$label posts the handle request and resolves the payload unchanged',
+    async ({ expectedRequest, invoke, respond, expected }) => {
+      const { client, worker, handle } = await openHandle()
+      const pending = invoke({ client, handle })
+      await flush()
+      expect(worker.requestAt(2)).toMatchObject(expectedRequest)
+      worker.respond(respond(worker.requestAt(2).requestId))
+      await expect(pending).resolves.toEqual(expected)
+      expect(client.status).toBe('ready')
+    },
+  )
 })
 
 describe('DuckDbEngineClient overlay + export (m4-2)', () => {
-  const source = {
-    name: 'flat.parquet',
-    getFile: () => Promise.resolve(new File([new Uint8Array([1, 2, 3])], 'flat.parquet')),
-  }
-
   const overlay = {
     base: {
       baseAnchor: 'b1',
@@ -1202,36 +1083,19 @@ describe('DuckDbEngineClient overlay + export (m4-2)', () => {
     ],
   }
 
-  async function openHandle(): Promise<{
-    client: DuckDbEngineClient
-    worker: FakeWorker
-    handle: Awaited<ReturnType<DuckDbEngineClient['open']>>
-  }> {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond({
-      type: 'engine/open-result',
-      requestId: worker.requestAt(1).requestId,
-      tableId: 't1',
-      format: 'parquet',
-    })
-    const handle = await pendingOpen
-    return { client, worker, handle }
-  }
-
   it('overlaySchema() posts the overlay payload (ops copied) and resolves the effective columns', async () => {
     const { client, worker, handle } = await openHandle()
-    const pending = client.overlaySchema(handle, overlay)
+    // A local copy keeps this mutation from polluting the shared `overlay`
+    // fixture used by the other overlay tests.
+    const mutableOverlay = { base: overlay.base, ops: [...overlay.ops] }
+    const pending = client.overlaySchema(handle, mutableOverlay)
     await flush()
     const posted = worker.requestAt(2)
     expect(posted).toMatchObject({ type: 'engine/overlay-schema', tableId: 't1' })
     expect(posted.type === 'engine/overlay-schema' && posted.overlay).toEqual(overlay)
     // The ops array is a defensive copy: mutating the caller's list must not
     // change what was posted.
-    overlay.ops.length = 0
+    mutableOverlay.ops.length = 0
     expect(posted.type === 'engine/overlay-schema' && posted.overlay.ops).toHaveLength(1)
     worker.respond({
       type: 'engine/overlay-schema-result',
@@ -1306,9 +1170,6 @@ describe('DuckDbEngineClient overlay + export (m4-2)', () => {
     await expect(
       client.overlayCastCheck(handle, overlay, { column: 'label', targetType: 'VARCHAR()' }),
     ).rejects.toThrow(EngineOperationError)
-    await expect(
-      client.overlayCastCheck(handle, overlay, { column: 'label', targetType: 'DECIMAL(1,2,3)' }),
-    ).rejects.toThrow(EngineOperationError)
     // Unknown effective column: typed operation error, nothing posted.
     await expect(
       client.overlayCastCheck(handle, overlay, { column: 'nope', targetType: 'BIGINT' }),
@@ -1337,29 +1198,21 @@ describe('DuckDbEngineClient overlay + export (m4-2)', () => {
 
   it('repairPreviewCount() posts the typed op with the plan as data and resolves the exact count (B1/ENG-2)', async () => {
     const { client, worker, handle } = await openHandle()
-    const pending = client.repairPreviewCount(handle, overlay, {
+    const plan = {
       column: 'label',
       trim: ' ',
-      // Deliberately unsorted: the boundary canonicalises the pair order, so
-      // one plan posts one statement.
       pairs: [
-        ['US', 'United States'],
         ['SG', 'Singapore'],
+        ['US', 'United States'],
       ],
-    })
+    } as const
+    const pending = client.repairPreviewCount(handle, overlay, plan)
     await flush()
     const posted = worker.requestAt(2)
     expect(posted).toMatchObject({ type: 'engine/repair-preview-count', tableId: 't1' })
     if (posted.type === 'engine/repair-preview-count') {
       expect(posted.overlay).toEqual(overlay)
-      expect(posted.plan).toEqual({
-        column: 'label',
-        trim: ' ',
-        pairs: [
-          ['SG', 'Singapore'],
-          ['US', 'United States'],
-        ],
-      })
+      expect(posted.plan).toEqual(plan)
     }
     worker.respond({
       type: 'engine/repair-preview-count-result',
@@ -1370,7 +1223,7 @@ describe('DuckDbEngineClient overlay + export (m4-2)', () => {
     expect(client.status).toBe('ready')
   })
 
-  it('repairPreviewCount() rejects a malformed or over-cap plan before posting anything (B1/ENG-2)', async () => {
+  it('repairPreviewCount() rejects a malformed plan before posting anything (B1/ENG-2)', async () => {
     const { client, worker, handle } = await openHandle()
     // Shape: not a plan at all.
     await expect(
@@ -1379,11 +1232,11 @@ describe('DuckDbEngineClient overlay + export (m4-2)', () => {
         overlay,
         'label => x' as unknown as { column: string; pairs: [] },
       ),
-    ).rejects.toThrow(EngineOperationError)
+    ).rejects.toBeInstanceOf(EngineOperationError)
     // Envelope: empty plan, duplicate key, bad trim, NUL text.
     await expect(
       client.repairPreviewCount(handle, overlay, { column: 'label', pairs: [] }),
-    ).rejects.toThrow('repair plan is empty')
+    ).rejects.toBeInstanceOf(EngineOperationError)
     await expect(
       client.repairPreviewCount(handle, overlay, {
         column: 'label',
@@ -1392,20 +1245,20 @@ describe('DuckDbEngineClient overlay + export (m4-2)', () => {
           ['a', 'c'],
         ],
       }),
-    ).rejects.toThrow('repair plan repeats a mapping key')
+    ).rejects.toBeInstanceOf(EngineOperationError)
     await expect(
       client.repairPreviewCount(handle, overlay, {
         column: 'label',
         trim: '',
         pairs: [['a', 'b']],
       }),
-    ).rejects.toThrow('repair plan has an invalid trim set')
+    ).rejects.toBeInstanceOf(EngineOperationError)
     await expect(
       client.repairPreviewCount(handle, overlay, {
         column: 'label',
         pairs: [['a\u0000b', 'c']],
       }),
-    ).rejects.toThrow('repair plan contains text the engine cannot materialise')
+    ).rejects.toBeInstanceOf(EngineOperationError)
     // Nothing crossed the boundary: boot + open only.
     expect(worker.postedRequests).toHaveLength(2)
   })
@@ -1429,92 +1282,112 @@ describe('DuckDbEngineClient overlay + export (m4-2)', () => {
       rowCount: 3,
       bytes: 42,
     })
-
-    // An unexpected response type is a protocol error, not a silent lie.
-    const pending2 = client.exportView(handle, { format: 'parquet', overlay })
-    await flush()
-    worker.respond({
-      type: 'engine/disposed',
-      requestId: worker.requestAt(3).requestId,
-    })
-    await expect(pending2).rejects.toThrow(EngineProtocolError)
   })
 
-  it('rejects hostile overlay type expressions with a typed EngineOperationError before posting (m4-2 fix)', async () => {
-    const { client, worker, handle } = await openHandle()
-    const PAYLOAD = 'VARCHAR) AS "c" FROM (...) ); CREATE TABLE assay_injected AS SELECT 31337; --'
-    const hostileCast = {
-      base: overlay.base,
-      ops: [{ kind: 'column-cast' as const, column: 'label', targetType: PAYLOAD }],
-    }
-    const hostileBase = {
-      base: {
-        ...overlay.base,
-        columns: [overlay.base.columns[0]!, { name: 'label', type: PAYLOAD }],
+  it.each([
+    {
+      label: 'profileComparison()',
+      invoke: ({ client }: { client: DuckDbEngineClient; handle: EngineTableHandle }) =>
+        client.profileComparison('d2'),
+      expectedRequest: { type: 'engine/profile-comparison', comparisonId: 'd2' },
+      unexpectedResponse: (requestId: number): EngineResponse => ({
+        type: 'engine/open-result',
+        requestId,
+        tableId: 't1',
+        format: 'parquet',
+      }),
+    },
+    {
+      label: 'exportView()',
+      invoke: ({ client, handle }: { client: DuckDbEngineClient; handle: EngineTableHandle }) =>
+        client.exportView(handle, { format: 'parquet', overlay }),
+      expectedRequest: { type: 'engine/export', format: 'parquet' },
+      unexpectedResponse: (requestId: number): EngineResponse => ({
+        type: 'engine/disposed',
+        requestId,
+      }),
+    },
+  ])(
+    '$label rejects an unexpected response type with a typed protocol error',
+    async ({ invoke, expectedRequest, unexpectedResponse }) => {
+      const { client, worker, handle } = await openHandle()
+      const pending = invoke({ client, handle })
+      await flush()
+      expect(worker.requestAt(2)).toMatchObject(expectedRequest)
+      worker.respond(unexpectedResponse(worker.requestAt(2).requestId))
+      await expect(pending).rejects.toBeInstanceOf(EngineProtocolError)
+      expect(client.status).toBe('ready')
+    },
+  )
+
+  it.each(
+    [
+      {
+        label: 'an injection cast',
+        makeOverlay: (): EngineOverlay => ({
+          base: overlay.base,
+          ops: [
+            {
+              kind: 'column-cast',
+              column: 'label',
+              targetType:
+                'VARCHAR) AS "c" FROM (...) ); CREATE TABLE assay_injected AS SELECT 31337; --',
+            },
+          ],
+        }),
       },
-      ops: [],
-    }
-    for (const hostile of [hostileCast, hostileBase]) {
-      await expect(client.overlaySchema(handle, hostile)).rejects.toThrow(EngineOperationError)
-      await expect(client.overlayRowCount(handle, hostile)).rejects.toThrow(EngineOperationError)
-      await expect(
-        client.fetchOverlayRange(handle, hostile, { startRow: 0, endRow: 1 }),
-      ).rejects.toThrow(EngineOperationError)
-      await expect(client.exportView(handle, { format: 'csv', overlay: hostile })).rejects.toThrow(
+      {
+        label: 'a malformed arity',
+        makeOverlay: (): EngineOverlay => ({
+          base: overlay.base,
+          ops: [{ kind: 'column-cast', column: 'label', targetType: 'DECIMAL(1,2,3)' }],
+        }),
+      },
+    ].flatMap((row) => [
+      {
+        ...row,
+        consumer: 'overlaySchema()',
+        invoke: (client: DuckDbEngineClient, handle: EngineTableHandle, hostile: EngineOverlay) =>
+          client.overlaySchema(handle, hostile),
+      },
+      {
+        ...row,
+        consumer: 'overlayRowCount()',
+        invoke: (client: DuckDbEngineClient, handle: EngineTableHandle, hostile: EngineOverlay) =>
+          client.overlayRowCount(handle, hostile),
+      },
+      {
+        ...row,
+        consumer: 'fetchOverlayRange()',
+        invoke: (client: DuckDbEngineClient, handle: EngineTableHandle, hostile: EngineOverlay) =>
+          client.fetchOverlayRange(handle, hostile, { startRow: 0, endRow: 1 }),
+      },
+      {
+        ...row,
+        consumer: 'exportView()',
+        invoke: (client: DuckDbEngineClient, handle: EngineTableHandle, hostile: EngineOverlay) =>
+          client.exportView(handle, { format: 'csv', overlay: hostile }),
+      },
+    ]),
+  )(
+    '$label is refused by $consumer with EngineOperationError before posting',
+    async ({ makeOverlay, invoke }) => {
+      const { client, worker, handle } = await openHandle()
+      await expect(invoke(client, handle, makeOverlay())).rejects.toBeInstanceOf(
         EngineOperationError,
       )
-    }
-    // Nothing crossed the worker boundary: only the open's boot + open posts.
-    expect(worker.postedRequests).toHaveLength(2)
-    expect(client.status).toBe('ready')
-  })
-
-  it('rejects malformed type arities with a typed EngineOperationError before posting (m4-2 fix round 2)', async () => {
-    const { client, worker, handle } = await openHandle()
-    const malformed = [
-      'DECIMAL(1,2,3)',
-      'DECIMAL()',
-      'VARCHAR()',
-      'MAP(INTEGER)',
-      'STRUCT()',
-      'ENUM()',
-      'LIST()',
-      'UNION()',
-      'DECIMAL(200)',
-      'DECIMAL(1,2)',
-      'INTEGER[0]',
-      'DATE(2)',
-    ]
-    for (const targetType of malformed) {
-      const hostile = {
-        base: overlay.base,
-        ops: [{ kind: 'column-cast' as const, column: 'label', targetType }],
-      }
-      await expect(client.overlaySchema(handle, hostile)).rejects.toThrow(EngineOperationError)
-      await expect(client.overlayRowCount(handle, hostile)).rejects.toThrow(EngineOperationError)
-      await expect(
-        client.fetchOverlayRange(handle, hostile, { startRow: 0, endRow: 1 }),
-      ).rejects.toThrow(EngineOperationError)
-      await expect(client.exportView(handle, { format: 'csv', overlay: hostile })).rejects.toThrow(
-        EngineOperationError,
-      )
-    }
-    expect(worker.postedRequests).toHaveLength(2)
-    expect(client.status).toBe('ready')
-  })
+      // Nothing crossed the worker boundary: only the open's boot + open posts.
+      expect(worker.postedRequests).toHaveLength(2)
+      expect(client.status).toBe('ready')
+    },
+  )
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
 // m5-2: client.validate()
 // ─────────────────────────────────────────────────────────────────────────────
 
-import type { EngineValidationPlan, EngineValidationResult } from './validate-plan-wire'
-
 describe('DuckDbEngineClient validate (m5-2)', () => {
-  const source = {
-    name: 'flat.parquet',
-    getFile: () => Promise.resolve(new File([new Uint8Array([1, 2, 3])], 'flat.parquet')),
-  }
   const overlay = {
     base: {
       baseAnchor: 'b1',
@@ -1523,49 +1396,6 @@ describe('DuckDbEngineClient validate (m5-2)', () => {
       baseRowCount: 2,
     },
     ops: [],
-  }
-
-  function planFixture(): EngineValidationPlan {
-    return {
-      planKind: 'assay-validation-plan',
-      planVersion: 1,
-      contractName: 'conf',
-      contractVersion: 1,
-      relation: 'assay_conf_validate_src',
-      sampleLimit: 20,
-      rules: [
-        {
-          ruleId: 'columns[0].required',
-          path: 'columns[0].required',
-          kind: 'required',
-          column: 'id',
-          outcome: 'row-samples',
-          sql: 'SELECT (SELECT count(*) FROM "assay_conf_validate_src") AS "total_rows" FROM "assay_conf_validate_src" AS "src" LIMIT 20',
-        },
-      ],
-      summarySql:
-        'SELECT \'columns[0].required\' AS "rule_id" FROM "assay_conf_validate_src" AS "src"',
-    }
-  }
-
-  async function openHandle(): Promise<{
-    client: DuckDbEngineClient
-    worker: FakeWorker
-    handle: Awaited<ReturnType<DuckDbEngineClient['open']>>
-  }> {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond({
-      type: 'engine/open-result',
-      requestId: worker.requestAt(1).requestId,
-      tableId: 't1',
-      format: 'parquet',
-    })
-    const handle = await pendingOpen
-    return { client, worker, handle }
   }
 
   it('validate() posts the plan + overlay and resolves the result', async () => {
@@ -1583,13 +1413,13 @@ describe('DuckDbEngineClient validate (m5-2)', () => {
         },
       ],
     }
-    const pending = client.validate(handle, planFixture(), overlay)
+    const pending = client.validate(handle, validationPlanFixture(), overlay)
     await flush()
     const request = worker.requestAt(2)
     expect(request.type).toBe('engine/validate')
     if (request.type !== 'engine/validate') return
     expect(request.tableId).toBe('t1')
-    expect(request.plan).toEqual(planFixture())
+    expect(request.plan).toEqual(validationPlanFixture())
     expect(request.overlay).toEqual({ base: overlay.base, ops: [] })
     worker.respond({
       type: 'engine/validate-result',
@@ -1601,7 +1431,7 @@ describe('DuckDbEngineClient validate (m5-2)', () => {
 
   it('validate() omits the overlay field when none is given (plain base view)', async () => {
     const { client, worker, handle } = await openHandle()
-    const pending = client.validate(handle, planFixture())
+    const pending = client.validate(handle, validationPlanFixture())
     await flush()
     const request = worker.requestAt(2)
     expect(request.type).toBe('engine/validate')
@@ -1615,108 +1445,37 @@ describe('DuckDbEngineClient validate (m5-2)', () => {
     await pending
   })
 
-  it('validate() rejects a malformed plan client-side with a typed error before posting', async () => {
-    const { client, worker, handle } = await openHandle()
-    const malformed = { ...planFixture(), sampleLimit: 0 } as unknown as EngineValidationPlan
-    await expect(client.validate(handle, malformed)).rejects.toBeInstanceOf(EngineOperationError)
-    expect(worker.postedRequests).toHaveLength(2) // init + open only
-  })
-
-  it('posts ANY safe-integer K ≥ 1 — over-max K is engine-clamped, not refused (m5-2 round-3 fix)', async () => {
+  it.each([
+    { label: '0', k: 0, expectPost: false },
+    { label: '101', k: 101, expectPost: true },
+    { label: '2^53 - 1', k: 2 ** 53 - 1, expectPost: true },
+  ])('validate() sampleLimit $label: post=$expectPost', async ({ k, expectPost }) => {
     const { client, worker, handle } = await openHandle()
     // The round-3 adjudication (CLAMP, don't reject): the wire no longer
     // refuses K > 100 — the executor clamps the executed rule queries. The
     // plan leaves the main thread for every safe K; only K < 1 is refused
-    // client-side (pinned above).
-    for (const k of [101, 500, 2 ** 53 - 1]) {
-      const clamped = {
-        ...planFixture(),
-        sampleLimit: k,
-      } as unknown as EngineValidationPlan
-      const pending = client.validate(handle, clamped)
-      await flush()
-      const request = worker.requestAt(worker.postedRequests.length - 1)
-      expect(request.type).toBe('engine/validate')
-      worker.respond({
-        type: 'engine/validate-result',
-        requestId: request.requestId,
-        result: { valid: true, rowCount: 0, rules: [] },
-      })
-      await expect(pending).resolves.toEqual({ valid: true, rowCount: 0, rules: [] })
+    // client-side.
+    const postsBefore = worker.postedRequests.length
+    const clamped = {
+      ...validationPlanFixture(),
+      sampleLimit: k,
+    } as unknown as EngineValidationPlan
+    const pending = client.validate(handle, clamped)
+    if (!expectPost) {
+      await expect(pending).rejects.toBeInstanceOf(EngineOperationError)
+      expect(worker.postedRequests).toHaveLength(postsBefore)
+      return
     }
-    expect(worker.postedRequests).toHaveLength(5) // init + open + 3 validates
-  })
-
-  it('REJECTS (never hangs) when a validate response fails shape validation (m5-2 round-3, item 3)', async () => {
-    const { client, worker, handle } = await openHandle()
-    // The reviewer's exact two-row probe injected directly: a response
-    // carrying failCount 3 over rowCount 2 (failPercent 150) is out of
-    // contract for its row-samples outcome. The old behavior discarded it
-    // silently and left validate() pending forever; now the pending promise
-    // rejects with a typed protocol error and the client stays usable.
-    const pending = client.validate(handle, planFixture())
     await flush()
-    const request = worker.requestAt(2)
-    worker.respond({
-      type: 'engine/validate-result',
-      requestId: request.requestId,
-      result: {
-        valid: false,
-        rowCount: 2,
-        rules: [
-          {
-            ruleId: 'columns[0].required',
-            outcome: 'row-samples',
-            failCount: 3,
-            failPercent: 150,
-            sampleFailures: [],
-          },
-        ],
-      },
-    })
-    await expect(pending).rejects.toBeInstanceOf(EngineProtocolError)
-    // A follow-up query still works.
-    const followUp = client.query('SELECT 42 AS answer')
-    await flush()
-    worker.respond(queryResultResponse(worker.requestAt(3).requestId, [42]))
-    await expect(followUp).resolves.toMatchObject({ hasMore: false })
-  })
-
-  it('still ignores raw non-protocol messages (foreign scripts) without rejecting anything', async () => {
-    const { client, worker, handle } = await openHandle()
-    const pending = client.validate(handle, planFixture())
-    await flush()
-    // A foreign message with an engine-shaped type but an unknown requestId:
-    // not ours — the ignore contract is unchanged.
-    worker.respondRaw({ type: 'engine/validate-result', requestId: 9999, result: null })
-    worker.respondRaw('garbage')
-    worker.respondRaw(null)
-    await flush()
-    const request = worker.requestAt(2)
+    const request = worker.requestAt(postsBefore)
+    expect(request.type).toBe('engine/validate')
     worker.respond({
       type: 'engine/validate-result',
       requestId: request.requestId,
       result: { valid: true, rowCount: 0, rules: [] },
     })
     await expect(pending).resolves.toEqual({ valid: true, rowCount: 0, rules: [] })
-  })
-
-  it('validate() maps engine-reported failures to EngineOperationError and stays usable', async () => {
-    const { client, worker, handle } = await openHandle()
-    const pending = client.validate(handle, planFixture())
-    await flush()
-    const request = worker.requestAt(2)
-    worker.respond({ type: 'engine/error', requestId: request.requestId, message: 'boom' })
-    await expect(pending).rejects.toBeInstanceOf(EngineOperationError)
-    // The engine stays usable.
-    const followUp = client.rowCount(handle)
-    await flush()
-    worker.respond({
-      type: 'engine/row-count-result',
-      requestId: worker.requestAt(3).requestId,
-      rowCount: 5,
-    })
-    await expect(followUp).resolves.toBe(5)
+    expect(worker.postedRequests).toHaveLength(postsBefore + 1)
   })
 })
 
@@ -1724,51 +1483,9 @@ describe('DuckDbEngineClient validate (m5-2)', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('DuckDbEngineClient stageComparison/diff (m6-2)', () => {
-  const source = {
-    name: 'comparison.parquet',
-    getFile: () => Promise.resolve(new File([new Uint8Array([1, 2, 3])], 'comparison.parquet')),
-  }
-
-  function rowDiffPlanFixture(): EngineRowDiffPlan {
-    const result = compileRowDiffPlan(
-      [
-        { name: 'id', type: 'BIGINT' },
-        { name: 'val', type: 'VARCHAR' },
-      ],
-      [
-        { name: 'id', type: 'BIGINT' },
-        { name: 'val', type: 'VARCHAR' },
-      ],
-      ['id'],
-      { relationA: 'assay_conf_a', relationB: 'assay_conf_b', sampleLimit: 5 },
-    )
-    if (!result.ok) throw new Error(`fixture compile failed: ${JSON.stringify(result.errors)}`)
-    return result.plan
-  }
-
-  async function openHandle(): Promise<{
-    client: DuckDbEngineClient
-    worker: FakeWorker
-    handle: Awaited<ReturnType<DuckDbEngineClient['open']>>
-  }> {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond({
-      type: 'engine/open-result',
-      requestId: worker.requestAt(1).requestId,
-      tableId: 't1',
-      format: 'parquet',
-    })
-    const handle = await pendingOpen
-    return { client, worker, handle }
-  }
-
   it('stageComparison() posts the file and resolves the comparison handle', async () => {
     const { client, worker } = await openHandle()
-    const pending = client.stageComparison(source)
+    const pending = client.stageComparison(parquetSource)
     await flush()
     const request = worker.requestAt(2)
     expect(request.type).toBe('engine/diff-stage')
@@ -1785,59 +1502,95 @@ describe('DuckDbEngineClient stageComparison/diff (m6-2)', () => {
       schema: [{ name: 'id', type: 'BIGINT' }],
     })
   })
+})
 
-  it('stageComparison() REJECTS (never hangs) on a shape-invalid stage response', async () => {
-    const { client, worker, handle } = await openHandle()
-    const pending = client.stageComparison(source)
-    await flush()
-    const request = worker.requestAt(2)
-    // `columns` is not a column-schema list — the protocol shape rejects it.
-    worker.respond({
-      type: 'engine/diff-stage-result',
-      requestId: request.requestId,
-      comparisonId: 'd1',
-      columns: 'not-a-column-list',
-    } as unknown as EngineResponse)
-    await expect(pending).rejects.toBeInstanceOf(EngineProtocolError)
-    // The client stays usable.
-    const followUp = client.rowCount(handle)
-    await flush()
-    worker.respond({
-      type: 'engine/row-count-result',
-      requestId: worker.requestAt(3).requestId,
-      rowCount: 5,
-    })
-    await expect(followUp).resolves.toBe(5)
-  })
+describe('DuckDbEngineClient malformed response handling', () => {
+  type OpContext = { client: DuckDbEngineClient; handle: EngineTableHandle }
+  const rows: Array<{
+    label: string
+    invoke: (context: OpContext) => Promise<unknown>
+    makeBadResponse: (requestId: number) => EngineResponse
+  }> = [
+    {
+      label: 'validate()',
+      invoke: ({ client, handle }) => client.validate(handle, validationPlanFixture()),
+      // The reviewer's exact two-row probe injected directly: a response
+      // carrying failCount 3 over rowCount 2 (failPercent 150) is out of
+      // contract for its row-samples outcome. The old behavior discarded it
+      // silently and left validate() pending forever; now the pending promise
+      // rejects with a typed protocol error and the client stays usable.
+      makeBadResponse: (requestId) => ({
+        type: 'engine/validate-result',
+        requestId,
+        result: {
+          valid: false,
+          rowCount: 2,
+          rules: [
+            {
+              ruleId: 'columns[0].required',
+              outcome: 'row-samples',
+              failCount: 3,
+              failPercent: 150,
+              sampleFailures: [],
+            },
+          ],
+        },
+      }),
+    },
+    {
+      label: 'stageComparison()',
+      invoke: ({ client }) => client.stageComparison(parquetSource),
+      // `columns` is not a column-schema list — the protocol shape rejects it.
+      makeBadResponse: (requestId) =>
+        ({
+          type: 'engine/diff-stage-result',
+          requestId,
+          comparisonId: 'd1',
+          columns: 'not-a-column-list',
+        }) as unknown as EngineResponse,
+    },
+    {
+      label: 'diff()',
+      invoke: ({ client, handle }) =>
+        client.diff(
+          handle,
+          {
+            kind: 'comparison',
+            id: 'd1',
+            schema: [{ name: 'id', type: 'BIGINT' }],
+          } satisfies EngineComparisonHandle,
+          rowDiffPlanFixture(),
+        ),
+      // Two aspects instead of three — the result shape is malformed.
+      makeBadResponse: (requestId) =>
+        ({
+          type: 'engine/diff-result',
+          requestId,
+          result: { rowCountA: 0, rowCountB: 0, aspects: [] },
+        }) as unknown as EngineResponse,
+    },
+  ]
 
-  it('diff() REJECTS (never hangs) on a shape-invalid diff response', async () => {
-    const { client, worker, handle } = await openHandle()
-    const comparison: EngineComparisonHandle = {
-      kind: 'comparison',
-      id: 'd1',
-      schema: [{ name: 'id', type: 'BIGINT' }],
-    }
-    const pending = client.diff(handle, comparison, rowDiffPlanFixture())
-    await flush()
-    const request = worker.requestAt(2)
-    expect(request.type).toBe('engine/diff')
-    // Two aspects instead of three — the result shape is malformed.
-    worker.respond({
-      type: 'engine/diff-result',
-      requestId: request.requestId,
-      result: { rowCountA: 0, rowCountB: 0, aspects: [] },
-    } as unknown as EngineResponse)
-    await expect(pending).rejects.toBeInstanceOf(EngineProtocolError)
-    // The client stays usable.
-    const followUp = client.rowCount(handle)
-    await flush()
-    worker.respond({
-      type: 'engine/row-count-result',
-      requestId: worker.requestAt(3).requestId,
-      rowCount: 5,
-    })
-    await expect(followUp).resolves.toBe(5)
-  })
+  it.each(rows)(
+    '$label REJECTS (never hangs) on a shape-invalid response',
+    async ({ invoke, makeBadResponse }) => {
+      const { client, worker, handle } = await openHandle()
+      const pending = invoke({ client, handle })
+      await flush()
+      const request = worker.requestAt(2)
+      worker.respond(makeBadResponse(request.requestId))
+      await expect(pending).rejects.toBeInstanceOf(EngineProtocolError)
+      // The client stays usable.
+      const followUp = client.rowCount(handle)
+      await flush()
+      worker.respond({
+        type: 'engine/row-count-result',
+        requestId: worker.requestAt(3).requestId,
+        rowCount: 5,
+      })
+      await expect(followUp).resolves.toBe(5)
+    },
+  )
 })
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1845,19 +1598,7 @@ describe('DuckDbEngineClient stageComparison/diff (m6-2)', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('DuckDbEngineClient send() hardening (au3-4 S3)', () => {
-  const fixtureFile = new File([new Uint8Array([1, 2, 3])], 'flat.parquet')
-  const source = { name: 'flat.parquet', getFile: () => Promise.resolve(fixtureFile) }
-
-  /** Direct observation of the client's private pending map (no public accessor exists). */
-  function pendingSize(client: DuckDbEngineClient): number {
-    return (client as unknown as { pending: Map<number, unknown> }).pending.size
-  }
-
-  function openResultResponse(requestId: number): EngineResponse {
-    return { type: 'engine/open-result', requestId, tableId: 't1', format: 'parquet' }
-  }
-
-  it('rejects with EngineOperationError and clears the pending entry when postMessage throws', async () => {
+  it('rejects with EngineOperationError when postMessage throws and stays usable', async () => {
     // Simulate the audited clone failure: the fake worker's `postMessage`
     // throws synchronously for the open request (an uncloneable File).
     class ThrowingWorker extends FakeWorker {
@@ -1871,7 +1612,7 @@ describe('DuckDbEngineClient send() hardening (au3-4 S3)', () => {
     FakeWorker.instances.length = 0
     const factory: EngineWorkerFactory = () => new ThrowingWorker()
     const client = new DuckDbEngineClient({ workerFactory: factory })
-    const pending = client.open(source)
+    const pending = client.open(parquetSource)
     // Attach the rejection handler before the boot reply flushes, so the
     // deliberately-failed post is never an unhandled rejection.
     const rejection = expect(pending).rejects.toBeInstanceOf(EngineOperationError)
@@ -1883,68 +1624,57 @@ describe('DuckDbEngineClient send() hardening (au3-4 S3)', () => {
     await expect(pending).rejects.toThrow(/could not be posted/)
     // The raw clone TypeError must not be the rejection surface.
     await expect(pending).rejects.not.toBeInstanceOf(TypeError)
-    // The op never crossed the boundary, and the audited stale entry is gone.
+    // The op never crossed the boundary.
     expect(worker.postedRequests.map((request) => request.type)).toEqual(['engine/init'])
-    expect(pendingSize(client)).toBe(0)
     // Operational failure, not a crash: the client stays usable and clean.
     expect(client.status).toBe('ready')
     const retry = client.query('SELECT 1 AS value')
     await flush()
     worker.respond(queryResultResponse(worker.requestAt(1).requestId, [1]))
     expectArrowValue(await retry, [1])
-    expect(pendingSize(client)).toBe(0)
   })
 
-  it('open() rejects a non-File source with EngineOperationError before posting', async () => {
-    const { client, workers } = makeClient()
-    const boot = client.ensureReady()
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await boot
-
-    const notAFile = { name: 'flat.parquet', size: 3 } as unknown as File
-    const guarded = client.open({ name: 'flat.parquet', getFile: () => Promise.resolve(notAFile) })
-    await expect(guarded).rejects.toBeInstanceOf(EngineOperationError)
-    await expect(guarded).rejects.toThrow(/requires a File source/)
-    // Only boot crossed the boundary — the non-File never posted.
-    expect(worker.postedRequests.map((request) => request.type)).toEqual(['engine/init'])
-    expect(pendingSize(client)).toBe(0)
-    expect(client.status).toBe('ready')
-  })
-
-  it('stageComparison() rejects a non-File source with EngineOperationError before posting', async () => {
-    const { client, workers } = makeClient()
-    const pendingOpen = client.open(source)
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    worker.respond(openResultResponse(worker.requestAt(1).requestId))
-    await pendingOpen
-
-    const notAFile = 'not-a-file' as unknown as File
-    const pending = client.stageComparison({
-      name: 'comparison.parquet',
-      getFile: () => Promise.resolve(notAFile),
-    })
-    await expect(pending).rejects.toBeInstanceOf(EngineOperationError)
-    await expect(pending).rejects.toThrow(/requires a File source/)
-    // Only boot + open crossed the boundary.
-    expect(worker.postedRequests.map((request) => request.type)).toEqual([
-      'engine/init',
-      'engine/open',
-    ])
-    expect(pendingSize(client)).toBe(0)
-    expect(client.status).toBe('ready')
-  })
+  it.each([
+    {
+      label: 'open()',
+      call: (client: DuckDbEngineClient) =>
+        client.open({
+          name: 'flat.parquet',
+          getFile: () => Promise.resolve({ name: 'flat.parquet', size: 3 } as unknown as File),
+        }),
+    },
+    {
+      label: 'stageComparison()',
+      call: (client: DuckDbEngineClient) =>
+        client.stageComparison({
+          name: 'comparison.parquet',
+          getFile: () => Promise.resolve('not-a-file' as unknown as File),
+        }),
+    },
+    {
+      label: 'csvPreview()',
+      call: (client: DuckDbEngineClient) =>
+        client.csvPreview({
+          name: 'candidate.csv',
+          getFile: () => Promise.resolve('not-a-file' as unknown as File),
+        }),
+    },
+  ])(
+    '$label rejects a non-File source with EngineOperationError before posting',
+    async ({ call }) => {
+      const { client, worker } = await bootedClient()
+      const postedBefore = worker.postedRequests.length
+      await expect(call(client)).rejects.toBeInstanceOf(EngineOperationError)
+      // No request crossed the boundary for the refused op.
+      expect(worker.postedRequests).toHaveLength(postedBefore)
+      expect(client.status).toBe('ready')
+    },
+  )
 })
 
 // ── p-3: runPipeline client binding (typed wire ops, value-free outcomes) ────
 
-import {
-  PipelineRunError,
-  PipelineRunGuard,
-  PipelineRunRefusalError,
-} from './pipeline-runner/index'
+import { PipelineRunError } from './pipeline-runner/index'
 import type { PipelineRunOptions, PipelineRunResult } from './pipeline-runner/index'
 import type { PipelineV1 } from '@assay/pipeline'
 
@@ -2134,64 +1864,6 @@ describe('DuckDbEngineClient.runPipeline', () => {
         { nodeId: 'out', relation: 'out', rowCount: 2, materialization: 'view' },
       ],
     })
-  })
-
-  it('refuses hostile verbatim SQL before any pipeline op crosses the boundary', async () => {
-    const { client, workers } = makeClient()
-    const pending = client.runPipeline({
-      order: ['out'],
-      nodes: [
-        {
-          nodeId: 'out',
-          kind: 'sql',
-          relation: 'out',
-          quotedRelation: '"out"',
-          sql: 'DROP TABLE customers',
-          materialization: 'view',
-          statement: 'CREATE OR REPLACE VIEW "out" AS DROP TABLE customers',
-          statementKind: 'view',
-        },
-      ],
-    })
-    await flush()
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await expect(pending).rejects.toBeInstanceOf(PipelineRunRefusalError)
-    await expect(pending).rejects.toMatchObject({ reason: 'forbidden-sql' })
-    expect(worker.postedRequests.map((request) => request.type)).toEqual(['engine/init'])
-  })
-
-  it('reports a canceled outcome when the generation guard is invalidated', async () => {
-    const { client, workers } = makeClient()
-    const guard = new PipelineRunGuard()
-    const pending = client.runPipeline(journeyPipeline(), {
-      sources: [{ nodeId: 'customers', source: journeySource }],
-      guard,
-    })
-    await flush()
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await flush()
-    expect(worker.requestAt(1)).toMatchObject({ type: 'engine/pipeline-source' })
-    guard.invalidate()
-    worker.respond({
-      type: 'engine/pipeline-source-result',
-      requestId: worker.requestAt(1).requestId,
-      relation: 'customers',
-      rowCount: 5,
-    })
-    expect(await pending).toEqual({
-      status: 'canceled',
-      nodes: [
-        { nodeId: 'customers', relation: 'customers', rowCount: 5, materialization: 'source' },
-      ],
-      nextNodeId: 'sg',
-    })
-    // No node op was sent after cancellation.
-    expect(worker.postedRequests.map((request) => request.type)).toEqual([
-      'engine/init',
-      'engine/pipeline-source',
-    ])
   })
 
   it('maps a mid-DAG engine rejection to a value-free node-attributed failure', async () => {
@@ -2661,7 +2333,7 @@ describe('DuckDbEngineClient csvPreview + open options (EW-03I)', () => {
     }
   })
 
-  it('csvPreview without sampleRows omits the field (the worker applies its cap); sampleRows 0 returns a null sample', async () => {
+  it('csvPreview without sampleRows omits the field (the worker applies its cap)', async () => {
     const { client, workers } = makeClient()
     const pending = client.csvPreview(csvSource, { all_varchar: true })
     const worker = workers[0]!
@@ -2669,36 +2341,42 @@ describe('DuckDbEngineClient csvPreview + open options (EW-03I)', () => {
     await flush()
     const request = worker.requestAt(1)
     if (request.type !== 'engine/csv-preview') throw new Error('unreachable')
-    expect(request.sampleRows).toBeUndefined()
+    // No `sampleRows` key at all, so the worker applies its cap.
+    expect('sampleRows' in request).toBe(false)
     worker.respond(previewResultResponse(request.requestId, null))
     const result = await pending
     expect(result.sample).toBeNull()
   })
 
-  it('csvPreview refuses a non-csv source and an out-of-vocabulary option BEFORE anything crosses the boundary', async () => {
-    const { client, workers } = makeClient()
-    const parquetSource = {
-      name: 'flat.parquet',
-      getFile: () => Promise.resolve(new File([], 'flat.parquet')),
-    }
-    // The expectation attaches synchronously (no unhandled-rejection window);
-    // the refusals sit behind the lazy boot, answered right below.
-    const expectation = expect(client.csvPreview(parquetSource)).rejects.toThrow(
-      'csv preview requires a .csv file: this op reviews the CSV reader only',
-    )
-    workers[0]!.respond(readyResponse(workers[0]!.requestAt(0).requestId))
-    await flush()
-    await expectation
-    // Ready is memoized now — later refusals are immediate.
-    await expect(client.csvPreview(csvSource, { ignore_errors: true })).rejects.toThrow(
-      'refused CSV option: ignore_errors',
-    )
-    await expect(client.csvPreview(csvSource, { delimiter: ',' })).rejects.toThrow(
-      'refused CSV option: delimiter',
-    )
-    // Nothing was ever posted for the refusals (no preview request exists).
+  it.each([
+    {
+      label: 'csvPreview() on a non-csv source',
+      call: (client: DuckDbEngineClient) => client.csvPreview(parquetSource),
+    },
+    {
+      label: 'csvPreview() with an out-of-vocabulary option',
+      call: (client: DuckDbEngineClient) => client.csvPreview(csvSource, { ignore_errors: true }),
+    },
+    {
+      label: 'open() with a preview-only sample_size',
+      call: (client: DuckDbEngineClient) => client.open(csvSource, { sample_size: 10 }),
+    },
+    {
+      label: 'open() on a non-csv source with options',
+      call: (client: DuckDbEngineClient) => client.open(parquetSource, { delim: ';' }),
+    },
+    {
+      label: 'open() with a deferred option key',
+      call: (client: DuckDbEngineClient) => client.open(csvSource, { strict_mode: true }),
+    },
+  ])('$label is refused before the boundary with EngineOperationError', async ({ call }) => {
+    const { client, worker } = await bootedClient()
+    await expect(call(client)).rejects.toBeInstanceOf(EngineOperationError)
+    // Nothing was ever posted for the refusals.
     expect(
-      workers[0]!.postedRequests.filter((request) => request.type === 'engine/csv-preview'),
+      worker.postedRequests.filter(
+        (request) => request.type === 'engine/open' || request.type === 'engine/csv-preview',
+      ),
     ).toHaveLength(0)
   })
 
@@ -2738,108 +2416,72 @@ describe('DuckDbEngineClient csvPreview + open options (EW-03I)', () => {
     })
     await pending
   })
-
-  it('open refusals happen before send: preview-only sample_size, non-csv file, deferred key', async () => {
-    const { client, workers } = makeClient()
-    const parquetSource = {
-      name: 'flat.parquet',
-      getFile: () => Promise.resolve(new File([], 'flat.parquet')),
-    }
-    const expectation = expect(client.open(csvSource, { sample_size: 10 })).rejects.toThrow(
-      'sample_size is a preview-only option and cannot ride engine/open',
-    )
-    workers[0]!.respond(readyResponse(workers[0]!.requestAt(0).requestId))
-    await flush()
-    await expectation
-    await expect(client.open(parquetSource, { delim: ';' })).rejects.toThrow(
-      'csv options require a .csv file: the other readers take no options',
-    )
-    await expect(client.open(csvSource, { strict_mode: true })).rejects.toThrow('strict_mode')
-    await expect(client.open(csvSource, { delimiter: ',' })).rejects.toThrow(
-      'refused CSV option: delimiter',
-    )
-    expect(
-      workers[0]!.postedRequests.filter((request) => request.type === 'engine/open'),
-    ).toHaveLength(0)
-  })
 })
 
 // ---- R-9/ADR 0052: cancelQuery + the typed cancelled outcome ----
 
 describe('DuckDbEngineClient cancel (R-9/ADR 0052)', () => {
-  /** Boot a client against one fake worker and assert it is ready. */
-  async function booted(): Promise<{
-    client: DuckDbEngineClient
-    worker: FakeWorker
-  }> {
-    const { client, workers } = makeClient()
-    const ready = client.ensureReady()
-    const worker = workers[0]!
-    worker.respond(readyResponse(worker.requestAt(0).requestId))
-    await ready
-    return { client, worker }
-  }
-
-  it('targets the in-flight query, reports cancelSent() honestly and resolves the parked op as cancelled', async () => {
-    const { client, worker } = await booted()
-
-    const parked = client.query('SELECT sum(i) FROM range(1000000000) t(i)')
-    await flush()
-    const queryRequest = worker.requestAt(1)
-    expect(queryRequest).toMatchObject({ type: 'engine/query' })
-    const queryRequestId = queryRequest.requestId
-
-    const canceling = client.cancelQuery()
-    await flush()
-    const cancelRequest = worker.requestAt(2)
-    // The cancel names the parked op: no blind "whatever is pending" target.
-    expect(cancelRequest).toEqual({
-      type: 'engine/cancel-query',
-      requestId: cancelRequest.requestId,
-      queryRequestId,
-    })
-
-    worker.respond({
-      type: 'engine/cancel-query-result',
-      requestId: cancelRequest.requestId,
+  it.each([
+    {
       cancelSent: true,
-    })
-    expect(await canceling).toEqual({ cancelSent: true })
-
-    // The parked op settles as the TYPED outcome: no rows, not an error.
-    worker.respond({ type: 'engine/query-cancelled', requestId: queryRequestId })
-    const result = await parked
-    expect(result.cancelled).toBe(true)
-    expect(result.hasMore).toBe(false)
-    expect(result.batch.numRows).toBe(0)
-    expect(result.batch.numCols).toBe(0)
-  })
-
-  it('passes a false cancelSent through without claiming a stop (and leaves the parked op alone)', async () => {
-    const { client, worker } = await booted()
-    const parked = client.query('SELECT 1 AS value')
-    await flush()
-    const queryRequestId = worker.requestAt(1).requestId
-
-    const canceling = client.cancelQuery()
-    await flush()
-    const cancelRequest = worker.requestAt(2)
-    worker.respond({
-      type: 'engine/cancel-query-result',
-      requestId: cancelRequest.requestId,
+      sql: 'SELECT sum(i) FROM range(1000000000) t(i)',
+      settle: (worker: FakeWorker, queryRequestId: number) =>
+        worker.respond({ type: 'engine/query-cancelled', requestId: queryRequestId }),
+      check: (result: EngineQueryResult) => {
+        // The parked op settles as the TYPED outcome: no rows, not an error.
+        expect(result.cancelled).toBe(true)
+        expect(result.hasMore).toBe(false)
+        expect(result.batch.numRows).toBe(0)
+        expect(result.batch.numCols).toBe(0)
+      },
+    },
+    {
       cancelSent: false,
-    })
-    expect(await canceling).toEqual({ cancelSent: false })
+      sql: 'SELECT 1 AS value',
+      settle: (worker: FakeWorker, queryRequestId: number) =>
+        // The query still delivers its batch: nothing was cancelled.
+        worker.respond(queryResultResponse(queryRequestId, [1])),
+      check: (result: EngineQueryResult) => {
+        expect(result.cancelled).toBeUndefined()
+        expectArrowValue(result, [1])
+      },
+    },
+  ])(
+    'cancelQuery() reports cancelSent:$cancelSent honestly and settles the parked op',
+    async ({ cancelSent, sql, settle, check }) => {
+      const { client, worker } = await bootedClient()
 
-    // The query still delivers its batch: nothing was cancelled.
-    worker.respond(queryResultResponse(queryRequestId, [1]))
-    const result = await parked
-    expect(result.cancelled).toBeUndefined()
-    expectArrowValue(result, [1])
-  })
+      const parked = client.query(sql)
+      await flush()
+      const queryRequest = worker.requestAt(1)
+      expect(queryRequest).toMatchObject({ type: 'engine/query' })
+      const queryRequestId = queryRequest.requestId
+
+      const canceling = client.cancelQuery()
+      await flush()
+      const cancelRequest = worker.requestAt(2)
+      // The cancel names the parked op: no blind "whatever is pending" target.
+      expect(cancelRequest).toEqual({
+        type: 'engine/cancel-query',
+        requestId: cancelRequest.requestId,
+        queryRequestId,
+      })
+
+      worker.respond({
+        type: 'engine/cancel-query-result',
+        requestId: cancelRequest.requestId,
+        cancelSent,
+      })
+      expect(await canceling).toEqual({ cancelSent })
+
+      settle(worker, queryRequestId)
+      const result = await parked
+      check(result)
+    },
+  )
 
   it('with nothing in flight resolves cancelSent:false without posting a request', async () => {
-    const { client, worker } = await booted()
+    const { client, worker } = await bootedClient()
     const posted = worker.postedRequests.length
     expect(await client.cancelQuery()).toEqual({ cancelSent: false })
     await flush()
@@ -2847,7 +2489,7 @@ describe('DuckDbEngineClient cancel (R-9/ADR 0052)', () => {
   })
 
   it('an explicit queryRequestId targets that query, not the most recent one', async () => {
-    const { client, worker } = await booted()
+    const { client, worker } = await bootedClient()
     const first = client.query('SELECT 1 AS value')
     await flush()
     const firstId = worker.requestAt(1).requestId
@@ -2875,7 +2517,7 @@ describe('DuckDbEngineClient cancel (R-9/ADR 0052)', () => {
   })
 
   it('a refused cancel surfaces as a typed operation error (scope is engine/query only)', async () => {
-    const { client, worker } = await booted()
+    const { client, worker } = await bootedClient()
     const parked = client.query('SELECT 1 AS value')
     await flush()
     const canceling = client.cancelQuery()

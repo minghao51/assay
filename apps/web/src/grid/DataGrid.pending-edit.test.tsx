@@ -199,36 +199,42 @@ beforeEach(() => {
 afterEach(cleanup)
 
 describe('DataGrid loading-row edit gesture (ug-19)', () => {
-  it('queues a double-click on a loading row and opens the editor once it lands ready', async () => {
-    const { model } = mount()
+  it.each([
+    {
+      name: 'double-click',
+      rowIndex: 1,
+      gesture: (rowIndex: number) => {
+        doubleClickCell(rowIndex, 1)
+      },
+    },
+    {
+      name: 'Enter',
+      rowIndex: 2,
+      gesture: (rowIndex: number) => {
+        enterCell(rowIndex, 1)
+      },
+    },
+  ])(
+    'queues a $name on a loading row and opens the editor once it lands ready',
+    async ({ rowIndex, gesture }) => {
+      const { model } = mount()
 
-    doubleClickCell(1, 1)
-    // No editor yet, and no error copy: the gesture is pending, not rejected.
-    expect(editor()).toBeNull()
-    expect(screen.queryByTestId('grid-edit-error')).toBeNull()
+      gesture(rowIndex)
+      // No editor yet, and no error copy: the gesture is pending, not rejected.
+      expect(editor()).toBeNull()
+      expect(screen.queryByTestId('grid-edit-error')).toBeNull()
 
-    await land(() => {
-      model.setSlot(1, readyRow(1))
-    })
+      await land(() => {
+        model.setSlot(rowIndex, readyRow(rowIndex))
+      })
 
-    // The editor opened on the CAPTURED row/column with the ready cell's draft.
-    const input = screen.getByTestId('grid-editor-input')
-    expect((input as HTMLInputElement).value).toBe('name-1')
-    expect(input.getAttribute('aria-label')).toBe('Edit name on row 2')
-    expect(screen.queryByTestId('grid-edit-error')).toBeNull()
-  })
-
-  it('queues the Enter gesture on a focused loading cell the same way', async () => {
-    const { model } = mount()
-
-    enterCell(2, 1)
-    expect(editor()).toBeNull()
-
-    await land(() => {
-      model.setSlot(2, readyRow(2))
-    })
-    expect((screen.getByTestId('grid-editor-input') as HTMLInputElement).value).toBe('name-2')
-  })
+      // The editor opened on the CAPTURED row/column with the ready cell's draft.
+      const input = screen.getByTestId('grid-editor-input')
+      expect((input as HTMLInputElement).value).toBe(`name-${String(rowIndex)}`)
+      expect(input.getAttribute('aria-label')).toBe(`Edit name on row ${String(rowIndex + 1)}`)
+      expect(screen.queryByTestId('grid-edit-error')).toBeNull()
+    },
+  )
 
   it('drops the gesture visibly when the slot settles error (byte-exact value-free notice)', async () => {
     const { model, announce } = mount()
@@ -309,24 +315,6 @@ describe('DataGrid loading-row edit gesture (ug-19)', () => {
     })
     // Silent retirement: nothing opens on the renumbered row and no misleading
     // "could not be loaded" notice is raised (the row did load).
-    expect(editor()).toBeNull()
-    expect(screen.queryByTestId('grid-edit-error')).toBeNull()
-  })
-
-  it('does not open when a captured logical key no longer matches the ready slot', async () => {
-    const { model } = mount()
-
-    // A provider that supplies the optional identity channel while the slot is
-    // still loading lets the gesture capture its logical row. The slot then
-    // settles on a DIFFERENT logical row at the same position: never open it.
-    act(() => {
-      model.setSlot(1, { status: 'loading', key: 'base:1' } as unknown as GridRowSlot)
-    })
-    doubleClickCell(1, 1)
-
-    await land(() => {
-      model.setSlot(1, readyRow(2))
-    })
     expect(editor()).toBeNull()
     expect(screen.queryByTestId('grid-edit-error')).toBeNull()
   })

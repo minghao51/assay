@@ -4,30 +4,14 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EngineTableHandle } from '@assay/engine-duckdb'
 import { TelemetryProvider } from '../telemetry/TelemetryContext'
-import type { WebTelemetryRuntime } from '../telemetry/runtime'
 import { ProfilePanel } from './ProfilePanel'
+import { fakeRuntime } from '../testing/fake-runtime'
 
 const h = vi.hoisted(() => ({ profile: vi.fn() }))
 
 vi.mock('../lib/engine', () => ({
   engineClient: { profile: h.profile },
 }))
-
-function fakeRuntime(): WebTelemetryRuntime {
-  return {
-    surface: 'web',
-    hardOff: false,
-    endpointConfigured: true,
-    emit: vi.fn(),
-    flush: vi.fn(async () => undefined),
-    getPreference: () => 'on',
-    setPreference: vi.fn(),
-    isEnabledNow: () => true,
-    shouldShowDisclosure: () => false,
-    markDisclosureShown: vi.fn(),
-    dispose: vi.fn(),
-  }
-}
 
 const FILTER_PROPS = {
   onFilterValue: () => undefined,
@@ -49,30 +33,18 @@ beforeEach(() => {
 })
 
 describe('ProfilePanel telemetry — profile_run (design §2/Appendix C)', () => {
-  it('emits success with the column-count bucket', async () => {
-    h.profile.mockResolvedValue({
-      rowCount: 1,
-      columns: [{ name: 'id', type: 'BIGINT', kind: 'other', nullCount: 0, distinctCount: 1 }],
-    })
-    const runtime = fakeRuntime()
-    render(
-      <TelemetryProvider runtime={runtime}>
-        <ProfilePanel handle={HANDLE} stagedCount={0} {...FILTER_PROPS} />
-      </TelemetryProvider>,
-    )
-    fireEvent.click(screen.getByTestId('profile-toggle'))
-    fireEvent.click(screen.getByTestId('profile-run'))
-    await waitFor(() => {
-      expect(runtime.emit).toHaveBeenCalledWith('profile_run', {
-        column_count_bucket: '1_10',
-        duration_bucket: 'lt_50ms',
-        outcome: 'success',
+  it.each<[string, 'success' | 'error', string]>([
+    ['emits success with the column-count bucket', 'success', '1_10'],
+    ['emits error with the zero bucket', 'error', 'zero'],
+  ])('%s', async (_label, outcome, bucket) => {
+    if (outcome === 'success') {
+      h.profile.mockResolvedValue({
+        rowCount: 1,
+        columns: [{ name: 'id', type: 'BIGINT', kind: 'other', nullCount: 0, distinctCount: 1 }],
       })
-    })
-  })
-
-  it('emits error with the zero bucket', async () => {
-    h.profile.mockRejectedValue(new Error('engine down'))
+    } else {
+      h.profile.mockRejectedValue(new Error('engine down'))
+    }
     const runtime = fakeRuntime()
     render(
       <TelemetryProvider runtime={runtime}>
@@ -83,9 +55,9 @@ describe('ProfilePanel telemetry — profile_run (design §2/Appendix C)', () =>
     fireEvent.click(screen.getByTestId('profile-run'))
     await waitFor(() => {
       expect(runtime.emit).toHaveBeenCalledWith('profile_run', {
-        column_count_bucket: 'zero',
+        column_count_bucket: bucket,
         duration_bucket: 'lt_50ms',
-        outcome: 'error',
+        outcome,
       })
     })
   })

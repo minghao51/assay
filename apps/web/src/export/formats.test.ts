@@ -10,36 +10,59 @@ import { EXPORT_FORMATS, exportFormatInfo } from './formats'
  * engine's worker assembles it with apache-arrow's `tableToIPC` default,
  * `RecordBatchStreamWriter` — no `ARROW1` file magic), and it is the one
  * format the open flow cannot read back.
+ *
+ * The per-format advertisement (MIME, description, stable order, extension)
+ * is pinned as literal rows so each format names itself on a failure.
  */
+const FORMAT_ROWS: readonly {
+  readonly format: 'parquet' | 'csv' | 'jsonl' | 'json' | 'arrow'
+  readonly mime: string
+  readonly descriptionContains: readonly string[]
+}[] = [
+  {
+    format: 'parquet',
+    mime: 'application/vnd.apache.parquet',
+    descriptionContains: ['Columnar binary'],
+  },
+  {
+    format: 'csv',
+    mime: 'text/csv',
+    descriptionContains: ['apostrophe'],
+  },
+  {
+    format: 'jsonl',
+    mime: 'application/x-ndjson',
+    descriptionContains: ['One JSON object per line'],
+  },
+  {
+    format: 'json',
+    mime: 'application/json',
+    descriptionContains: ['single JSON array'],
+  },
+  {
+    format: 'arrow',
+    mime: 'application/vnd.apache.arrow.stream',
+    descriptionContains: ['stream', 'other tools', 'cannot re-open'],
+  },
+]
+
 describe('export format metadata — honest advertisement', () => {
-  it('advertises the arrow export as an IPC stream, not the file container', () => {
-    expect(exportFormatInfo('arrow').mimeType).toBe('application/vnd.apache.arrow.stream')
-  })
-
-  it('describes arrow as an interchange stream Assay cannot re-open', () => {
-    const arrow = exportFormatInfo('arrow')
-    expect(arrow.description).toContain('stream')
-    expect(arrow.description).toContain('other tools')
-    expect(arrow.description).toContain('cannot re-open')
-  })
-
-  it('keeps the human MIME types for the re-openable formats', () => {
-    expect(exportFormatInfo('parquet').mimeType).toBe('application/vnd.apache.parquet')
-    expect(exportFormatInfo('csv').mimeType).toBe('text/csv')
-    expect(exportFormatInfo('jsonl').mimeType).toBe('application/x-ndjson')
-    expect(exportFormatInfo('json').mimeType).toBe('application/json')
-  })
+  it.each(FORMAT_ROWS)(
+    'advertises $format with its honest MIME type and description',
+    ({ format, mime, descriptionContains }) => {
+      const info = exportFormatInfo(format)
+      expect(info.mimeType).toBe(mime)
+      for (const expected of descriptionContains) expect(info.description).toContain(expected)
+    },
+  )
 
   it('covers every engine format, in stable display order, with matching extensions', () => {
-    expect(EXPORT_FORMATS.map((info) => info.format)).toEqual([
-      'parquet',
-      'csv',
-      'jsonl',
-      'json',
-      'arrow',
+    expect(EXPORT_FORMATS.map((info) => [info.format, info.extension])).toEqual([
+      ['parquet', 'parquet'],
+      ['csv', 'csv'],
+      ['jsonl', 'jsonl'],
+      ['json', 'json'],
+      ['arrow', 'arrow'],
     ])
-    for (const info of EXPORT_FORMATS) {
-      expect(info.extension).toBe(info.format)
-    }
   })
 })

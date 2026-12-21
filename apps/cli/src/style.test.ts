@@ -89,32 +89,38 @@ const ISSUE_REPORT: DiffCommandReport = {
 }
 
 describe('shouldUseColor — pipe contract, then FORCE_COLOR/NO_COLOR on a TTY', () => {
-  it('falls back to the stream TTY when neither env var is set', () => {
-    expect(shouldUseColor({ isTTY: true, env: {} })).toBe(true)
-    expect(shouldUseColor({ isTTY: false, env: {} })).toBe(false)
-  })
-
-  it('never colors a non-TTY, even with FORCE_COLOR (piped output wins)', () => {
-    expect(shouldUseColor({ isTTY: false, env: { FORCE_COLOR: '1' } })).toBe(false)
-    expect(shouldUseColor({ isTTY: false, env: { FORCE_COLOR: '3' } })).toBe(false)
-    expect(shouldUseColor({ isTTY: false, env: { FORCE_COLOR: '' } })).toBe(false)
-  })
-
-  it('NO_COLOR disables on a TTY for ANY value, including the empty string', () => {
-    expect(shouldUseColor({ isTTY: true, env: { NO_COLOR: '1' } })).toBe(false)
-    expect(shouldUseColor({ isTTY: true, env: { NO_COLOR: 'anything' } })).toBe(false)
-    expect(shouldUseColor({ isTTY: true, env: { NO_COLOR: '' } })).toBe(false)
-  })
-
-  it('FORCE_COLOR=0/false/empty disables a TTY; any other FORCE_COLOR beats NO_COLOR', () => {
-    expect(shouldUseColor({ isTTY: true, env: { FORCE_COLOR: '0' } })).toBe(false)
-    expect(shouldUseColor({ isTTY: true, env: { FORCE_COLOR: 'false' } })).toBe(false)
-    // An empty FORCE_COLOR is an explicit off, not "unset".
-    expect(shouldUseColor({ isTTY: true, env: { FORCE_COLOR: '' } })).toBe(false)
-    expect(shouldUseColor({ isTTY: true, env: { FORCE_COLOR: '', NO_COLOR: '1' } })).toBe(false)
-    // Any other explicit value wins over NO_COLOR (force-color precedence).
-    expect(shouldUseColor({ isTTY: true, env: { FORCE_COLOR: '1', NO_COLOR: '1' } })).toBe(true)
-    expect(shouldUseColor({ isTTY: true, env: { FORCE_COLOR: '3' } })).toBe(true)
+  it.each([
+    ['TTY falls back to the stream TTY when neither env var is set', true, {}, true],
+    ['non-TTY without env vars stays plain', false, {}, false],
+    [
+      'never colors a non-TTY, even with FORCE_COLOR=1 (piped output wins)',
+      false,
+      { FORCE_COLOR: '1' },
+      false,
+    ],
+    [
+      'never colors a non-TTY, even with FORCE_COLOR=3 (piped output wins)',
+      false,
+      { FORCE_COLOR: '3' },
+      false,
+    ],
+    ['never colors a non-TTY, even with an empty FORCE_COLOR', false, { FORCE_COLOR: '' }, false],
+    ['NO_COLOR=1 disables on a TTY', true, { NO_COLOR: '1' }, false],
+    ['NO_COLOR=anything disables on a TTY', true, { NO_COLOR: 'anything' }, false],
+    ['NO_COLOR empty string disables on a TTY', true, { NO_COLOR: '' }, false],
+    ['FORCE_COLOR=0 disables a TTY', true, { FORCE_COLOR: '0' }, false],
+    ['FORCE_COLOR=false disables a TTY', true, { FORCE_COLOR: 'false' }, false],
+    ['empty FORCE_COLOR is an explicit off, not unset', true, { FORCE_COLOR: '' }, false],
+    [
+      'empty FORCE_COLOR still loses to nothing while NO_COLOR is set',
+      true,
+      { FORCE_COLOR: '', NO_COLOR: '1' },
+      false,
+    ],
+    ['any other FORCE_COLOR beats NO_COLOR', true, { FORCE_COLOR: '1', NO_COLOR: '1' }, true],
+    ['FORCE_COLOR=3 colors a TTY', true, { FORCE_COLOR: '3' }, true],
+  ] as const)('%s', (_name, isTTY, env, expected) => {
+    expect(shouldUseColor({ isTTY, env })).toBe(expected)
   })
 })
 

@@ -30,6 +30,18 @@ interface Handlers {
   onChoose: ReturnType<typeof vi.fn>
 }
 
+const HANDLER_KEYS = ['onStay', 'onExport', 'onChoose'] as const
+
+const HANDLER_ROWS: readonly {
+  readonly name: string
+  readonly testId: string
+  readonly handler: (typeof HANDLER_KEYS)[number]
+}[] = [
+  { name: 'Stay', testId: 'replace-stay', handler: 'onStay' },
+  { name: 'Export', testId: 'replace-export', handler: 'onExport' },
+  { name: 'Choose', testId: 'replace-choose', handler: 'onChoose' },
+]
+
 function mount(): Handlers {
   const handlers: Handlers = {
     onStay: vi.fn(),
@@ -73,22 +85,37 @@ describe('WF-06 ReplaceGuard — one native modal', () => {
 
   it('renders C2–C7 byte-exactly, in the approved order', () => {
     mount()
-    expect(screen.getByTestId('replace-guard-staged').textContent).toBe(APPROVED.staged)
-    expect(screen.getByTestId('replace-guard-export').textContent).toBe(APPROVED.exportBody)
-    expect(screen.getByTestId('replace-guard-stays').textContent).toBe(APPROVED.stays)
-    expect(screen.getByTestId('replace-stay').textContent).toBe(APPROVED.stay)
-    expect(screen.getByTestId('replace-export').textContent).toBe(APPROVED.export)
-    expect(screen.getByTestId('replace-choose').textContent).toBe(APPROVED.choose)
-
-    const body = dialog().textContent ?? ''
-    const at = (needle: string): number => body.indexOf(needle)
-    expect(at(APPROVED.title)).toBe(0)
-    expect(at(APPROVED.staged)).toBeGreaterThan(at(APPROVED.title))
-    expect(at(APPROVED.exportBody)).toBeGreaterThan(at(APPROVED.staged))
-    expect(at(APPROVED.stays)).toBeGreaterThan(at(APPROVED.exportBody))
-    expect(at(APPROVED.stay)).toBeGreaterThan(at(APPROVED.stays))
-    expect(at(APPROVED.export)).toBeGreaterThan(at(APPROVED.stay))
-    expect(at(APPROVED.choose)).toBeGreaterThan(at(APPROVED.export))
+    const title = document.getElementById('replace-guard-title')
+    expect(title).not.toBeNull()
+    const ordered = [
+      title as HTMLElement,
+      screen.getByTestId('replace-guard-staged'),
+      screen.getByTestId('replace-guard-export'),
+      screen.getByTestId('replace-guard-stays'),
+      screen.getByTestId('replace-stay'),
+      screen.getByTestId('replace-export'),
+      screen.getByTestId('replace-choose'),
+    ]
+    // Independent literals, in the approved reading order.
+    expect(ordered.map((node) => node.textContent)).toEqual([
+      APPROVED.title,
+      APPROVED.staged,
+      APPROVED.exportBody,
+      APPROVED.stays,
+      APPROVED.stay,
+      APPROVED.export,
+      APPROVED.choose,
+    ])
+    // The title is the dialog's first element, and each copy node precedes the
+    // next in DOM order (document position, not substring index).
+    expect(dialog().firstElementChild).toBe(ordered[0])
+    for (let index = 0; index < ordered.length - 1; index += 1) {
+      const current = ordered[index]!
+      const next = ordered[index + 1]!
+      expect(current.compareDocumentPosition(next) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(
+        Node.DOCUMENT_POSITION_FOLLOWING,
+      )
+    }
   })
 
   it('prints no pending-change count and no filename/count vocabulary', () => {
@@ -98,20 +125,14 @@ describe('WF-06 ReplaceGuard — one native modal', () => {
     expect(text).not.toMatch(/\.(parquet|csv|jsonl|json)\b/)
   })
 
-  it('invokes Stay, Export and Choose from their own controls', () => {
+  it.each(HANDLER_ROWS)('invokes $name from its own control', ({ testId, handler }) => {
     const handlers = mount()
     act(() => {
-      fireEvent.click(screen.getByTestId('replace-stay'))
+      fireEvent.click(screen.getByTestId(testId))
     })
-    act(() => {
-      fireEvent.click(screen.getByTestId('replace-export'))
-    })
-    act(() => {
-      fireEvent.click(screen.getByTestId('replace-choose'))
-    })
-    expect(handlers.onStay).toHaveBeenCalledTimes(1)
-    expect(handlers.onExport).toHaveBeenCalledTimes(1)
-    expect(handlers.onChoose).toHaveBeenCalledTimes(1)
+    for (const key of HANDLER_KEYS) {
+      expect(handlers[key]).toHaveBeenCalledTimes(key === handler ? 1 : 0)
+    }
   })
 
   it('treats the native cancel (Escape) as Stay and never closes itself', () => {

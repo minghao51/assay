@@ -419,13 +419,18 @@ describe('property — key inference over generated and hostile profiles (seeded
 })
 
 describe('totality — revoked/all-traps Proxies in every position of every new entry point', () => {
-  const hostileFixtures = [makeRevokedProxy(), makeAllTrapsProxy()]
+  const hostileFixtures = [
+    { label: 'revoked Proxy', hostile: makeRevokedProxy() },
+    { label: 'all-traps Proxy', hostile: makeAllTrapsProxy() },
+  ]
   const healthySchema = [{ name: 'x', type: 'DOUBLE' }]
   const healthyKeys = ['x']
   const healthyOptions = { relationA: 'ra', relationB: 'rb' }
 
-  it('compileRowDiffPlan: each argument hostile, separately', () => {
-    for (const hostile of hostileFixtures) {
+  it.each(hostileFixtures)(
+    '$label: compileRowDiffPlan, inferRowDiffKeys, keyTypesCompatible and describeRowDiffBindingError stay total in every argument position',
+    ({ hostile }) => {
+      // compileRowDiffPlan: each argument hostile, separately
       const positions = {
         schemaA: [hostile, healthySchema, healthyKeys, healthyOptions],
         schemaB: [healthySchema, hostile, healthyKeys, healthyOptions],
@@ -442,20 +447,16 @@ describe('totality — revoked/all-traps Proxies in every position of every new 
             args[3] as never,
           )
         }).not.toThrow()
-        expect(result?.ok).toBe(false) // a hostile argument cannot silently bind
+        expect(result?.ok, `${name} hostile must not silently bind`).toBe(false) // a hostile argument cannot silently bind
         if (result !== undefined && !result.ok) {
           for (const error of result.errors) {
             expect(KNOWN_CODES.has(error.code)).toBe(true)
             expect(describeRowDiffBindingError(error).length).toBeGreaterThan(0)
           }
         }
-        void name
       }
-    }
-  })
 
-  it('inferRowDiffKeys / keyTypesCompatible / describeRowDiffBindingError: hostile arguments degrade', () => {
-    for (const hostile of hostileFixtures) {
+      // inferRowDiffKeys / keyTypesCompatible / describeRowDiffBindingError: hostile arguments degrade
       expect(() =>
         inferRowDiffKeys(hostile as never, { rowCount: 2, columns: [] } as never),
       ).not.toThrow()
@@ -471,6 +472,6 @@ describe('totality — revoked/all-traps Proxies in every position of every new 
       expect(keyTypesCompatible('BIGINT', hostile as never)).toBe(false)
       // the error renderer stays total over a hostile error object
       expect(describeRowDiffBindingError(hostile as never)).toContain('(unreadable)')
-    }
-  })
+    },
+  )
 })

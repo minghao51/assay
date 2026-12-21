@@ -103,32 +103,39 @@ describe('SchemaPanel aggregate cast-pending prop (WF-06 S-A2-4)', () => {
     ) as HTMLElement
   }
 
-  it('disables and marks ONLY the pending column', () => {
-    renderWith(new Set(['a']))
-    const renameA = controls('a')
-    const renameB = controls('b')
-    expect(renameA.hasAttribute('disabled')).toBe(true)
-    expect(renameB.hasAttribute('disabled')).toBe(false)
-    expect(
-      document.querySelector('[data-testid="column-cast-pending"][data-col-name="a"]'),
-    ).not.toBeNull()
-    expect(
-      document.querySelector('[data-testid="column-cast-pending"][data-col-name="b"]'),
-    ).toBeNull()
-    // Two pending columns are both disabled (the aggregate case).
-    cleanup()
-    renderWith(new Set(['a', 'b']))
-    expect(controls('a').hasAttribute('disabled')).toBe(true)
-    expect(controls('b').hasAttribute('disabled')).toBe(true)
-    expect(document.querySelectorAll('[data-testid="column-cast-pending"]')).toHaveLength(2)
-  })
+  const PENDING_ROWS: readonly {
+    readonly label: string
+    readonly pending: ReadonlySet<string> | undefined
+    readonly disabled: readonly string[]
+    readonly marked: readonly string[]
+  }[] = [
+    { label: 'omitted', pending: undefined, disabled: [], marked: [] },
+    { label: 'an empty set', pending: new Set<string>(), disabled: [], marked: [] },
+    { label: 'one pending column', pending: new Set(['a']), disabled: ['a'], marked: ['a'] },
+    {
+      label: 'two pending columns',
+      pending: new Set(['a', 'b']),
+      disabled: ['a', 'b'],
+      marked: ['a', 'b'],
+    },
+  ]
 
-  it('treats an omitted or empty set as "no check running"', () => {
-    renderWith()
-    expect(controls('a').hasAttribute('disabled')).toBe(false)
-    expect(document.querySelector('[data-testid="column-cast-pending"]')).toBeNull()
-    cleanup()
-    renderWith(new Set())
-    expect(controls('a').hasAttribute('disabled')).toBe(false)
-  })
+  it.each(PENDING_ROWS)(
+    'disables and marks only the pending columns when castPendingColumns is $label',
+    ({ pending, disabled, marked }) => {
+      renderWith(pending)
+      for (const column of ['a', 'b']) {
+        expect(controls(column).hasAttribute('disabled'), column).toBe(disabled.includes(column))
+        expect(
+          document.querySelector(
+            `[data-testid="column-cast-pending"][data-col-name="${column}"]`,
+          ) !== null,
+          column,
+        ).toBe(marked.includes(column))
+      }
+      expect(document.querySelectorAll('[data-testid="column-cast-pending"]')).toHaveLength(
+        marked.length,
+      )
+    },
+  )
 })

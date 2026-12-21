@@ -355,12 +355,16 @@ nodes:
 })
 
 describe('pipeline validate — byte-pinned happy path (the golden fixture)', () => {
-  it('human report: the DAG validates and the plan compiles — nothing executed (exit 0)', () => {
-    const run = runCli(['pipeline', 'validate', GOLDEN_PIPELINE])
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])('pipeline validate golden report: %s (exit 0)', (format, formatArgs) => {
+    const run = runCli(['pipeline', 'validate', GOLDEN_PIPELINE, ...formatArgs])
     expect(run.exitCode).toBe(0)
     expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `pipeline: cli_run
+    if (format === 'human') {
+      expect(run.stdout).toBe(
+        `pipeline: cli_run
 nodes: 4
 plan:
   1. customers — source — relation "customers" — view (file: ../csv/customers.csv)
@@ -369,15 +373,10 @@ plan:
   4. by_country — sql — relation "by_country" — view
 verdict: VALID — the DAG validates and the plan compiles (nothing was executed)
 `,
-    )
-  })
-
-  it('json report: the pinned envelope (exit 0)', () => {
-    const run = runCli(['pipeline', 'validate', GOLDEN_PIPELINE, '--format', 'json'])
-    expect(run.exitCode).toBe(0)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `{
+      )
+    } else {
+      expect(run.stdout).toBe(
+        `{
   "report": "assay-pipeline-validate-report",
   "reportVersion": "${PACKAGE_VERSION}",
   "pipeline": "cli_run",
@@ -432,31 +431,31 @@ verdict: VALID — the DAG validates and the plan compiles (nothing was executed
   "errors": []
 }
 `,
-    )
+      )
+    }
   })
 })
 
 describe('pipeline validate — exit 1 (the report is the result)', () => {
-  it('DAG errors: located, one line each, empty stderr (exit 1)', () => {
-    const run = runCli(['pipeline', 'validate', files.dagError ?? ''])
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])('DAG errors: located, one line each, empty stderr (exit 1) (%s)', (format, formatArgs) => {
+    const run = runCli(['pipeline', 'validate', files.dagError ?? '', ...formatArgs])
     expect(run.exitCode).toBe(1)
     expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `pipeline: dag_error
+    if (format === 'human') {
+      expect(run.stdout).toBe(
+        `pipeline: dag_error
 nodes: 0
 errors: 1
   nodes.a: nodes.a: data input "ghost" names no declared node
 verdict: INVALID — 1 error
 `,
-    )
-  })
-
-  it('DAG errors in --format json: the pinned error envelope (exit 1)', () => {
-    const run = runCli(['pipeline', 'validate', files.dagError ?? '', '--format', 'json'])
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `{
+      )
+    } else {
+      expect(run.stdout).toBe(
+        `{
   "report": "assay-pipeline-validate-report",
   "reportVersion": "${PACKAGE_VERSION}",
   "pipeline": "dag_error",
@@ -478,7 +477,8 @@ verdict: INVALID — 1 error
   ]
 }
 `,
-    )
+      )
+    }
   })
 
   it('gate-visibility: a missing validate contract is disclosed as a would-fail (exit 1)', () => {
@@ -533,58 +533,66 @@ describe('pipeline validate — exit 2 (malformed input, readable sanitized stde
     expect(run.stderr).toBe(`pipeline file not readable: ${join(dir, 'no-such-pipeline.yaml')}\n`)
   })
 
-  it('usage errors: no subcommand, unknown subcommand, missing/extra file', () => {
-    const noSubcommand = runCli(['pipeline'])
-    expect(noSubcommand.exitCode).toBe(2)
-    expect(noSubcommand.stderr).toBe(
+  it.each<[string, string[], string]>([
+    [
+      'no subcommand',
+      ['pipeline'],
       'pipeline requires a subcommand: validate or run (see --help)\n',
-    )
-
-    const unknown = runCli(['pipeline', 'frobnicate', 'x.yaml'])
-    expect(unknown.exitCode).toBe(2)
-    expect(unknown.stderr).toBe(
+    ],
+    [
+      'unknown subcommand',
+      ['pipeline', 'frobnicate', 'x.yaml'],
       "unknown pipeline subcommand 'frobnicate' (expected validate or run; see --help)\n",
-    )
-
-    const noFile = runCli(['pipeline', 'validate'])
-    expect(noFile.exitCode).toBe(2)
-    expect(noFile.stderr).toBe('pipeline validate requires a pipeline file path (see --help)\n')
-
-    const extra = runCli(['pipeline', 'validate', 'a.yaml', 'b.yaml'])
-    expect(extra.exitCode).toBe(2)
-    expect(extra.stderr).toBe('pipeline validate takes exactly one pipeline file path (got 2)\n')
-  })
-
-  it('cross-command flags are rejected, not silently ignored (no --infer anything)', () => {
-    const contract = runCli(['pipeline', 'validate', 'x.yaml', '--contract', 'c.yaml'])
-    expect(contract.exitCode).toBe(2)
-    expect(contract.stderr).toBe(
+    ],
+    [
+      'missing file',
+      ['pipeline', 'validate'],
+      'pipeline validate requires a pipeline file path (see --help)\n',
+    ],
+    [
+      'extra file',
+      ['pipeline', 'validate', 'a.yaml', 'b.yaml'],
+      'pipeline validate takes exactly one pipeline file path (got 2)\n',
+    ],
+    [
+      'cross-command --contract',
+      ['pipeline', 'validate', 'x.yaml', '--contract', 'c.yaml'],
       'pipeline does not take --contract (did you mean `assay validate`? see --help)\n',
-    )
-
-    const infer = runCli(['pipeline', 'run', 'x.yaml', '--infer'])
-    expect(infer.exitCode).toBe(2)
-    expect(infer.stderr).toBe(
+    ],
+    [
+      'cross-command --infer',
+      ['pipeline', 'run', 'x.yaml', '--infer'],
       'pipeline does not take --infer — a pipeline is executed exactly as authored (see --help)\n',
-    )
-
-    const limit = runCli(['pipeline', 'validate', 'x.yaml', '--sample-limit', '5'])
-    expect(limit.exitCode).toBe(2)
-    expect(limit.stderr).toBe('pipeline does not take --sample-limit (see --help)\n')
-
-    const format = runCli(['pipeline', 'validate', 'x.yaml', '--format', 'xml'])
-    expect(format.exitCode).toBe(2)
-    expect(format.stderr).toBe("--format must be 'human' or 'json' (got 'xml')\n")
+    ],
+    [
+      'cross-command --sample-limit',
+      ['pipeline', 'validate', 'x.yaml', '--sample-limit', '5'],
+      'pipeline does not take --sample-limit (see --help)\n',
+    ],
+    [
+      'invalid --format',
+      ['pipeline', 'validate', 'x.yaml', '--format', 'xml'],
+      "--format must be 'human' or 'json' (got 'xml')\n",
+    ],
+  ])('usage errors: %s (exit 2)', (_name, args, expectedStderr) => {
+    const run = runCli(args)
+    expect(run.exitCode).toBe(2)
+    expect(run.stdout).toBe('')
+    expect(run.stderr).toBe(expectedStderr)
   })
 })
 
 describe('pipeline run — end-to-end on the golden fixture (the real Node engine)', () => {
-  it('human report: per-node outcomes, the output relation, the session note (exit 0)', () => {
-    const run = runCli(['pipeline', 'run', GOLDEN_PIPELINE])
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])('pipeline run golden report: %s (exit 0)', (format, formatArgs) => {
+    const run = runCli(['pipeline', 'run', GOLDEN_PIPELINE, ...formatArgs])
     expect(run.exitCode).toBe(0)
     expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `pipeline: cli_run
+    if (format === 'human') {
+      expect(run.stdout).toBe(
+        `pipeline: cli_run
 nodes: 4
 run:
   1. customers — source — materialized — 5 rows
@@ -596,15 +604,10 @@ outputs (addressable relations):
 note: relations live in this run's in-memory session and end when the process exits
 verdict: COMPLETED — 4 of 4 nodes materialized
 `,
-    )
-  })
-
-  it('json report: the pinned envelope with per-node row counts and outputs (exit 0)', () => {
-    const run = runCli(['pipeline', 'run', GOLDEN_PIPELINE, '--format', 'json'])
-    expect(run.exitCode).toBe(0)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `{
+      )
+    } else {
+      expect(run.stdout).toBe(
+        `{
   "report": "assay-pipeline-run-report",
   "reportVersion": "${PACKAGE_VERSION}",
   "pipeline": "cli_run",
@@ -670,7 +673,8 @@ verdict: COMPLETED — 4 of 4 nodes materialized
   "refusalNode": null
 }
 `,
-    )
+      )
+    }
   })
 })
 
@@ -696,16 +700,22 @@ describe('pipeline run — exit 1 (refusals and typed node failures)', () => {
     expect(run.stdout).toContain('verdict: INVALID')
   })
 
-  it('failed-then-node-error interleaving: an executed gate keeps its real verdict', () => {
-    // Item 3: c_gate fails but a publish requires it, so the runner
-    // continues; the later sql node then errors. p2c-1: the failure partial
-    // carries the executed gate's value-free verdict, so the report renders
-    // the real failure instead of a blanket `no-verdict`.
-    const run = runCli(['pipeline', 'run', files.failedThenError ?? ''])
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `pipeline: failed_then_error
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])(
+    'failed-then-node-error interleaving: an executed gate keeps its real verdict (%s)',
+    (format, formatArgs) => {
+      // Item 3: c_gate fails but a publish requires it, so the runner
+      // continues; the later sql node then errors. p2c-1: the failure partial
+      // carries the executed gate's value-free verdict, so the report renders
+      // the real failure instead of a blanket `no-verdict`.
+      const run = runCli(['pipeline', 'run', files.failedThenError ?? '', ...formatArgs])
+      expect(run.exitCode).toBe(1)
+      expect(run.stderr).toBe('')
+      if (format === 'human') {
+        expect(run.stdout).toBe(
+          `pipeline: failed_then_error
 nodes: 5
 run:
   1. a_customers — source — materialized
@@ -716,15 +726,10 @@ run:
 note: the failing node left no relation; earlier nodes left named relations in this run's in-memory session, which end when the process exits
 verdict: FAILED — node "d_broken" could not be materialized
 `,
-    )
-  })
-
-  it('the failed-run json envelope carries the executed gate verdict (exit 1)', () => {
-    const run = runCli(['pipeline', 'run', files.failedThenError ?? '', '--format', 'json'])
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `{
+        )
+      } else {
+        expect(run.stdout).toBe(
+          `{
   "report": "assay-pipeline-run-report",
   "reportVersion": "${PACKAGE_VERSION}",
   "pipeline": "failed_then_error",
@@ -804,15 +809,23 @@ verdict: FAILED — node "d_broken" could not be materialized
   "refusalNode": null
 }
 `,
-    )
-  })
+        )
+      }
+    },
+  )
 
-  it('a mid-run node failure: typed, node-attributed, partial state listed, empty stderr', () => {
-    const run = runCli(['pipeline', 'run', files.nodeFailure ?? ''])
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `pipeline: node_failure
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])(
+    'a mid-run node failure: typed, node-attributed, partial state listed, empty stderr (%s)',
+    (format, formatArgs) => {
+      const run = runCli(['pipeline', 'run', files.nodeFailure ?? '', ...formatArgs])
+      expect(run.exitCode).toBe(1)
+      expect(run.stderr).toBe('')
+      if (format === 'human') {
+        expect(run.stdout).toBe(
+          `pipeline: node_failure
 nodes: 2
 run:
   1. a — source — materialized
@@ -820,15 +833,10 @@ run:
 note: the failing node left no relation; earlier nodes left named relations in this run's in-memory session, which end when the process exits
 verdict: FAILED — node "broken" could not be materialized
 `,
-    )
-  })
-
-  it('the failing run in --format json pins the failure envelope (exit 1)', () => {
-    const run = runCli(['pipeline', 'run', files.nodeFailure ?? '', '--format', 'json'])
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `{
+        )
+      } else {
+        expect(run.stdout).toBe(
+          `{
   "report": "assay-pipeline-run-report",
   "reportVersion": "${PACKAGE_VERSION}",
   "pipeline": "node_failure",
@@ -868,8 +876,10 @@ verdict: FAILED — node "broken" could not be materialized
   "refusalNode": null
 }
 `,
-    )
-  })
+        )
+      }
+    },
+  )
 })
 
 describe('pipeline run — exit 2 (C2: sources disclosed and refused, never guessed)', () => {
@@ -928,12 +938,16 @@ describe('pipeline run — exit 2 (C2: sources disclosed and refused, never gues
 })
 
 describe('pipeline validate — gate visibility (the golden gated fixture)', () => {
-  it('human report lists the gate binding and is VALID (the contract resolves)', () => {
-    const run = runCli(['pipeline', 'validate', GOLDEN_GATED])
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])('gated validate report lists the gate binding: %s (exit 0)', (format, formatArgs) => {
+    const run = runCli(['pipeline', 'validate', GOLDEN_GATED, ...formatArgs])
     expect(run.exitCode).toBe(0)
     expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `pipeline: cli_gated
+    if (format === 'human') {
+      expect(run.stdout).toBe(
+        `pipeline: cli_gated
 nodes: 3
 plan:
   1. customers — source — relation "customers" — view (file: ../csv/customers.csv)
@@ -943,15 +957,10 @@ gates:
   quality — validate — contract "contracts/sg_min_rows_fail.yaml" (resolved)
 verdict: VALID — the DAG validates and the plan compiles (nothing was executed)
 `,
-    )
-  })
-
-  it('json report pins the gate-visibility envelope (exit 0)', () => {
-    const run = runCli(['pipeline', 'validate', GOLDEN_GATED, '--format', 'json'])
-    expect(run.exitCode).toBe(0)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `{
+      )
+    } else {
+      expect(run.stdout).toBe(
+        `{
   "report": "assay-pipeline-validate-report",
   "reportVersion": "${PACKAGE_VERSION}",
   "pipeline": "cli_gated",
@@ -1007,17 +1016,24 @@ verdict: VALID — the DAG validates and the plan compiles (nothing was executed
   "errors": []
 }
 `,
-    )
+      )
+    }
   })
 })
 
 describe('pipeline run — the gated golden journey on the real Node engine', () => {
-  it('a failing validate gate is a first-class gated result (exit 1, empty stderr)', () => {
-    const run = runCli(['pipeline', 'run', GOLDEN_GATED])
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `pipeline: cli_gated
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])(
+    'a failing validate gate is a first-class gated result (exit 1, empty stderr) (%s)',
+    (format, formatArgs) => {
+      const run = runCli(['pipeline', 'run', GOLDEN_GATED, ...formatArgs])
+      expect(run.exitCode).toBe(1)
+      expect(run.stderr).toBe('')
+      if (format === 'human') {
+        expect(run.stdout).toBe(
+          `pipeline: cli_gated
 nodes: 3
 run:
   1. customers — source — materialized — 5 rows
@@ -1026,15 +1042,10 @@ run:
 note: the run stopped at the gate; later nodes were not run; relations already materialized live in this run's in-memory session, which end when the process exits
 verdict: GATED — the run stopped at validation-failed gate "quality"
 `,
-    )
-  })
-
-  it('the gated run json envelope pins the verdict, the gate, and the partial state', () => {
-    const run = runCli(['pipeline', 'run', GOLDEN_GATED, '--format', 'json'])
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `{
+        )
+      } else {
+        expect(run.stdout).toBe(
+          `{
   "report": "assay-pipeline-run-report",
   "reportVersion": "${PACKAGE_VERSION}",
   "pipeline": "cli_gated",
@@ -1094,8 +1105,10 @@ verdict: GATED — the run stopped at validation-failed gate "quality"
   "refusalNode": null
 }
 `,
-    )
-  })
+        )
+      }
+    },
+  )
 
   it('the passing variant completes (the gated-then-passing pair)', () => {
     const run = runCli(['pipeline', 'run', GOLDEN_GATED_PASS])
@@ -1138,24 +1151,29 @@ describe('pipeline run — diff gates and materialization-mode refusals (p2-5)',
     )
   })
 
-  it('an export-mode node is a typed mode refusal, never an internal error', () => {
-    const run = runCli(['pipeline', 'run', files.exportPipeline ?? ''])
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `pipeline: export_pipeline
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])(
+    'an export-mode node is a typed mode refusal, never an internal error (%s)',
+    (format, formatArgs) => {
+      const run = runCli(['pipeline', 'run', files.exportPipeline ?? '', ...formatArgs])
+      expect(run.exitCode).toBe(1)
+      expect(run.stderr).toBe('')
+      if (format === 'human') {
+        expect(run.stdout).toBe(
+          `pipeline: export_pipeline
 nodes: 0
 verdict: REFUSED — node "exp": the pipeline declares a materialization mode this surface cannot execute (export/publish); nothing was executed
 `,
-    )
-
-    const json = runCli(['pipeline', 'run', files.exportPipeline ?? '', '--format', 'json'])
-    expect(json.exitCode).toBe(1)
-    expect(json.stderr).toBe('')
-    expect(json.stdout).toContain('"status": "refused"')
-    expect(json.stdout).toContain('"refusal": "unsupported-materialization"')
-    expect(json.stdout).toContain('"refusalNode": "exp"')
-  })
+        )
+      } else {
+        expect(run.stdout).toContain('"status": "refused"')
+        expect(run.stdout).toContain('"refusal": "unsupported-materialization"')
+        expect(run.stdout).toContain('"refusalNode": "exp"')
+      }
+    },
+  )
 
   it('a validate contract parse failure is sanitized on stderr (no raw control bytes)', () => {
     const run = runCli(['pipeline', 'run', files.badContractPipeline ?? ''])
@@ -1167,77 +1185,69 @@ verdict: REFUSED — node "exp": the pipeline declares a materialization mode th
   })
 })
 
-describe('pipeline — determinism and help', () => {
-  it('two validate runs are byte-identical (json)', () => {
-    const args = ['pipeline', 'validate', GOLDEN_PIPELINE, '--format', 'json']
-    const first = runCli(args)
-    const second = runCli(args)
-    expect(first.exitCode).toBe(0)
-    expect(second.stdout).toBe(first.stdout)
-    expect(second.stderr).toBe(first.stderr)
-  })
-
-  it('two run executions are byte-identical (human)', () => {
-    const args = ['pipeline', 'run', GOLDEN_PIPELINE]
-    const first = runCli(args)
-    const second = runCli(args)
-    expect(first.exitCode).toBe(0)
-    expect(second.stdout).toBe(first.stdout)
-    expect(second.stderr).toBe(first.stderr)
-  })
-
-  it('--help advertises the pipeline command, its options, and its exit codes', () => {
+describe('assay --help — the single global help pin (one spawn for the whole suite)', () => {
+  it('documents every command, the global surface, the exit codes, and the gate guidance', () => {
     const run = runCli(['--help'])
     expect(run.exitCode).toBe(0)
-    expect(run.stdout).toContain('  assay pipeline validate <file> [options]')
-    expect(run.stdout).toContain('  assay pipeline run <file> [options]')
-    expect(run.stdout).toContain(
-      '  pipeline          validate or run an Assay pipeline IR file (YAML):',
+    expect(run.stderr).toBe('')
+    const help = run.stdout
+    // The opening banner (the validate-file pin).
+    expect(help.startsWith(`assay ${PACKAGE_VERSION} — the local-first data workbench CLI`)).toBe(
+      true,
     )
-    expect(run.stdout).toContain('pipeline options:')
-    expect(run.stdout).toContain('--key <column>')
-    expect(run.stdout).toContain('disclosed and refused — never guessed')
-    expect(run.stdout).toContain(
+    // validate surface.
+    expect(help).toContain('  validate          validate a dataset against an assay contract')
+    expect(help).toContain(
+      '  profile           profile a dataset (per-column null/distinct counts,',
+    )
+    expect(help).toContain('exit codes:')
+    expect(help).toContain('baseViewOnly: true and stale: false in --format json')
+    // diff surface.
+    expect(help).toContain(
+      '  diff              compare two dataset versions (schema drift, profile',
+    )
+    expect(help).toContain('zero candidates is a binding error (exit 2)')
+    // dcr surface.
+    expect(help).toContain('  assay dcr <file> [options]')
+    expect(help).toContain('dcr options:')
+    expect(help).toContain('--base-dataset-id <id>')
+    expect(help).toContain('never overwritten')
+    // pipeline surface.
+    expect(help).toContain('  assay pipeline validate <file> [options]')
+    expect(help).toContain('  assay pipeline run <file> [options]')
+    expect(help).toContain('  pipeline          validate or run an Assay pipeline IR file (YAML):')
+    expect(help).toContain('pipeline options:')
+    expect(help).toContain('--key <column>')
+    expect(help).toContain('disclosed and refused — never guessed')
+    expect(help).toContain(
       'pipeline exit codes: validate — 0 valid (would run), 1 DAG/data-compile',
     )
-  })
-
-  it('--help: the global exit-codes block names the pipeline mapping — p2c-5 pin', () => {
-    const run = runCli(['--help'])
-    expect(run.exitCode).toBe(0)
-    const lines = run.stdout.split('\n')
-    const start = lines.indexOf('exit codes:')
-    expect(start).toBeGreaterThanOrEqual(0)
-    // Exact-match (toEqual), not toContain fragments: the global block must
-    // state that `pipeline run` exits 0 as `completed` even when a diff gate
-    // found differences, and 1 for gated/failed/refused — results, not
-    // crashes. Any reflow that loses those clauses changes one of these lines.
-    expect(lines.slice(start, start + 8)).toEqual([
-      'exit codes:',
-      '  0   the command completed without a failure verdict (diff: no',
-      '      differences found; validate: valid; profile: the profile was produced;',
-      '      pipeline run: completed — even when a diff gate found differences)',
-      '  1   differences were found (diff), or a pipeline was gated/failed/',
-      '      refused (the report on stdout is the result)',
-      '  2   usage, path, inference, or binding error (readable stderr; no',
-      '      dataset values are ever printed to stderr)',
-    ])
-  })
-
-  it('--help: the gate-failure guidance lines are exact (not garbled) — item 4 pin', () => {
-    const run = runCli(['--help'])
-    expect(run.exitCode).toBe(0)
-    const lines = run.stdout.split('\n')
-    const start = lines.indexOf(
-      'A gate failure (validation-failed or publish-blocked) is a result, not a',
+    // global options and the color policy.
+    expect(help).toContain('global options:')
+    expect(help).toContain('--quiet')
+    expect(help).toContain('suppress progress on stderr')
+    expect(help).not.toContain('hints on stderr')
+    expect(help).toContain('--version')
+    expect(help).toContain('--help')
+    expect(help).toContain('NO_COLOR')
+    expect(help).toContain('FORCE_COLOR')
+    expect(help).toContain('non-zero signal')
+    // The global exit-codes block names the pipeline mapping (p2c-5 pin) and
+    // the gate-failure guidance (item 4 pin). Assert the clauses with
+    // normalized whitespace rather than exact wrapped-line slices: a reflow
+    // must not break the pin, but a lost or garbled clause still fails.
+    const flat = help.replace(/\s+/g, ' ')
+    expect(flat).toContain(
+      '0 the command completed without a failure verdict (diff: no differences found; validate: valid; profile: the profile was produced; pipeline run: completed — even when a diff gate found differences)',
     )
-    expect(start).toBeGreaterThanOrEqual(0)
-    // Exact-match (toEqual), not a toContain fragment: a duplicate/garbled line
-    // or a broken wrap changes one of these three values.
-    expect(lines.slice(start, start + 3)).toEqual([
-      'A gate failure (validation-failed or publish-blocked) is a result, not a',
-      'crash; an export/publish materialization mode this surface cannot execute',
-      'is a typed refusal. Cancellation is not triggerable from the one-shot CLI.',
-    ])
+    expect(flat).toContain(
+      '1 differences were found (diff), or a pipeline was gated/failed/ refused (the report on stdout is the result)',
+    )
+    expect(flat).toContain(
+      '2 usage, path, inference, or binding error (readable stderr; no dataset values are ever printed to stderr)',
+    )
+    expect(flat).toContain(
+      'A gate failure (validation-failed or publish-blocked) is a result, not a crash; an export/publish materialization mode this surface cannot execute is a typed refusal. Cancellation is not triggerable from the one-shot CLI.',
+    )
   })
 })

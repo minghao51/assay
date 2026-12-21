@@ -9,18 +9,44 @@ import { scaleTopKBars } from './topk-bars'
  * and degenerate inputs degrade without throwing.
  */
 describe('scaleTopKBars', () => {
-  it('scales each bar relative to the largest count', () => {
-    expect(
-      scaleTopKBars([
+  it.each<
+    [
+      string,
+      Array<{ value: string; count: number }>,
+      Array<{ value: string; count: number; fraction: number }>,
+    ]
+  >([
+    [
+      'scales each bar relative to the largest count',
+      [
         { value: 'SG', count: 2 },
         { value: 'US', count: 2 },
         { value: 'DE', count: 1 },
-      ]),
-    ).toEqual([
-      { value: 'SG', count: 2, fraction: 1 },
-      { value: 'US', count: 2, fraction: 1 },
-      { value: 'DE', count: 1, fraction: 0.5 },
-    ])
+      ],
+      [
+        { value: 'SG', count: 2, fraction: 1 },
+        { value: 'US', count: 2, fraction: 1 },
+        { value: 'DE', count: 1, fraction: 0.5 },
+      ],
+    ],
+    [
+      'a single entry spans the full track',
+      [{ value: 'only', count: 7 }],
+      [{ value: 'only', count: 7, fraction: 1 }],
+    ],
+    [
+      'fractions stay in [0,1] for skewed counts',
+      [
+        { value: 'big', count: 1000 },
+        { value: 'small', count: 1 },
+      ],
+      [
+        { value: 'big', count: 1000, fraction: 1 },
+        { value: 'small', count: 1, fraction: 0.001 },
+      ],
+    ],
+  ])('%s', (_label, entries, expected) => {
+    expect(scaleTopKBars(entries)).toEqual(expected)
   })
 
   it('preserves the engine’s count-descending / value-ascending order untouched', () => {
@@ -30,20 +56,6 @@ describe('scaleTopKBars', () => {
       { value: 'c', count: 3 },
     ]
     expect(scaleTopKBars(entries).map((bar) => bar.value)).toEqual(['a', 'b', 'c'])
-  })
-
-  it('a single entry spans the full track', () => {
-    expect(scaleTopKBars([{ value: 'only', count: 7 }])).toEqual([
-      { value: 'only', count: 7, fraction: 1 },
-    ])
-  })
-
-  it('fractions stay in [0,1] for skewed counts', () => {
-    const bars = scaleTopKBars([
-      { value: 'big', count: 1000 },
-      { value: 'small', count: 1 },
-    ])
-    expect(bars.map((bar) => bar.fraction)).toEqual([1, 0.001])
   })
 
   it('an empty top-k produces no bars', () => {

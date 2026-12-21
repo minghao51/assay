@@ -11,34 +11,63 @@ import { parseArgs } from './args.js'
 import { CliError } from './errors.js'
 
 describe('args — the total parser', () => {
-  it('parses --quiet as a global boolean and keeps positionals intact', () => {
-    const invocation = parseArgs(['validate', 'data.csv', '--contract', 'c.yaml', '--quiet'])
-    expect(invocation.command).toBe('validate')
-    expect(invocation.positionals).toEqual(['data.csv'])
-    expect(invocation.flags.quiet).toBe(true)
-    expect(invocation.flags.contract).toBe('c.yaml')
-  })
+  interface BooleanFlagRow {
+    readonly token: string
+    readonly flag: 'quiet' | 'noTelemetry'
+    readonly set: readonly string[]
+    readonly setCommand: string
+    readonly setPositionals: readonly string[]
+    readonly setFlags: Readonly<Record<string, unknown>>
+    readonly defaultArgv: readonly string[]
+    readonly trailing?: readonly string[]
+    readonly trailingPositionals?: readonly string[]
+    readonly rejected: readonly string[]
+  }
 
-  it('--quiet defaults false and refuses a value (it is a boolean)', () => {
-    expect(parseArgs(['diff', 'a.csv', 'b.csv', '--key', 'id']).flags.quiet).toBe(false)
-    expect(() => parseArgs(['--quiet=true'])).toThrow(CliError)
-    // A following token is never consumed by the boolean — it stays positional.
-    const invocation = parseArgs(['profile', 'data.csv', '--quiet', 'extra'])
-    expect(invocation.flags.quiet).toBe(true)
-    expect(invocation.positionals).toEqual(['data.csv', 'extra'])
-  })
+  it.each<BooleanFlagRow>([
+    {
+      token: '--quiet',
+      flag: 'quiet',
+      set: ['validate', 'data.csv', '--contract', 'c.yaml', '--quiet'],
+      setCommand: 'validate',
+      setPositionals: ['data.csv'],
+      setFlags: { contract: 'c.yaml' },
+      defaultArgv: ['diff', 'a.csv', 'b.csv', '--key', 'id'],
+      trailing: ['profile', 'data.csv', '--quiet', 'extra'],
+      trailingPositionals: ['data.csv', 'extra'],
+      rejected: ['--quiet=true'],
+    },
+    {
+      token: '--no-telemetry',
+      flag: 'noTelemetry',
+      set: ['profile', 'data.csv', '--no-telemetry'],
+      setCommand: 'profile',
+      setPositionals: ['data.csv'],
+      setFlags: {},
+      defaultArgv: ['profile', 'data.csv'],
+      rejected: ['--no-telemetry=true'],
+    },
+  ])(
+    '$token is a global boolean: parses true, defaults false, refuses a value, never consumes',
+    (row) => {
+      const parsed = parseArgs(row.set)
+      expect(parsed.flags[row.flag]).toBe(true)
+      expect(parsed.command).toBe(row.setCommand)
+      expect(parsed.positionals).toEqual(row.setPositionals)
+      expect(parsed.flags).toMatchObject(row.setFlags)
+      expect(parseArgs(row.defaultArgv).flags[row.flag]).toBe(false)
+      if (row.trailing !== undefined) {
+        const trailing = parseArgs(row.trailing)
+        expect(trailing.flags[row.flag]).toBe(true)
+        expect(trailing.positionals).toEqual(row.trailingPositionals)
+      }
+      expect(() => parseArgs(row.rejected)).toThrow(CliError)
+    },
+  )
 
   it('-- makes the rest positional verbatim, so --quiet after it is inert', () => {
     const invocation = parseArgs(['validate', '--', '--quiet', '-weird.csv'])
     expect(invocation.positionals).toEqual(['--quiet', '-weird.csv'])
     expect(invocation.flags.quiet).toBe(false)
-  })
-
-  it('parses --no-telemetry as a global boolean and refuses a value', () => {
-    expect(parseArgs(['profile', 'data.csv']).flags.noTelemetry).toBe(false)
-    const invocation = parseArgs(['profile', 'data.csv', '--no-telemetry'])
-    expect(invocation.flags.noTelemetry).toBe(true)
-    expect(invocation.positionals).toEqual(['data.csv'])
-    expect(() => parseArgs(['--no-telemetry=true'])).toThrow(CliError)
   })
 })

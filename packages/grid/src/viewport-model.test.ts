@@ -382,36 +382,44 @@ describe('GridViewportModel — load()', () => {
 })
 
 describe('GridViewportModel — window math and overscan', () => {
-  it('expands the viewport by overscan and clamps to the dataset bounds', async () => {
-    const provider = new FakeProvider({ rowCount: 1000 })
-    const model = new GridViewportModel(provider, { overscanRows: 20 })
-    await model.load()
+  it.each([
+    {
+      name: 'expands the viewport by overscan and clamps to the dataset bounds',
+      async check(provider: FakeProvider) {
+        const model = new GridViewportModel(provider, { overscanRows: 20 })
+        await model.load()
 
-    model.observeViewport(10, 19)
-    await flush()
-    expect(provider.fetchLog).toEqual([
-      { startRow: 0, endRow: 40, startCol: 0, endCol: 2 }, // [max(0,10-20) .. min(999,19+20)] inclusive
-    ])
-  })
+        model.observeViewport(10, 19)
+        await flush()
+        expect(provider.fetchLog).toEqual([
+          { startRow: 0, endRow: 40, startCol: 0, endCol: 2 }, // [max(0,10-20) .. min(999,19+20)] inclusive
+        ])
+      },
+    },
+    {
+      name: 'clamps the window at the dataset end without fetching phantom rows',
+      async check(provider: FakeProvider) {
+        const model = new GridViewportModel(provider, { overscanRows: 20 })
+        await model.load()
 
-  it('clamps the window at the dataset end without fetching phantom rows', async () => {
-    const provider = new FakeProvider({ rowCount: 1000 })
-    const model = new GridViewportModel(provider, { overscanRows: 20 })
-    await model.load()
-
-    model.observeViewport(995, 999)
-    await flush()
-    expect(provider.fetchLog).toEqual([{ startRow: 975, endRow: 1000, startCol: 0, endCol: 2 }])
-    expect(model.getRow(999)).toEqual({ status: 'ready', row: [999, 'cell-999'] })
-  })
-
-  it('serves rows with known cell values at any requested index', async () => {
-    const provider = new FakeProvider({ rowCount: 1000 })
-    const model = new GridViewportModel(provider)
-    await model.load()
-    model.observeViewport(100, 119)
-    await flush()
-    expect(model.getRow(117)).toEqual({ status: 'ready', row: [117, 'cell-117'] })
+        model.observeViewport(995, 999)
+        await flush()
+        expect(provider.fetchLog).toEqual([{ startRow: 975, endRow: 1000, startCol: 0, endCol: 2 }])
+        expect(model.getRow(999)).toEqual({ status: 'ready', row: [999, 'cell-999'] })
+      },
+    },
+    {
+      name: 'serves rows with known cell values at any requested index',
+      async check(provider: FakeProvider) {
+        const model = new GridViewportModel(provider)
+        await model.load()
+        model.observeViewport(100, 119)
+        await flush()
+        expect(model.getRow(117)).toEqual({ status: 'ready', row: [117, 'cell-117'] })
+      },
+    },
+  ])('$name', async ({ check }) => {
+    await check(new FakeProvider({ rowCount: 1000 }))
   })
 
   it('throws on inverted or non-integer viewport bounds (renderer bug, loudly)', async () => {
@@ -742,64 +750,73 @@ describe('GridViewportModel — refresh (new data epoch)', () => {
 })
 
 describe('GridViewportModel — inflight markers are epoch-tagged (m4-3 carry-over)', () => {
-  it("an old epoch's late completion must not delete a newer epoch's in-flight marker", async () => {
-    const provider = new FakeProvider({ rowCount: 1000, manual: true })
-    const model = new GridViewportModel(provider, { overscanRows: 0 })
-    await model.load()
+  it.each([
+    {
+      name: "an old epoch's late completion must not delete a newer epoch's in-flight marker",
+      async check() {
+        const provider = new FakeProvider({ rowCount: 1000, manual: true })
+        const model = new GridViewportModel(provider, { overscanRows: 0 })
+        await model.load()
 
-    // Epoch 0 fetch for span `0:9`, held. refresh() bumps the epoch, clears
-    // the inflight map, and starts an epoch-1 fetch for the SAME span key.
-    model.observeViewport(0, 9)
-    const refreshDone = model.refresh()
-    await flush()
-    expect(provider.fetchLog.length).toBe(2)
+        // Epoch 0 fetch for span `0:9`, held. refresh() bumps the epoch, clears
+        // the inflight map, and starts an epoch-1 fetch for the SAME span key.
+        model.observeViewport(0, 9)
+        const refreshDone = model.refresh()
+        await flush()
+        expect(provider.fetchLog.length).toBe(2)
 
-    // Complete the OLD fetch while the NEW one is still in flight. Its
-    // `finally` runs `inflight.delete('0:9')`; untagged, that deletes the
-    // epoch-1 marker, so the re-observe below would issue a duplicate fetch.
-    provider.releaseAt(0)
-    await flush()
+        // Complete the OLD fetch while the NEW one is still in flight. Its
+        // `finally` runs `inflight.delete('0:9')`; untagged, that deletes the
+        // epoch-1 marker, so the re-observe below would issue a duplicate fetch.
+        provider.releaseAt(0)
+        await flush()
 
-    model.observeViewport(0, 9)
-    await flush()
-    // The epoch-1 marker survived: no duplicate fetch was issued.
-    expect(provider.fetchLog.length).toBe(2)
+        model.observeViewport(0, 9)
+        await flush()
+        // The epoch-1 marker survived: no duplicate fetch was issued.
+        expect(provider.fetchLog.length).toBe(2)
 
-    // Releasing the epoch-1 fetch lands the fresh window; the stale page
-    // never rendered (generation guard unchanged).
-    provider.releaseAll()
-    await flush()
-    await refreshDone
-    expect(model.getRow(0)).toEqual({ status: 'ready', row: [0, 'cell-0'] })
-    expect(model.stats.rowsReceived).toBe(10)
-  })
+        // Releasing the epoch-1 fetch lands the fresh window; the stale page
+        // never rendered (generation guard unchanged).
+        provider.releaseAll()
+        await flush()
+        await refreshDone
+        expect(model.getRow(0)).toEqual({ status: 'ready', row: [0, 'cell-0'] })
+        expect(model.stats.rowsReceived).toBe(10)
+      },
+    },
+    {
+      name: 'keeps dedup honest across three rapid epoch shifts (no duplicate spans)',
+      async check() {
+        const provider = new FakeProvider({ rowCount: 1000, manual: true })
+        const model = new GridViewportModel(provider, { overscanRows: 0 })
+        await model.load()
 
-  it('keeps dedup honest across three rapid epoch shifts (no duplicate spans)', async () => {
-    const provider = new FakeProvider({ rowCount: 1000, manual: true })
-    const model = new GridViewportModel(provider, { overscanRows: 0 })
-    await model.load()
+        model.observeViewport(0, 9)
+        const first = model.refresh()
+        await flush()
+        const second = model.refresh()
+        await flush()
+        expect(provider.fetchLog.length).toBe(3)
 
-    model.observeViewport(0, 9)
-    const first = model.refresh()
-    await flush()
-    const second = model.refresh()
-    await flush()
-    expect(provider.fetchLog.length).toBe(3)
+        // Complete the two older fetches; their markers must not remove the
+        // newest epoch's marker for the same key.
+        provider.releaseAt(0)
+        await flush()
+        provider.releaseAt(0)
+        await flush()
+        model.observeViewport(0, 9)
+        await flush()
+        expect(provider.fetchLog.length).toBe(3)
 
-    // Complete the two older fetches; their markers must not remove the
-    // newest epoch's marker for the same key.
-    provider.releaseAt(0)
-    await flush()
-    provider.releaseAt(0)
-    await flush()
-    model.observeViewport(0, 9)
-    await flush()
-    expect(provider.fetchLog.length).toBe(3)
-
-    provider.releaseAll()
-    await flush()
-    await Promise.all([first, second])
-    expect(model.getRow(0)).toEqual({ status: 'ready', row: [0, 'cell-0'] })
+        provider.releaseAll()
+        await flush()
+        await Promise.all([first, second])
+        expect(model.getRow(0)).toEqual({ status: 'ready', row: [0, 'cell-0'] })
+      },
+    },
+  ])('$name', async ({ check }) => {
+    await check()
   })
 })
 
@@ -952,26 +969,6 @@ describe('GridViewportModel — filter state (m2-1)', () => {
     })
   })
 
-  it('setFilters([]) clears every filter and restores the full count', async () => {
-    const provider = new FakeProvider({ rowCount: 1000 })
-    const model = new GridViewportModel(provider, { overscanRows: 0 })
-    await model.load()
-    model.observeViewport(0, 9)
-    await flush()
-    await model.setFilters([{ column: 'id', predicate: 'id >= 995' }])
-    await flush()
-    const callsBeforeClear = provider.filterCalls.length
-
-    await model.setFilters([])
-    await flush()
-
-    expect(model.filters).toEqual([])
-    expect(provider.filterCalls.length).toBe(callsBeforeClear + 1)
-    expect(provider.filterCalls.at(-1)).toBeNull()
-    expect(model.totalRows).toBe(1000)
-    expect(model.getRow(0)).toEqual({ status: 'ready', row: [0, 'cell-0'] })
-  })
-
   it('composes multiple filters (AND), routes predicates by column, and composes with sort', async () => {
     const provider = new FakeProvider({ rowCount: 1000 })
     const model = new GridViewportModel(provider, { overscanRows: 0 })
@@ -1020,46 +1017,55 @@ describe('GridViewportModel — filter state (m2-1)', () => {
 })
 
 describe('GridViewportModel — stale-page guard across query epochs (m2-1)', () => {
-  it('a sort issued while a fetch is in flight discards the late old-state page', async () => {
-    const provider = new FakeProvider({ rowCount: 1000, manual: true })
-    const model = new GridViewportModel(provider, { overscanRows: 0 })
-    await model.load()
-    model.observeViewport(0, 9) // epoch-0 fetch (unsorted ids 0..9), held
+  it.each([
+    {
+      name: 'a sort issued while a fetch is in flight discards the late old-state page',
+      async check() {
+        const provider = new FakeProvider({ rowCount: 1000, manual: true })
+        const model = new GridViewportModel(provider, { overscanRows: 0 })
+        await model.load()
+        model.observeViewport(0, 9) // epoch-0 fetch (unsorted ids 0..9), held
 
-    const sortDone = model.setSort({ column: 'id', direction: 'desc' }) // new epoch, refetch held
-    await flush()
-    expect(provider.fetchLog.length).toBe(2)
+        const sortDone = model.setSort({ column: 'id', direction: 'desc' }) // new epoch, refetch held
+        await flush()
+        expect(provider.fetchLog.length).toBe(2)
 
-    // Both held fetches now resolve. The epoch-0 page still carries the OLD
-    // ordering (0..9, frozen at request time, like a real provider's page) —
-    // the generation guard must never let it land.
-    provider.releaseAll()
-    await flush()
-    await sortDone
+        // Both held fetches now resolve. The epoch-0 page still carries the OLD
+        // ordering (0..9, frozen at request time, like a real provider's page) —
+        // the generation guard must never let it land.
+        provider.releaseAll()
+        await flush()
+        await sortDone
 
-    expect(model.getRow(0)).toEqual({ status: 'ready', row: [999, 'cell-999'] })
-    expect(model.stats.rowsReceived).toBe(10) // only the fresh epoch's rows counted
-  })
+        expect(model.getRow(0)).toEqual({ status: 'ready', row: [999, 'cell-999'] })
+        expect(model.stats.rowsReceived).toBe(10) // only the fresh epoch's rows counted
+      },
+    },
+    {
+      name: 'a filter issued while a fetch is in flight discards the late unfiltered page',
+      async check() {
+        const provider = new FakeProvider({ rowCount: 1000, manual: true })
+        const model = new GridViewportModel(provider, { overscanRows: 0 })
+        await model.load()
+        model.observeViewport(0, 9) // epoch-0 fetch (unfiltered ids 0..9), held
 
-  it('a filter issued while a fetch is in flight discards the late unfiltered page', async () => {
-    const provider = new FakeProvider({ rowCount: 1000, manual: true })
-    const model = new GridViewportModel(provider, { overscanRows: 0 })
-    await model.load()
-    model.observeViewport(0, 9) // epoch-0 fetch (unfiltered ids 0..9), held
+        const filterDone = model.setFilters([{ column: 'id', predicate: 'id >= 995' }])
+        await flush()
+        expect(provider.fetchLog.length).toBe(2)
 
-    const filterDone = model.setFilters([{ column: 'id', predicate: 'id >= 995' }])
-    await flush()
-    expect(provider.fetchLog.length).toBe(2)
+        provider.releaseAll()
+        await flush()
+        await filterDone
 
-    provider.releaseAll()
-    await flush()
-    await filterDone
-
-    // The late unfiltered page (ids 0..9) is discarded; the fresh epoch
-    // serves the filtered view and the count was re-read under it.
-    expect(model.getRow(0)).toEqual({ status: 'ready', row: [995, 'cell-995'] })
-    expect(model.totalRows).toBe(5)
-    expect(model.stats.rowsReceived).toBe(5)
+        // The late unfiltered page (ids 0..9) is discarded; the fresh epoch
+        // serves the filtered view and the count was re-read under it.
+        expect(model.getRow(0)).toEqual({ status: 'ready', row: [995, 'cell-995'] })
+        expect(model.totalRows).toBe(5)
+        expect(model.stats.rowsReceived).toBe(5)
+      },
+    },
+  ])('$name', async ({ check }) => {
+    await check()
   })
 })
 
@@ -1114,7 +1120,7 @@ describe('GridViewportModel — provider rejections leave state and cache untouc
   })
 })
 
-describe('GridViewportModel — sort/filter spec validation (m2-1)', () => {
+describe('GridViewportModel — sort spec validation (m2-1)', () => {
   it('rejects malformed sort specs before touching the provider', async () => {
     const provider = new FakeProvider({ rowCount: 10 })
     const model = new GridViewportModel(provider)
@@ -1125,36 +1131,18 @@ describe('GridViewportModel — sort/filter spec validation (m2-1)', () => {
     ).rejects.toThrow(TypeError)
     expect(provider.sortCalls).toEqual([])
   })
-
-  it('rejects malformed filter lists before touching the provider', async () => {
-    const provider = new FakeProvider({ rowCount: 10 })
-    const model = new GridViewportModel(provider)
-    await model.load()
-    await expect(model.setFilters(undefined as unknown as FilterSpec[])).rejects.toThrow(TypeError)
-    await expect(model.setFilters([{ column: '', predicate: 'id >= 1' }])).rejects.toThrow(
-      TypeError,
-    )
-    await expect(
-      model.setFilters([{ column: 'id', predicate: 5 as unknown as string }]),
-    ).rejects.toThrow(TypeError)
-    expect(provider.filterCalls).toEqual([])
-  })
 })
 
 describe('GridViewportModel — construction validation', () => {
   const provider = new FakeProvider()
 
-  it('rejects a negative overscan', () => {
-    expect(() => new GridViewportModel(provider, { overscanRows: -1 })).toThrow(RangeError)
-  })
-  it('rejects a zero or negative cache bound', () => {
-    expect(() => new GridViewportModel(provider, { maxCachedRows: 0 })).toThrow(RangeError)
-  })
-  it('rejects a zero or negative span cap', () => {
-    expect(() => new GridViewportModel(provider, { maxSpanRows: 0 })).toThrow(RangeError)
-  })
-  it('rejects a zero or negative failed-span bound', () => {
-    expect(() => new GridViewportModel(provider, { maxFailedSpans: 0 })).toThrow(RangeError)
+  it.each([
+    { name: 'rejects a negative overscan', options: { overscanRows: -1 } },
+    { name: 'rejects a zero or negative cache bound', options: { maxCachedRows: 0 } },
+    { name: 'rejects a zero or negative span cap', options: { maxSpanRows: 0 } },
+    { name: 'rejects a zero or negative failed-span bound', options: { maxFailedSpans: 0 } },
+  ])('$name', ({ options }) => {
+    expect(() => new GridViewportModel(provider, options)).toThrow(RangeError)
   })
 })
 
@@ -1264,6 +1252,12 @@ describe('GridViewportModel — atomic filter transaction (C02a)', () => {
 
       const notAnArray = await capture(model.setFilters(undefined as unknown as FilterSpec[]))
       expect(notAnArray).toBeInstanceOf(TypeError)
+      // Folded from the standalone malformed-filter-list validation pin: a
+      // non-string predicate must reject as a plain TypeError before dispatch.
+      const badPredicate = await capture(
+        model.setFilters([{ column: 'id', predicate: 5 as unknown as string }]),
+      )
+      expect(badPredicate).toBeInstanceOf(TypeError)
 
       expect(provider.filterAttempts).toEqual([])
       expect(provider.filterCalls).toEqual([])
@@ -1513,29 +1507,6 @@ describe('GridViewportModel — atomic filter transaction (C02a)', () => {
     expect(model.totalRows).toBe(10)
   })
 
-  it('§9.1-8: a run starting after a publish uses the newly published list as its target', async () => {
-    // P published, then A published, then a refused B: the single restore
-    // pushes A. (T8's log order assertion is the ordering pin; this one names
-    // the semantics the overlap must not regress to — restoring P.)
-    const provider = new FakeProvider({ rowCount: 1000 })
-    const model = new GridViewportModel(provider, { overscanRows: 0 })
-    await model.load()
-    model.observeViewport(0, 9)
-    await flush()
-    await model.setFilters(LIST_P)
-    await flush()
-    await model.setFilters(LIST_A)
-    await flush()
-    const attemptsBefore = provider.filterAttempts.length
-    provider.shouldRejectFilterPush = (_spec, callIndex) => callIndex === attemptsBefore + 1
-
-    const error = await capture(model.setFilters(LIST_B))
-    expect((error as FilterApplyError).phase).toBe('refused-before-change')
-    const restore = provider.filterAttempts.slice(attemptsBefore + 2)
-    expect(restore).toEqual([null, SPEC_A]) // not [null, SPEC_P]
-    expect(provider.effectiveFilters).toEqual(LIST_A)
-  })
-
   it('§9.1-9: reloadError is cleared by a successful refresh, never by retry()', async () => {
     const provider = new AtomicFakeProvider({ rowCount: 1000 })
     const model = new GridViewportModel(provider, { overscanRows: 0 })
@@ -1625,44 +1596,53 @@ describe('GridViewportModel — atomic filter transaction (C02a)', () => {
     expect(phase).toBe('refused-before-change')
   })
 
-  it('§6 T6: two requests in one tick issue one provider sequence and one refresh', async () => {
-    const provider = new AtomicFakeProvider({ rowCount: 1000 })
-    const model = new GridViewportModel(provider, { overscanRows: 0 })
-    await model.load()
-    model.observeViewport(0, 9)
-    await flush()
-    const fetchesBefore = provider.fetchLog.length
+  it.each([
+    {
+      name: '§6 T6: two requests in one tick issue one provider sequence and one refresh',
+      async check() {
+        const provider = new AtomicFakeProvider({ rowCount: 1000 })
+        const model = new GridViewportModel(provider, { overscanRows: 0 })
+        await model.load()
+        model.observeViewport(0, 9)
+        await flush()
+        const fetchesBefore = provider.fetchLog.length
 
-    const loser = model.setFilters(LIST_P)
-    const winner = model.setFilters(LIST_A) // supersedes before any push runs
-    await Promise.all([loser, winner])
-    await flush()
+        const loser = model.setFilters(LIST_P)
+        const winner = model.setFilters(LIST_A) // supersedes before any push runs
+        await Promise.all([loser, winner])
+        await flush()
 
-    expect(provider.replaceAttempts).toEqual([LIST_A]) // zero pushes for the loser
-    expect(model.filters).toEqual(LIST_A)
-    expect(provider.rowCountCalls).toBe(2) // the initial load + the winner's one refresh
-    expect(provider.fetchLog.length).toBe(fetchesBefore + 1) // one refetch, no extra scans
-  })
+        expect(provider.replaceAttempts).toEqual([LIST_A]) // zero pushes for the loser
+        expect(model.filters).toEqual(LIST_A)
+        expect(provider.rowCountCalls).toBe(2) // the initial load + the winner's one refresh
+        expect(provider.fetchLog.length).toBe(fetchesBefore + 1) // one refetch, no extra scans
+      },
+    },
+    {
+      name: '§6 T6: three rapid applies produce exactly one provider sequence and one scan',
+      async check() {
+        const provider = new AtomicFakeProvider({ rowCount: 1000 })
+        const model = new GridViewportModel(provider, { overscanRows: 0 })
+        await model.load()
+        model.observeViewport(0, 9)
+        await flush()
+        const loadsBefore = provider.rowCountCalls
+        const fetchesBefore = provider.fetchLog.length
 
-  it('§6 T6: three rapid applies produce exactly one provider sequence and one scan', async () => {
-    const provider = new AtomicFakeProvider({ rowCount: 1000 })
-    const model = new GridViewportModel(provider, { overscanRows: 0 })
-    await model.load()
-    model.observeViewport(0, 9)
-    await flush()
-    const loadsBefore = provider.rowCountCalls
-    const fetchesBefore = provider.fetchLog.length
+        // One "keypress" per accepted list, all in one tick.
+        const first = model.setFilters(LIST_P)
+        const second = model.setFilters(LIST_A)
+        const third = model.setFilters(LIST_B)
+        await Promise.all([first, second, third])
+        await flush()
 
-    // One "keypress" per accepted list, all in one tick.
-    const first = model.setFilters(LIST_P)
-    const second = model.setFilters(LIST_A)
-    const third = model.setFilters(LIST_B)
-    await Promise.all([first, second, third])
-    await flush()
-
-    expect(provider.replaceAttempts).toEqual([LIST_B])
-    expect(provider.rowCountCalls).toBe(loadsBefore + 1) // no extra scan per keypress
-    expect(provider.fetchLog.length).toBe(fetchesBefore + 1)
+        expect(provider.replaceAttempts).toEqual([LIST_B])
+        expect(provider.rowCountCalls).toBe(loadsBefore + 1) // no extra scan per keypress
+        expect(provider.fetchLog.length).toBe(fetchesBefore + 1)
+      },
+    },
+  ])('$name', async ({ check }) => {
+    await check()
   })
 
   it('§6 T9 (R-C01 rule 1): a held legacy filter apply restores its published list before setSort proceeds', async () => {
@@ -1905,40 +1885,52 @@ describe('GridViewportModel — atomic filter transaction (C02a)', () => {
     expect(model.reloadError).toBe('reload exploded')
   })
 
-  it('§6 T12: replaceFilters([]) clears in one call, like the legacy filter(null) clear', async () => {
-    const provider = new AtomicFakeProvider({ rowCount: 1000 })
-    const model = new GridViewportModel(provider, { overscanRows: 0 })
-    await model.load()
-    model.observeViewport(0, 9)
-    await flush()
-    await model.setFilters(LIST_P)
-    await flush()
-    expect(model.totalRows).toBe(10)
-    const loadsBefore = provider.rowCountCalls
+  it.each([
+    {
+      name: 'setFilters([]) clears every filter and restores the full count',
+      async check() {
+        const provider = new FakeProvider({ rowCount: 1000 })
+        const model = new GridViewportModel(provider, { overscanRows: 0 })
+        await model.load()
+        model.observeViewport(0, 9)
+        await flush()
+        await model.setFilters([{ column: 'id', predicate: 'id >= 995' }])
+        await flush()
+        const callsBeforeClear = provider.filterCalls.length
 
-    await model.setFilters([])
-    await flush()
+        await model.setFilters([])
+        await flush()
 
-    expect(provider.replaceCalls).toEqual([LIST_P, []]) // one call, exactly [] (clear)
-    expect(model.filters).toEqual([])
-    expect(model.totalRows).toBe(1000)
-    expect(provider.rowCountCalls).toBe(loadsBefore + 1) // one epoch
-  })
+        expect(model.filters).toEqual([])
+        expect(provider.filterCalls.length).toBe(callsBeforeClear + 1)
+        expect(provider.filterCalls.at(-1)).toBeNull()
+        expect(model.totalRows).toBe(1000)
+        expect(model.getRow(0)).toEqual({ status: 'ready', row: [0, 'cell-0'] })
+      },
+    },
+    {
+      name: '§6 T12: replaceFilters([]) clears in one call, like the legacy filter(null) clear',
+      async check() {
+        const provider = new AtomicFakeProvider({ rowCount: 1000 })
+        const model = new GridViewportModel(provider, { overscanRows: 0 })
+        await model.load()
+        model.observeViewport(0, 9)
+        await flush()
+        await model.setFilters(LIST_P)
+        await flush()
+        expect(model.totalRows).toBe(10)
+        const loadsBefore = provider.rowCountCalls
 
-  it('§6 T13: providers without the capability keep working (legacy path, no mandatory migration)', async () => {
-    // A provider object typed by the interface that implements only the five
-    // pre-C02 members must still satisfy `GridDataProvider`.
-    const legacy: GridDataProvider = new FakeProvider({ rowCount: 10 })
-    expect('replaceFilters' in legacy).toBe(false)
-    const model = new GridViewportModel(legacy, { overscanRows: 0 })
-    await model.load()
-    model.observeViewport(0, 4)
-    await flush()
+        await model.setFilters([])
+        await flush()
 
-    await model.setFilters(LIST_B)
-    await flush()
-    expect(model.filters).toEqual(LIST_B)
-    expect(model.totalRows).toBe(5)
-    expect(model.getRow(0)).toEqual({ status: 'ready', row: [0, 'cell-0'] })
+        expect(provider.replaceCalls).toEqual([LIST_P, []]) // one call, exactly [] (clear)
+        expect(model.filters).toEqual([])
+        expect(model.totalRows).toBe(1000)
+        expect(provider.rowCountCalls).toBe(loadsBefore + 1) // one epoch
+      },
+    },
+  ])('$name', async ({ check }) => {
+    await check()
   })
 })

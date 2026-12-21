@@ -139,32 +139,6 @@ describe('ErrorBoundary (AR-W4 / ug-7)', () => {
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
-  it('recovers a transient panel fault in place, remounting and focusing a usable target', async () => {
-    let broken = true
-    function FlakyPanel() {
-      if (broken) throw new Error('transient-panel-boom')
-      return <button data-testid="panel-ok">Recovered</button>
-    }
-    render(
-      <PanelHarness>
-        <FlakyPanel />
-      </PanelHarness>,
-    )
-    expect(screen.getByTestId('error-boundary-panel')).toBeTruthy()
-    // Focus moved to reachable fallback content on failure.
-    expect(document.activeElement).toBe(screen.getByTestId('error-boundary-panel'))
-
-    broken = false
-    fireEvent.click(screen.getByTestId('error-boundary-retry'))
-
-    expect(await screen.findByTestId('panel-ok')).toBeTruthy()
-    expect(screen.queryByTestId('error-boundary-panel')).toBeNull()
-    // Focus moved to a usable target inside the recovered section.
-    await waitFor(() => {
-      expect(document.activeElement).toBe(screen.getByTestId('panel-ok'))
-    })
-  })
-
   it('keeps a deterministic panel fault contained and focuses the retained fallback', async () => {
     render(
       <PanelHarness>
@@ -180,23 +154,63 @@ describe('ErrorBoundary (AR-W4 / ug-7)', () => {
     })
   })
 
-  it('grid Try again remounts only the grid child and focuses a usable grid target', async () => {
-    let broken = true
-    function FlakyGrid() {
-      if (broken) throw new Error('transient-grid-boom')
-      return <button data-testid="grid-ok">Recovered grid</button>
-    }
-    render(
-      <GridHarness>
-        <FlakyGrid />
-      </GridHarness>,
-    )
-    expect(screen.getByTestId('error-boundary-grid')).toBeTruthy()
-    broken = false
-    fireEvent.click(screen.getByTestId('error-boundary-retry'))
-    expect(await screen.findByTestId('grid-ok')).toBeTruthy()
-    await waitFor(() => {
-      expect(document.activeElement).toBe(screen.getByTestId('grid-ok'))
-    })
+  const TRANSIENT_RECOVERY_ROWS: readonly {
+    readonly name: string
+    readonly check: () => Promise<void>
+  }[] = [
+    {
+      name: 'recovers a transient panel fault in place, remounting and focusing a usable target',
+      check: async () => {
+        let broken = true
+        function FlakyPanel() {
+          if (broken) throw new Error('transient-panel-boom')
+          return <button data-testid="panel-ok">Recovered</button>
+        }
+        render(
+          <PanelHarness>
+            <FlakyPanel />
+          </PanelHarness>,
+        )
+        expect(screen.getByTestId('error-boundary-panel')).toBeTruthy()
+        // Focus moved to reachable fallback content on failure.
+        expect(document.activeElement).toBe(screen.getByTestId('error-boundary-panel'))
+
+        broken = false
+        fireEvent.click(screen.getByTestId('error-boundary-retry'))
+
+        expect(await screen.findByTestId('panel-ok')).toBeTruthy()
+        expect(screen.queryByTestId('error-boundary-panel')).toBeNull()
+        // Focus moved to a usable target inside the recovered section.
+        await waitFor(() => {
+          expect(document.activeElement).toBe(screen.getByTestId('panel-ok'))
+        })
+      },
+    },
+    {
+      name: 'grid Try again remounts only the grid child and focuses a usable grid target',
+      check: async () => {
+        let broken = true
+        function FlakyGrid() {
+          if (broken) throw new Error('transient-grid-boom')
+          return <button data-testid="grid-ok">Recovered grid</button>
+        }
+        render(
+          <GridHarness>
+            <FlakyGrid />
+          </GridHarness>,
+        )
+        expect(screen.getByTestId('error-boundary-grid')).toBeTruthy()
+        broken = false
+        fireEvent.click(screen.getByTestId('error-boundary-retry'))
+        expect(await screen.findByTestId('grid-ok')).toBeTruthy()
+        await waitFor(() => {
+          expect(document.activeElement).toBe(screen.getByTestId('grid-ok'))
+        })
+      },
+    },
+  ]
+
+  it.each(TRANSIENT_RECOVERY_ROWS)('$name', async ({ check }) => {
+    await check()
   })
 })

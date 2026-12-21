@@ -5,9 +5,9 @@ import { openFixture } from './support/fixtures'
 
 // Task M1-6 proof (handoff §6 #6): the schema panel renders a navigable type
 // tree for the committed nested fixture, and flat fixtures render as plain
-// type badges. The app under test is the real composition root served at '/'
-// by the first webServer in playwright.config.ts (apps/web/dist via vite
-// preview): pickDataFile → engine open → schema() → SchemaPanel.
+// type badges. No faster owner exists for badge/dims rendering + expansion
+// (`SchemaPanel.test.tsx` covers only id-injectivity/expansion-key/cast-pending;
+// `parseType.test.ts` covers parsing only).
 //
 // Picker path (m1-5 pattern): Playwright's filechooser interception does NOT
 // reach window.showOpenFilePicker, so an init script removes the FSA global
@@ -38,9 +38,10 @@ function structToggle(scope: ReturnType<Page['getByTestId']>, name: string) {
   return scope.getByRole('button', { name: `${name} STRUCT` })
 }
 
-test('renders the nested schema tree for nested.parquet with expandable structs', async ({
+test('renders the nested schema tree with expandable structs and flat columns as type badges', async ({
   page,
 }) => {
+  // --- Nested fixture: expandable struct tree with exact badges/dims. ---
   await openFixture(page, NESTED_FIXTURE, { requireSchemaPanel: true })
 
   // Column count surfaced (id + payload), matching the engine's schema().
@@ -52,7 +53,6 @@ test('renders the nested schema tree for nested.parquet with expandable structs'
   await expect(idColumn.getByTestId('schema-type-badge')).toHaveText('BIGINT')
 
   // Struct root: payload starts collapsed (aria-expanded, disclosure pattern).
-  // The subtree holds more buttons once expanded, so address by name + role.
   const payloadToggle = page.getByRole('button', { name: 'payload STRUCT' })
   const payloadColumn = page.locator('[data-testid="schema-column"][data-col-name="payload"]')
   await expect(payloadToggle).toHaveAttribute('aria-expanded', 'false')
@@ -107,11 +107,8 @@ test('renders the nested schema tree for nested.parquet with expandable structs'
 
   // Privacy (ADR 0025): no file names in the panel — only schema content.
   await expect(page.getByTestId('schema-panel')).not.toContainText('.parquet')
-})
 
-test('renders flat columns as type badges with no struct toggles for customers.parquet', async ({
-  page,
-}) => {
+  // --- Flat fixture: type badges with no struct toggles. ---
   await openFixture(page, FLAT_FIXTURE, { requireSchemaPanel: true })
 
   await expect(page.getByTestId('schema-column-count')).toHaveText('4 columns')
@@ -132,32 +129,4 @@ test('renders flat columns as type badges with no struct toggles for customers.p
   // Flat schema: nothing to expand.
   await expect(page.getByTestId('schema-struct-toggle')).toHaveCount(0)
   await expect(page.getByTestId('schema-panel')).not.toContainText('.parquet')
-})
-
-test('the panel toggle hides and shows the schema without losing expansion state', async ({
-  page,
-}) => {
-  await openFixture(page, NESTED_FIXTURE, { requireSchemaPanel: true })
-
-  const toggle = page.getByTestId('schema-toggle')
-  const panel = page.getByTestId('schema-panel')
-
-  // Default open; toggling collapses (aria-expanded drives the disclosure).
-  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
-  await toggle.click()
-  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
-  await expect(panel).toHaveCount(0)
-
-  // Toggle back open; expansion state survives the hide/show round trip.
-  await toggle.click()
-  await expect(panel).toBeVisible()
-  const payloadToggle = page.getByRole('button', { name: 'payload STRUCT' })
-  await payloadToggle.click()
-  await expect(page.getByTestId('schema-field')).toHaveCount(4)
-
-  await toggle.click()
-  await expect(panel).toHaveCount(0)
-  await toggle.click()
-  await expect(payloadToggle).toHaveAttribute('aria-expanded', 'true')
-  await expect(page.getByTestId('schema-field')).toHaveCount(4)
 })

@@ -93,7 +93,7 @@ describe('property: parseDcr is total under fuzzing', () => {
 })
 
 describe('property: the D19-OQ-4 bounding disclosure is present exactly when the aspect was bounded (p3-1b)', () => {
-  it(`flags in the AST ⟺ keys in the canonical bytes, over ${DISCLOSURE_CASES} generated artifacts (seed ${SEED_DISCLOSURE})`, () => {
+  it(`flags in the AST ⟺ keys in the canonical bytes, and flagged artifacts are byte-stable, over ${DISCLOSURE_CASES} generated artifacts (seeds ${SEED_DISCLOSURE}/${SEED_DISCLOSURE + 1})`, () => {
     const rng = makeTestRng(SEED_DISCLOSURE)
     let flaggedKeys = 0
     for (let i = 0; i < DISCLOSURE_CASES; i++) {
@@ -117,13 +117,13 @@ describe('property: the D19-OQ-4 bounding disclosure is present exactly when the
     // Sanity: the generator exercises the flagged state, so the ⟺ pin is
     // not vacuous (measured 40 on the committed seed).
     expect(flaggedKeys).toBeGreaterThan(0)
-  })
 
-  it('byte-stability holds for flagged artifacts: two serializations are identical and re-parse to the same AST', () => {
-    const rng = makeTestRng(SEED_DISCLOSURE + 1)
+    // Same seed family: byte-stability holds for flagged artifacts — two
+    // serializations are identical and re-parse to the same AST.
+    const flaggedRng = makeTestRng(SEED_DISCLOSURE + 1)
     let flaggedArtifacts = 0
     for (let i = 0; i < DISCLOSURE_CASES; i++) {
-      const artifact = genDcr(rng)
+      const artifact = genDcr(flaggedRng)
       const hasFlags = (artifact.deltas.columnDeltas ?? []).some(
         (delta) =>
           delta.categorical?.newCategoriesBounded === true ||

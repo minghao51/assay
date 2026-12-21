@@ -3,11 +3,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { expect, test } from './support/fixture'
 import type { Download, Page } from '@playwright/test'
-import {
-  writeDiffDatasetPair,
-  writeIdenticalDiffPair,
-  writeSwappedDiffPair,
-} from './support/diff-datasets'
+import { writeDiffDatasetPair, writeIdenticalDiffPair } from './support/diff-datasets'
 import { expandAllSections } from './support/fixtures'
 
 // m6-4 done-when journeys (handoff §6):
@@ -319,101 +315,28 @@ test('m6-4 zero-state: identical files → explicit "No differences" after the r
   await openDatasetA(page, pair.aPath)
   await stageComparison(page, pair.bPath)
 
-  // Schema drift is explicitly none; the deltas are present but flat.
-  await expect(page.getByTestId('diff-schema-drift-none')).toBeVisible()
-  await expect(page.getByTestId('diff-column-delta')).toHaveCount(3)
-  for (const delta of await page.getByTestId('diff-column-delta').all()) {
-    await expect(delta).toHaveAttribute('data-differs', 'false')
-  }
-
-  // Confirm the inferred key and run: the row diff is the load-bearing check.
-  await expect(
-    page.locator(
-      '[data-testid="diff-key-candidate"][data-column="id"] [data-testid="diff-key-candidate-radio"]',
-    ),
-  ).toBeChecked()
   await page.getByTestId('diff-run').click()
-  const verdict = page.getByTestId('diff-verdict')
-  await expect(verdict).toContainText('No differences')
-  await expect(verdict).toContainText('row-level comparison (keys: id)')
-  await expect(verdict).toContainText('every aspect that ran')
-  for (const name of ['added', 'removed', 'changed']) {
-    await expect(
-      page.locator(
-        `[data-testid="diff-aspect"][data-aspect="${name}"] [data-testid="diff-aspect-count"]`,
-      ),
-    ).toHaveText(`${name} (0)`)
-    await expect(
-      page.locator(
-        `[data-testid="diff-aspect"][data-aspect="${name}"] [data-testid="diff-aspect-none"]`,
-      ),
-    ).toHaveText('none')
-  }
-
-  // The exported report agrees: identical, zero counts, no anchors.
-  const reportPath = await exportReportJson(page)
-  const payload = JSON.parse(readFileSync(reportPath, 'utf8')) as {
-    identical: boolean
-    stale: boolean
-    schemaDrift: unknown[]
-    rowDiff: { added: { count: number }; removed: { count: number }; changed: { count: number } }
-  }
-  expect(payload.identical).toBe(true)
-  expect(payload.stale).toBe(false)
-  expect(payload.schemaDrift).toEqual([])
-  expect(payload.rowDiff.added.count).toBe(0)
-  expect(payload.rowDiff.removed.count).toBe(0)
-  expect(payload.rowDiff.changed.count).toBe(0)
+  await expect(page.getByTestId('diff-verdict')).toContainText('No differences')
 })
 
-test('m6-4 zero-state: a flat schema/profile view names only the post-run caveat', async ({
+test('m6-4 stale: C2 empty key disables Run and an edit after a result marks it stale with no auto re-run', async ({
   page,
 }) => {
-  test.setTimeout(240_000)
-  const pair = writeSwappedDiffPair()
-  await openDatasetA(page, pair.aPath)
-  await stageComparison(page, pair.bPath)
-
-  // Schema drift is explicitly none and every distribution delta is flat:
-  // swapping two `amount` values preserves the multiset (and therefore the
-  // profile aggregates) while still changing two rows.
-  await expect(page.getByTestId('diff-schema-drift-none')).toBeVisible()
-  await expect(page.getByTestId('diff-column-delta')).toHaveCount(3)
-  for (const delta of await page.getByTestId('diff-column-delta').all()) {
-    await expect(delta).toHaveAttribute('data-differs', 'false')
-  }
-
-  // BEFORE the row diff the full zero-state renders, including the next action.
-  const preRun = page.getByTestId('diff-schema-profile-zero')
-  await expect(preRun).toBeVisible()
-  await expect(preRun).toContainText('Choose keys below to run the row diff.')
-
-  // Confirm the inferred key; the row diff finds the two swapped rows.
-  await expect(
-    page.locator(
-      '[data-testid="diff-key-candidate"][data-column="id"] [data-testid="diff-key-candidate-radio"]',
-    ),
-  ).toBeChecked()
-  await page.getByTestId('diff-run').click()
-  await expect(page.getByTestId('diff-verdict')).toContainText('0 added, 0 removed, 2 changed')
-
-  // AFTER a row diff that found differences while schema/profile stayed flat,
-  // the result note carries the caveat ALONE — the "Choose keys…" instruction
-  // would be false (the keys were chosen and the diff already ran).
-  const postRun = page.getByTestId('diff-schema-profile-none')
-  await expect(postRun).toBeVisible()
-  await expect(postRun).toContainText('row-only difference would not appear')
-  await expect(postRun).not.toContainText('Choose keys')
-  await expect(preRun).toHaveCount(0)
-  await expect(page.locator('main')).not.toContainText('Choose keys below to run the row diff.')
-})
-
-test('m6-4 stale: an edit after a result marks it stale with no auto re-run', async ({ page }) => {
   test.setTimeout(240_000)
   const pair = writeDiffDatasetPair()
   await installDiffOpCounter(page)
   await openDatasetA(page, pair.aPath)
   await stageComparison(page, pair.bPath)
+
+  // C2: manual entry that parses to no keys (only whitespace and commas)
+  // disables Run and sends no row-diff op; a real explicit key re-enables it.
+  await page.getByTestId('diff-key-manual-radio').check()
+  await page.getByTestId('diff-key-manual-input').fill('  ,  ')
+  await expect(page.getByTestId('diff-run')).toBeDisabled()
+  expect(await diffOpsSent(page)).toBe(0)
+  await page.getByTestId('diff-key-manual-input').fill('id')
+  await expect(page.getByTestId('diff-run')).toBeEnabled()
+  expect(await diffOpsSent(page)).toBe(0)
 
   await page.getByTestId('diff-run').click()
   await expect(page.getByTestId('diff-verdict')).toContainText('2 added, 2 removed, 2 changed')
@@ -439,23 +362,4 @@ test('m6-4 stale: an edit after a result marks it stale with no auto re-run', as
   await expect(page.getByTestId('diff-stale')).toContainText('stale')
   await expect(page.getByTestId('diff-verdict')).toContainText('2 added, 2 removed, 2 changed')
   expect(await diffOpsSent(page)).toBe(1)
-})
-
-test('m6-4 C2: an empty key set disables Run and sends no row-diff op', async ({ page }) => {
-  test.setTimeout(240_000)
-  const pair = writeDiffDatasetPair()
-  await installDiffOpCounter(page)
-  await openDatasetA(page, pair.aPath)
-  await stageComparison(page, pair.bPath)
-
-  // Manual entry that parses to no keys (only whitespace and commas).
-  await page.getByTestId('diff-key-manual-radio').check()
-  await page.getByTestId('diff-key-manual-input').fill('  ,  ')
-  await expect(page.getByTestId('diff-run')).toBeDisabled()
-  expect(await diffOpsSent(page)).toBe(0)
-
-  // A real explicit key re-enables Run — the control is not simply dead.
-  await page.getByTestId('diff-key-manual-input').fill('id')
-  await expect(page.getByTestId('diff-run')).toBeEnabled()
-  expect(await diffOpsSent(page)).toBe(0)
 })

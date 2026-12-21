@@ -30,8 +30,8 @@ import { describe, expect, it } from 'vitest'
  *    registered after navigation, or the abort/non-vacuity assertions dropped);
  * 7. the fixed 2.5 s flush sleep returning instead of the bounded
  *    `expect.poll` on the intercepted-attempt count;
- * 8. the visual config's guidance reverting to the broken "export the endpoint
- *    and run the root build" comment, or a preview server becoming reusable.
+ * 8. the visual config's discovery/service-worker/port isolation regressing, or
+ *    a preview server becoming reusable.
  *
  * These are source pins over files this row owns (the workflow is the
  * orchestrator-granted exception). Nothing here duplicates the browser
@@ -280,7 +280,7 @@ describe('ux-a2 configured-disclosure leg source', () => {
     expect(VISUAL_SPEC).toMatch(/\.poll\(\(\) => intercepted\.length,[\s\S]{0,200}?timeout: 15_000/)
   })
 
-  it('keeps the config isolated, fresh-served and correctly documented', () => {
+  it('keeps the config isolated and fresh-served', () => {
     // Discovery isolation: this config is the only home of the leg.
     expect(VISUAL_CONFIG).toMatch(/testDir: '\.'/)
     // rd-7: the configured leg hosts TWO proofs — the disclosure theme and the
@@ -298,14 +298,5 @@ describe('ux-a2 configured-disclosure leg source', () => {
     expect(VISUAL_CONFIG).toContain('?? 4473')
     expect(VISUAL_CONFIG).toContain('?? 4479')
     expect(VISUAL_CONFIG).toContain('?? 4480')
-
-    // The corrected build guidance (audit finding): package-direct build plus
-    // the endpoint proof, referencing the spec section it comes from.
-    expect(VISUAL_CONFIG).toContain('pnpm --filter @assay/web build')
-    expect(VISUAL_CONFIG).toContain('grep -r collector.example.invalid apps/web/dist')
-    expect(VISUAL_CONFIG).toContain('§6')
-    // The broken recipe (export the endpoint, run the root build) must never
-    // come back as guidance.
-    expect(VISUAL_CONFIG).not.toMatch(/ASSAY_TELEMETRY_ENDPOINT[^\n]*pnpm build/)
   })
 })

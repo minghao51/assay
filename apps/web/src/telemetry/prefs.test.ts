@@ -38,24 +38,52 @@ describe('telemetry preference persistence (design §6.2)', () => {
     expect(readPreference(mapStorage({ 'assay.telemetry': 'garbage' }))).toBe('on')
   })
 
-  it('persists the preference', () => {
-    const storage = mapStorage()
-    writePreference(storage, 'off')
-    expect(readPreference(storage)).toBe('off')
-  })
+  // One round-trip table for all three persisted values: each row checks the
+  // absent default, writes its value, and reads it back.
+  const ROUND_TRIP_ROWS: readonly {
+    readonly name: string
+    readonly read: (storage: StorageLike) => unknown
+    readonly write: (storage: StorageLike) => void
+    readonly defaultValue: unknown
+    readonly storedValue: unknown
+  }[] = [
+    {
+      name: 'the preference switched off',
+      read: readPreference,
+      write: (storage) => writePreference(storage, 'off'),
+      defaultValue: 'on',
+      storedValue: 'off',
+    },
+    // Re-enabling must persist too: a writePreference that hard-codes 'off'
+    // would pass the off row but fail this one.
+    {
+      name: 'the preference re-enabled to on',
+      read: readPreference,
+      write: (storage) => writePreference(storage, 'on'),
+      defaultValue: 'on',
+      storedValue: 'on',
+    },
+    {
+      name: 'the disclosure marker',
+      read: readDisclosureShown,
+      write: writeDisclosureShown,
+      defaultValue: false,
+      storedValue: true,
+    },
+    {
+      name: 'the install token',
+      read: readInstallToken,
+      write: (storage) => writeInstallToken(storage, 'a'.repeat(32)),
+      defaultValue: null,
+      storedValue: 'a'.repeat(32),
+    },
+  ]
 
-  it('persists and reads the disclosure marker', () => {
+  it.each(ROUND_TRIP_ROWS)('persists and reads $name', (row) => {
     const storage = mapStorage()
-    expect(readDisclosureShown(storage)).toBe(false)
-    writeDisclosureShown(storage)
-    expect(readDisclosureShown(storage)).toBe(true)
-  })
-
-  it('persists the install token', () => {
-    const storage = mapStorage()
-    expect(readInstallToken(storage)).toBeNull()
-    writeInstallToken(storage, 'a'.repeat(32))
-    expect(readInstallToken(storage)).toBe('a'.repeat(32))
+    expect(row.read(storage)).toBe(row.defaultValue)
+    row.write(storage)
+    expect(row.read(storage)).toBe(row.storedValue)
   })
 
   it('degrades safely when storage throws (R9)', () => {

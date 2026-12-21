@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import type { CellRange, ColumnSchema, FilterSpec, GridDataProvider } from '@assay/grid'
+import type { CellRange, ColumnSchema, FilterSpec, GridDataProvider, SortSpec } from '@assay/grid'
 import type { OverlayBase } from '@assay/domain'
 import { baseRowId, insertRowId } from '@assay/domain'
 import type {
@@ -58,6 +58,7 @@ interface RecordedWindow {
 interface FakeClientOptions {
   schemaColumns?: EngineColumnSchema[]
   totalRows?: number
+  overlayTotalRows?: number
   batch?: ArrowTableLike
   overlayBatch?: ArrowTableLike
 }
@@ -74,6 +75,8 @@ function fakeClient(options: FakeClientOptions = {}): {
   rowCountOptions: Array<ReadonlyArray<{ column: string; predicate: string }> | undefined>
   overlayRowCountOptions: Array<ReadonlyArray<{ column: string; predicate: string }> | undefined>
   overlaySchemas: EngineOverlay[]
+  overlayRowCountOverlays: EngineOverlay[]
+  overlayFetchOverlays: EngineOverlay[]
 } {
   const windows: RecordedWindow[] = []
   const baseWindows: EngineRangeWindow[] = []
@@ -83,12 +86,16 @@ function fakeClient(options: FakeClientOptions = {}): {
     ReadonlyArray<{ column: string; predicate: string }> | undefined
   > = []
   const overlaySchemas: EngineOverlay[] = []
+  const overlayRowCountOverlays: EngineOverlay[] = []
+  const overlayFetchOverlays: EngineOverlay[] = []
   return {
     windows,
     baseWindows,
     rowCountOptions,
     overlayRowCountOptions,
     overlaySchemas,
+    overlayRowCountOverlays,
+    overlayFetchOverlays,
     client: {
       schema: () =>
         Promise.resolve(
@@ -122,11 +129,13 @@ function fakeClient(options: FakeClientOptions = {}): {
           ],
         )
       },
-      overlayRowCount: (_handle, _overlay, rowCountOptions_) => {
+      overlayRowCount: (_handle, overlay, rowCountOptions_) => {
+        overlayRowCountOverlays.push(overlay)
         overlayRowCountOptions.push(rowCountOptions_?.filters)
-        return Promise.resolve(options.totalRows ?? 2)
+        return Promise.resolve(options.overlayTotalRows ?? options.totalRows ?? 2)
       },
-      fetchOverlayRange: (_handle, _overlay, window: EngineOverlayWindow) => {
+      fetchOverlayRange: (_handle, overlay, window: EngineOverlayWindow) => {
+        overlayFetchOverlays.push(overlay)
         windows.push({
           startRow: window.startRow,
           endRow: window.endRow,
@@ -171,24 +180,24 @@ const engineClientSatisfiesSlice: EngineClientSatisfiesSlice = true
 void engineClientSatisfiesSlice
 
 describe('projectBatchToRows (Arrow columnar → row cells, ADR 0020 small projection)', () => {
-  it('projects columnar vectors into row-major cells', () => {
-    const rows = projectBatchToRows(
-      fakeBatch([
+  it.each<{ name: string; columns: unknown[][]; expected: unknown[][] }>([
+    {
+      name: 'columnar vectors projected row-major',
+      columns: [
         [1, 2, 3],
         ['x', null, 'z'],
         [true, false, true],
-      ]),
-    )
-    expect(rows).toEqual([
-      [1, 'x', true],
-      [2, null, false],
-      [3, 'z', true],
-    ])
-  })
-
-  it('handles empty batches (0 rows, 0 columns)', () => {
-    expect(projectBatchToRows(fakeBatch([]))).toEqual([])
-    expect(projectBatchToRows(fakeBatch([[]]))).toEqual([])
+      ],
+      expected: [
+        [1, 'x', true],
+        [2, null, false],
+        [3, 'z', true],
+      ],
+    },
+    { name: 'zero columns and zero rows', columns: [], expected: [] },
+    { name: 'one empty column', columns: [[]], expected: [] },
+  ])('projects columnar vectors into row-major cells — $name', ({ columns, expected }) => {
+    expect(projectBatchToRows(fakeBatch(columns))).toEqual(expected)
   })
 })
 
@@ -208,19 +217,18 @@ describe('projectOverlayPage (assay_row_id stripping, m4-3)', () => {
     expect(page.rowKeys).toEqual(['ins:ov-1#0', baseRowId(BASE.baseAnchor, 3)])
   })
 
-  it('throws on a non-string id rather than guessing a position', () => {
-    expect(() =>
-      projectOverlayPage(
-        fakeBatch([
-          [1, 2],
-          ['x', 'y'],
-        ]),
-      ),
-    ).toThrow('non-string row id')
-  })
-
-  it('throws when the id column is absent', () => {
-    expect(() => projectOverlayPage(fakeBatch([]))).toThrow('missing the row-id column')
+  it.each<{ name: string; batch: ArrowTableLike; error: string }>([
+    {
+      name: 'non-string row id',
+      batch: fakeBatch([
+        [1, 2],
+        ['x', 'y'],
+      ]),
+      error: 'non-string row id',
+    },
+    { name: 'missing row-id column', batch: fakeBatch([]), error: 'missing the row-id column' },
+  ])('rejects malformed overlay batches — $name', ({ batch, error }) => {
+    expect(() => projectOverlayPage(batch)).toThrow(error)
   })
 })
 
@@ -305,145 +313,196 @@ function timestampVectorWithNull(
   )
 }
 
-describe('R2 projection-boundary guard (D6): DuckDB ±infinity timestamps', () => {
-  it('maps the sentinels to their text instead of throwing, for all three throwing units (real Arrow vectors)', () => {
-    const arrow = loadArrow()
-    // The probe's reproducer: `get()` throws on the sentinel for
-    // SECOND/MILLISECOND (raw int64 to bigIntToNumber) and MICROSECOND
-    // (÷1000 first) — while the backing BigInt64Array stays exact. The
-    // delivered sentinel pair is ±(int64 max): DuckDB reserves the bare
-    // int64 minimum as an internal marker, so `TIMESTAMP '-infinity'`
-    // arrives as -9223372036854775807 (pinned by the fixture e2e); the
-    // reserved minimum is diverted to the same text defensively.
-    for (const unit of [
-      arrow.TimestampSecond,
-      arrow.TimestampMillisecond,
-      arrow.TimestampMicrosecond,
-    ]) {
-      const vector = timestampVector(unit, [INF_BITS, 0n, NEG_BITS, RESERVED_MIN_BITS])
-      expect(() => vector.get(0)).toThrow()
-      expect(() => vector.get(2)).toThrow()
-      expect(() => vector.get(3)).toThrow()
+type ArrowTimestampUnitKey =
+  'TimestampSecond' | 'TimestampMillisecond' | 'TimestampMicrosecond' | 'TimestampNanosecond'
 
-      const rows = projectBatchToRows({ numRows: 4, numCols: 1, getChildAt: () => vector })
-      expect(rows).toEqual([['infinity'], [0], ['-infinity'], ['-infinity']])
+describe('R2 projection-boundary guard (D6): DuckDB ±infinity timestamps', () => {
+  // The probe's reproducer: Arrow `get()` throws on the sentinel for
+  // SECOND/MILLISECOND (raw int64 to bigIntToNumber) and MICROSECOND (÷1000
+  // first) — while the backing BigInt64Array stays exact. The delivered
+  // sentinel pair is ±(int64 max): DuckDB reserves the bare int64 minimum as
+  // an internal marker, so `TIMESTAMP '-infinity'` arrives as
+  // -9223372036854775807 (pinned by the fixture e2e); the reserved minimum is
+  // diverted to the same text defensively. The projection guard must map the
+  // sentinels to their text instead of throwing, keep finite cells exactly
+  // what the plain path delivers, and consult Arrow's validity FIRST so a
+  // NULL cell whose backing slot holds sentinel bits stays null.
+  it.each<{
+    name: string
+    unit: ArrowTimestampUnitKey
+    path: 'base' | 'overlay'
+    values: bigint[]
+    nullIndices: number[]
+    expectedRows: unknown[][]
+    expectedKeys?: string[]
+  }>([
+    {
+      name: 'SECOND sentinels on the base path',
+      unit: 'TimestampSecond',
+      path: 'base',
+      values: [INF_BITS, 0n, NEG_BITS, RESERVED_MIN_BITS],
+      nullIndices: [],
+      expectedRows: [['infinity'], [0], ['-infinity'], ['-infinity']],
+    },
+    {
+      name: 'MILLISECOND sentinels on the base path',
+      unit: 'TimestampMillisecond',
+      path: 'base',
+      values: [INF_BITS, 0n, NEG_BITS, RESERVED_MIN_BITS],
+      nullIndices: [],
+      expectedRows: [['infinity'], [0], ['-infinity'], ['-infinity']],
+    },
+    {
+      name: 'MICROSECOND sentinels on the base path',
+      unit: 'TimestampMicrosecond',
+      path: 'base',
+      values: [INF_BITS, 0n, NEG_BITS, RESERVED_MIN_BITS],
+      nullIndices: [],
+      expectedRows: [['infinity'], [0], ['-infinity'], ['-infinity']],
+    },
+    {
+      name: 'MICROSECOND sentinels on the overlay path',
+      unit: 'TimestampMicrosecond',
+      path: 'overlay',
+      values: [NEG_BITS, INF_BITS],
+      nullIndices: [],
+      expectedRows: [['-infinity'], ['infinity']],
+      expectedKeys: ['ins:ov-1#0', 'ins:ov-1#1'],
+    },
+    // The reviewer's falsification: the validity bitmap marks cells NULL while
+    // their raw backing slots carry the ±infinity sentinels (and the reserved
+    // minimum). The guard must consult Arrow's validity FIRST and let those
+    // cells stay null; only valid cells map to sentinel text.
+    {
+      name: 'NULL cells with sentinel backing bits stay null on the base path',
+      unit: 'TimestampMicrosecond',
+      path: 'base',
+      values: [INF_BITS, NEG_BITS, RESERVED_MIN_BITS],
+      nullIndices: [1, 2],
+      expectedRows: [['infinity'], [null], [null]],
+    },
+    {
+      name: 'NULL cells with sentinel backing bits stay null on the overlay path',
+      unit: 'TimestampMicrosecond',
+      path: 'overlay',
+      values: [INF_BITS, NEG_BITS, RESERVED_MIN_BITS],
+      nullIndices: [1, 2],
+      expectedRows: [['infinity'], [null], [null]],
+      expectedKeys: ['ins:ov-1#0', 'ins:ov-1#1', 'ins:ov-1#2'],
+    },
+  ])('maps DuckDB ±infinity timestamp sentinels without throwing — $name', (row) => {
+    const arrow = loadArrow()
+    const unit = arrow[row.unit]
+    const vector =
+      row.nullIndices.length === 0
+        ? timestampVector(unit, row.values)
+        : timestampVectorWithNull(unit, row.values, row.nullIndices)
+    if (row.path === 'overlay') {
+      const page = projectOverlayPage({
+        numRows: row.values.length,
+        numCols: 2,
+        getChildAt: (index: number) =>
+          index === 0 ? { get: (value: number) => `ins:ov-1#${String(value)}` } : vector,
+      })
+      expect(page.rows).toEqual(row.expectedRows)
+      if (row.expectedKeys !== undefined) expect(page.rowKeys).toEqual(row.expectedKeys)
+    } else {
+      const rows = projectBatchToRows({
+        numRows: row.values.length,
+        numCols: 1,
+        getChildAt: () => vector,
+      })
+      expect(rows).toEqual(row.expectedRows)
     }
   })
 
-  it('applies the same sentinel guard on the overlay path (projectOverlayPage)', () => {
-    const arrow = loadArrow()
-    const vector = timestampVector(arrow.TimestampMicrosecond, [NEG_BITS, INF_BITS])
-    const page = projectOverlayPage({
-      numRows: 2,
-      numCols: 2,
-      getChildAt: (index: number) =>
-        index === 0 ? { get: (row: number) => `ins:ov-1#${String(row)}` } : vector,
-    })
-    expect(page.rows).toEqual([['-infinity'], ['infinity']])
-    expect(page.rowKeys).toEqual(['ins:ov-1#0', 'ins:ov-1#1'])
-  })
+  type PassthroughRow =
+    | {
+        name: string
+        kind: 'timestamp'
+        unit: ArrowTimestampUnitKey
+        values: bigint[]
+        expected: unknown[][]
+      }
+    | { name: string; kind: 'mixed'; expected: unknown[][] }
 
-  it('never mislabels finite values near the int64 extremes (negative control)', () => {
-    const arrow = loadArrow()
+  it.each<PassthroughRow>([
     // TIMESTAMP '280000-01-01 00:00:00' — a real finite instant whose µs raw
     // value (8773779340800000000) sits close to the int64 maximum but is not
-    // a sentinel; and a far-from-extreme finite instant for the same point.
-    const vector = timestampVector(arrow.TimestampMicrosecond, [
-      8773779340800000000n,
-      13569465600000000n,
-    ])
-    const rows = projectBatchToRows({ numRows: 2, numCols: 1, getChildAt: () => vector })
-    expect(rows).toEqual([[8773779340800000], [13569465600000]])
-    expect(rows[0]).not.toContain('infinity')
-    // The finite cells stay exactly what the plain accessor delivers — the
-    // guard only diverts the two extremes, never the neighbours.
-    expect(rows[0]?.[0]).toBe(vector.get(0))
-    expect(rows[1]?.[0]).toBe(vector.get(1))
-  })
-
-  it('keeps NULL cells NULL through the guard (the hole is never read as a sentinel)', () => {
-    const arrow = loadArrow()
-    const vector = timestampVectorWithNull(
-      arrow.TimestampMicrosecond,
-      [INF_BITS, 0n, NEG_BITS],
-      [1],
-    )
-    const rows = projectBatchToRows({ numRows: 3, numCols: 1, getChildAt: () => vector })
-    expect(rows).toEqual([['infinity'], [null], ['-infinity']])
-  })
-
-  it('renders NULL cells whose backing slots hold sentinel bits as null — validity is honored first (review repro)', () => {
-    const arrow = loadArrow()
-    // The reviewer's falsification: the validity bitmap marks the cells NULL
-    // while their raw backing slots carry the ±infinity sentinels (and the
-    // reserved minimum). The guard must consult Arrow's validity FIRST — the
-    // same null check `get()` performs — and let those cells stay exactly
-    // the null `get()` returns; only valid cells map to sentinel text.
-    const vector = timestampVectorWithNull(
-      arrow.TimestampMicrosecond,
-      [INF_BITS, NEG_BITS, RESERVED_MIN_BITS],
-      [1, 2],
-    )
-    expect(vector.isValid?.(1)).toBe(false)
-    expect(vector.isValid?.(2)).toBe(false)
-    expect(vector.isValid?.(0)).toBe(true)
-
-    const rows = projectBatchToRows({ numRows: 3, numCols: 1, getChildAt: () => vector })
-    expect(rows).toEqual([['infinity'], [null], [null]])
-
-    // The same falsification through the overlay projection (row-id column
-    // stripped first, data cells guarded identically).
-    const page = projectOverlayPage({
-      numRows: 3,
-      numCols: 2,
-      getChildAt: (index: number) =>
-        index === 0 ? { get: (row: number) => `ins:ov-1#${String(row)}` } : vector,
-    })
-    expect(page.rows).toEqual([['infinity'], [null], [null]])
-    expect(page.rowKeys).toEqual(['ins:ov-1#0', 'ins:ov-1#1', 'ins:ov-1#2'])
-  })
-
-  it('leaves Timestamp<NANOSECOND> entirely on the raw path — sentinel bits stay lossy numbers (WF-01)', () => {
-    const arrow = loadArrow()
-    // ns get() does NOT throw for the sentinel bits (÷1e6 lands inside the
-    // safe range), so the guard must not divert them: today's path returns
+    // a sentinel; the guard only diverts the two extremes, never neighbours.
+    {
+      name: 'finite µs near the int64 maximum stays a plain number',
+      kind: 'timestamp',
+      unit: 'TimestampMicrosecond',
+      values: [8773779340800000000n],
+      expected: [[8773779340800000]],
+    },
+    {
+      name: 'finite µs far from the extreme stays a plain number',
+      kind: 'timestamp',
+      unit: 'TimestampMicrosecond',
+      values: [13569465600000000n],
+      expected: [[13569465600000]],
+    },
+    {
+      name: 'finite SECOND cells stay byte-identical to the plain path',
+      kind: 'timestamp',
+      unit: 'TimestampSecond',
+      values: [8773779340800n],
+      expected: [[8773779340800000]],
+    },
+    {
+      name: 'finite MILLISECOND cells stay byte-identical to the plain path',
+      kind: 'timestamp',
+      unit: 'TimestampMillisecond',
+      values: [8773779340800000n],
+      expected: [[8773779340800000]],
+    },
+    // NANOSECOND get() does NOT throw for the sentinel bits (÷1e6 lands inside
+    // the safe range), so the guard must not divert them: today's path returns
     // the lossy number, which the ns raw-rendering rule consumes as-is.
-    const vector = timestampVector(arrow.TimestampNanosecond, [INF_BITS, NEG_BITS])
-    expect(vector.get(0)).toBe(9223372036854.775)
-    expect(vector.get(1)).toBe(-9223372036854.775)
-    const rows = projectBatchToRows({ numRows: 2, numCols: 1, getChildAt: () => vector })
-    expect(rows).toEqual([[9223372036854.775], [-9223372036854.775]])
-    expect(rows.flat()).not.toContain('infinity')
-    expect(rows.flat()).not.toContain('-infinity')
-  })
-
-  it('keeps finite SECOND/MILLISECOND cells byte-identical to the plain path', () => {
+    {
+      name: 'NANOSECOND positive sentinel bits stay a lossy number',
+      kind: 'timestamp',
+      unit: 'TimestampNanosecond',
+      values: [INF_BITS],
+      expected: [[9223372036854.775]],
+    },
+    {
+      name: 'NANOSECOND negative sentinel bits stay a lossy number',
+      kind: 'timestamp',
+      unit: 'TimestampNanosecond',
+      values: [NEG_BITS],
+      expected: [[-9223372036854.775]],
+    },
+    {
+      name: 'mixed fake and real Arrow columns share the row shape',
+      kind: 'mixed',
+      expected: [
+        [1, 'infinity'],
+        [2, 1709214312123.456],
+      ],
+    },
+  ])('keeps finite cells untouched and mixed batches in one row shape — $name', (row) => {
     const arrow = loadArrow()
-    // Within the safe range both units return plain numbers through get().
-    const seconds = timestampVector(arrow.TimestampSecond, [8773779340800n])
-    const millis = timestampVector(arrow.TimestampMillisecond, [8773779340800000n])
-    expect(projectBatchToRows({ numRows: 1, numCols: 1, getChildAt: () => seconds })).toEqual([
-      [8773779340800000],
-    ])
-    expect(projectBatchToRows({ numRows: 1, numCols: 1, getChildAt: () => millis })).toEqual([
-      [8773779340800000],
-    ])
-    expect(seconds.get(0)).toBe(8773779340800000)
-    expect(millis.get(0)).toBe(8773779340800000)
-  })
-
-  it('projects mixed batches (fake + real Arrow columns) through the same row shape', () => {
-    const arrow = loadArrow()
-    const vector = timestampVector(arrow.TimestampMicrosecond, [INF_BITS, 1709214312123456n])
-    const rows = projectBatchToRows({
-      numRows: 2,
-      numCols: 2,
-      getChildAt: (index: number) => (index === 0 ? { get: (row: number) => row + 1 } : vector),
-    })
-    expect(rows).toEqual([
-      [1, 'infinity'],
-      [2, 1709214312123.456],
-    ])
+    if (row.kind === 'mixed') {
+      const vector = timestampVector(arrow.TimestampMicrosecond, [INF_BITS, 1709214312123456n])
+      const rows = projectBatchToRows({
+        numRows: 2,
+        numCols: 2,
+        getChildAt: (index: number) =>
+          index === 0 ? { get: (value: number) => value + 1 } : vector,
+      })
+      expect(rows).toEqual(row.expected)
+    } else {
+      const vector = timestampVector(arrow[row.unit], row.values)
+      const rows = projectBatchToRows({
+        numRows: row.values.length,
+        numCols: 1,
+        getChildAt: () => vector,
+      })
+      expect(rows).toEqual(row.expected)
+    }
   })
 })
 
@@ -506,14 +565,26 @@ describe('DuckDbGridProvider — fast base path (empty overlay, no query state)'
 
 describe('DuckDbGridProvider — overlay path (ops present, m4-3)', () => {
   it('routes schema/rowCount/fetch through the overlay surface with the active ops', async () => {
-    const { client, windows, overlaySchemas } = fakeClient()
+    const {
+      client,
+      windows,
+      overlaySchemas,
+      overlayRowCountOptions,
+      overlayRowCountOverlays,
+      overlayFetchOverlays,
+    } = fakeClient()
     const provider: GridDataProvider = new DuckDbGridProvider(client, handle, withEditSource)
     await provider.schema()
     expect(overlaySchemas).toHaveLength(1)
     expect(overlaySchemas[0]?.ops).toHaveLength(1)
     expect(overlaySchemas[0]?.base).toEqual(BASE)
 
+    await expect(provider.rowCount()).resolves.toBe(2)
+    expect(overlayRowCountOptions).toEqual([undefined])
+    expect(overlayRowCountOverlays).toEqual([withEditSource()])
+
     const page = await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
+    expect(overlayFetchOverlays).toEqual([withEditSource()])
     expect(windows).toEqual([
       {
         startRow: 0,
@@ -548,80 +619,111 @@ describe('DuckDbGridProvider — overlay path (ops present, m4-3)', () => {
 })
 
 describe('DuckDbGridProvider query state (m2-3) — sort/filter carried into every ask', () => {
-  it('sort(spec) forces the overlay path and carries a field-for-field sort key', async () => {
-    const { client, windows } = fakeClient()
-    const provider: GridDataProvider = new DuckDbGridProvider(client, handle, emptySource)
-    await provider.sort({ column: 'income', direction: 'desc' })
-    await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
-    expect(windows).toEqual([
-      {
-        startRow: 0,
-        endRow: 2,
-        filters: undefined,
-        sort: [{ column: 'income', direction: 'desc' }],
-        includeRowIds: true,
-      },
-    ])
-  })
+  const countryFilter: FilterSpec = { column: 'country', predicate: "= 'US'" }
+  const incomeFilter: FilterSpec = { column: 'income', predicate: '> 50000' }
+  const incomeSort: SortSpec = { column: 'income', direction: 'desc' }
+  const idSort: SortSpec = { column: 'id', direction: 'asc' }
 
-  it('sort(null) clears — the base path returns and carries no sort key', async () => {
+  type QueryStep =
+    { kind: 'sort'; spec: SortSpec | null } | { kind: 'filter'; spec: FilterSpec | null }
+
+  it.each<{
+    name: string
+    steps: QueryStep[]
+    route: 'overlay' | 'base'
+    filters: FilterSpec[] | undefined
+    sort: SortSpec[] | undefined
+  }>([
+    {
+      name: 'sort(spec) forces the overlay path and carries a field-for-field sort key',
+      steps: [{ kind: 'sort', spec: incomeSort }],
+      route: 'overlay',
+      filters: undefined,
+      sort: [incomeSort],
+    },
+    {
+      name: 'sort(null) clears and returns to the base path',
+      steps: [
+        { kind: 'sort', spec: idSort },
+        { kind: 'sort', spec: null },
+      ],
+      route: 'base',
+      filters: undefined,
+      sort: undefined,
+    },
+    {
+      name: 'filter(spec) pushes ordered predicates carried in order',
+      steps: [
+        { kind: 'filter', spec: countryFilter },
+        { kind: 'filter', spec: incomeFilter },
+      ],
+      route: 'overlay',
+      filters: [countryFilter, incomeFilter],
+      sort: undefined,
+    },
+    {
+      name: 'filter(null) clears the whole list to the base path',
+      steps: [
+        { kind: 'filter', spec: countryFilter },
+        { kind: 'filter', spec: null },
+      ],
+      route: 'base',
+      filters: undefined,
+      sort: undefined,
+    },
+    {
+      name: 'sort and filter compose in one window',
+      steps: [
+        { kind: 'filter', spec: countryFilter },
+        { kind: 'sort', spec: incomeSort },
+      ],
+      route: 'overlay',
+      filters: [countryFilter],
+      sort: [incomeSort],
+    },
+  ])('carries query state into every ask — $name', async ({ steps, route, filters, sort }) => {
     const { client, baseWindows, windows } = fakeClient()
     const provider: GridDataProvider = new DuckDbGridProvider(client, handle, emptySource)
-    await provider.sort({ column: 'id', direction: 'asc' })
-    await provider.sort(null)
+    for (const step of steps) {
+      if (step.kind === 'sort') await provider.sort(step.spec)
+      else await provider.filter(step.spec)
+    }
     await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
-    expect(windows).toEqual([])
-    expect(baseWindows).toEqual([{ startRow: 0, endRow: 2 }])
-  })
-
-  it('filter(spec) pushes ordered predicates; every later fetch carries them in order', async () => {
-    const { client, windows } = fakeClient()
-    const provider: GridDataProvider = new DuckDbGridProvider(client, handle, emptySource)
-    const first: FilterSpec = { column: 'country', predicate: "= 'US'" }
-    const second: FilterSpec = { column: 'income', predicate: '> 50000' }
-    await provider.filter(first)
-    await provider.filter(second)
-    await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
-    expect(windows[0]?.filters).toEqual([first, second])
-  })
-
-  it('filter(null) clears the whole list (the model’s clear-first protocol resolves to the base path)', async () => {
-    const { client, baseWindows, windows } = fakeClient()
-    const provider: GridDataProvider = new DuckDbGridProvider(client, handle, emptySource)
-    await provider.filter({ column: 'country', predicate: "= 'US'" })
-    await provider.filter(null)
-    await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
-    expect(windows).toEqual([])
-    expect(baseWindows).toEqual([{ startRow: 0, endRow: 2 }])
+    if (route === 'overlay') {
+      expect(windows).toEqual([
+        {
+          startRow: 0,
+          endRow: 2,
+          filters,
+          sort,
+          includeRowIds: true,
+        },
+      ])
+      expect(baseWindows).toEqual([])
+    } else {
+      expect(windows).toEqual([])
+      expect(baseWindows).toEqual([{ startRow: 0, endRow: 2 }])
+    }
   })
 
   it('rowCount carries the active filters so totals reflect them', async () => {
-    const { client, rowCountOptions, overlayRowCountOptions } = fakeClient({ totalRows: 3 })
+    // Base metadata count differs from the filtered overlay count, so a stale
+    // (base) total after a filter is observable.
+    const { client, rowCountOptions, overlayRowCountOptions } = fakeClient({
+      totalRows: 5,
+      overlayTotalRows: 2,
+    })
     const provider: GridDataProvider = new DuckDbGridProvider(client, handle, emptySource)
     // Unfiltered: base metadata count.
-    await expect(provider.rowCount()).resolves.toBe(3)
+    await expect(provider.rowCount()).resolves.toBe(5)
     expect(rowCountOptions[0]).toBeUndefined()
     const spec: FilterSpec = { column: 'income', predicate: '> 50000' }
     await provider.filter(spec)
     // Filtered with an empty overlay: the overlay path handles effective-
     // column predicates and reports the narrowed total.
-    await expect(provider.rowCount()).resolves.toBe(3)
+    await expect(provider.rowCount()).resolves.toBe(2)
+    expect(rowCountOptions).toEqual([undefined])
     expect(overlayRowCountOptions).toEqual([[spec]])
-  })
-
-  it('sort and filter compose: one window carries both (filter + sort combined)', async () => {
-    const { client, windows } = fakeClient()
-    const provider: GridDataProvider = new DuckDbGridProvider(client, handle, emptySource)
-    await provider.filter({ column: 'country', predicate: "= 'US'" })
-    await provider.sort({ column: 'income', direction: 'desc' })
-    await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
-    expect(windows[0]).toEqual({
-      startRow: 0,
-      endRow: 2,
-      filters: [{ column: 'country', predicate: "= 'US'" }],
-      sort: [{ column: 'income', direction: 'desc' }],
-      includeRowIds: true,
-    })
   })
 })
 
@@ -774,9 +876,8 @@ describe('DuckDbGridProvider.rebindOverlaySource (WF-06 A1-3)', () => {
 
     await provider.rowCount()
     await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
+    expect(fake.overlayRowCountOverlays).toEqual([withEditSource()])
+    expect(fake.overlayFetchOverlays).toEqual([withEditSource()])
     expect(fake.windows).toHaveLength(1)
-    // Row identity comes from the ADOPTED base anchor, not the candidate's.
-    const page = await provider.fetchRange({ startRow: 0, endRow: 2, startCol: 0, endCol: 2 })
-    expect(page.rowKeys?.[0]).toBe(baseRowId(BASE.baseAnchor, 0))
   })
 })

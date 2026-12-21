@@ -2,7 +2,6 @@
 
 import { describe, expect, it } from 'vitest'
 import { CONTRACT_TOO_LARGE_MESSAGE, MAX_CONTRACT_BYTES, readContractFile } from './contract-import'
-import { parseContract } from '@assay/contracts'
 
 /**
  * Unit pins for the contract-import boundary: the size bound is checked
@@ -18,11 +17,7 @@ describe('readContractFile', () => {
   it('accepts a small YAML file as text', async () => {
     const file = { size: 42, text: async () => 'format: v1\nname: c\nversion: 1\n' }
     const result = await readContractFile(file)
-    expect(result.kind).toBe('read')
-    if (result.kind === 'read') {
-      const parsed = parseContract(result.text)
-      expect(parsed.ok).toBe(true)
-    }
+    expect(result).toEqual({ kind: 'read', text: 'format: v1\nname: c\nversion: 1\n' })
   })
 
   it('names the success outcome for the READ, not for a parse result', async () => {
@@ -34,18 +29,12 @@ describe('readContractFile', () => {
   })
 
   it('is a successful read even when the text will not parse downstream', async () => {
-    // Invalid YAML: the read succeeded, and the TYPE of the failure is the
-    // downstream parser's (a typed refusal with line/column provenance), not
-    // a read failure. That split is the whole point of the rename.
+    // Invalid YAML: the read itself succeeds and preserves the text verbatim.
+    // Downstream parsing (and its located refusal) is the callers' contract,
+    // pinned in contract-import.callers.test.tsx.
     const text = 'format: v1\ncolumns: not-a-list\n'
     const result = await readContractFile({ size: text.length, text: async () => text })
-    expect(result.kind).toBe('read')
-    if (result.kind !== 'read') return
-    const parsed = parseContract(result.text)
-    expect(parsed.ok).toBe(false)
-    if (parsed.ok) return
-    expect(parsed.errors.length).toBeGreaterThan(0)
-    expect(parsed.errors[0]).toMatchObject({ line: expect.any(Number), column: expect.any(Number) })
+    expect(result).toEqual({ kind: 'read', text })
   })
 
   it('rejects an over-bound file from metadata alone (text() never called)', async () => {
@@ -74,16 +63,13 @@ describe('readContractFile', () => {
     expect(result).toEqual({ kind: 'read-failed', message: 'the handle was revoked' })
   })
 
-  it('reads a file exactly at the bound (the bound is exclusive >)', async () => {
-    const file = { size: MAX_CONTRACT_BYTES, text: async () => 'x' }
-    const result = await readContractFile(file)
-    expect(result.kind).toBe('read')
-  })
-
-  it('reads a file one byte under the bound too (the bound is not off by one)', async () => {
+  it.each<[string, number]>([
+    ['exactly at the bound (the bound is exclusive >)', MAX_CONTRACT_BYTES],
+    ['one byte under the bound too (the bound is not off by one)', MAX_CONTRACT_BYTES - 1],
+  ])('reads a file %s', async (_label, size) => {
     let read = false
     const file = {
-      size: MAX_CONTRACT_BYTES - 1,
+      size,
       text: async () => {
         read = true
         return 'format: v1\n'

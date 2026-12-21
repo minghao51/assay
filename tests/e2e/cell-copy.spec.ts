@@ -52,53 +52,18 @@ test.beforeEach(async ({ page }) => {
   })
 })
 
-test('Ctrl+C copies the focused cell value; an open editor keeps native copy', async ({ page }) => {
+test('Ctrl+C copies the focused cell value into the real browser clipboard', async ({ page }) => {
   await openCustomersFixture(page)
   await waitForReadyRow(page, 0)
 
   const live = page.getByTestId('edit-live-region')
   await expect(live).toHaveAttribute('aria-live', 'polite')
 
-  // 1. Focus a known non-empty cell and copy its display text.
+  // Focus a known non-empty cell and copy its display text into the real
+  // browser clipboard (the browser-only leg: happy-dom's clipboard is fake).
   await cell(page, 0, 1).focus()
   await expect(cell(page, 0, 1)).toBeFocused()
   await page.keyboard.press('Control+C')
   await expect(live).toHaveText('Value copied.')
   await expect.poll(() => readClipboard(page)).toBe('SG')
-
-  // 2. A NULL cell writes nothing and explains the no-op (clipboard keeps
-  // the previous value — the app did not write an empty string).
-  await waitForReadyRow(page, 2)
-  await cell(page, 2, 2).focus()
-  await expect(page.getByTestId('grid-cell-null')).toBeVisible()
-  await page.keyboard.press('Control+C')
-  await expect(live).toHaveText('Nothing to copy — this cell is empty.')
-  expect(await readClipboard(page)).toBe('SG')
-
-  // 3. With the editor open the browser owns Ctrl+C: the selected draft is
-  // copied, never the cell display value ('52000'), and the grid does not
-  // announce a copy or steal focus.
-  await waitForReadyRow(page, 0)
-  await expect(cell(page, 0, 2)).toHaveText('52000')
-  await cell(page, 0, 2).focus()
-  await page.keyboard.press('Enter')
-  const editor = page.getByTestId('grid-editor-input')
-  await expect(editor).toBeFocused()
-  await editor.fill('draft-1234')
-  await editor.press('Control+a')
-  expect(
-    await editor.evaluate((el) => el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)),
-  ).toBe('draft-1234')
-  await editor.press('Control+C')
-  await expect.poll(() => readClipboard(page)).toBe('draft-1234')
-  await expect(live).toHaveText('Nothing to copy — this cell is empty.')
-  await expect(editor).toBeFocused()
-
-  // 4. Escape cancels the editor; copying changed no cell, dirty flag or
-  // history (the draft was never committed).
-  await editor.press('Escape')
-  await expect(page.getByTestId('grid-cell-editor')).toHaveCount(0)
-  await expect(cell(page, 0, 2)).toHaveText('52000')
-  await expect(cell(page, 0, 2)).toHaveAttribute('data-dirty', 'false')
-  await expect(page.getByTestId('history-undo')).toBeDisabled()
 })

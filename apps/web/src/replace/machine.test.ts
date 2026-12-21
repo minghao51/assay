@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { NO_REPLACEMENT_INTENT, beginIntent, canAdopt, isIntentCurrent } from './machine'
+import type { ReplacementIntent } from './machine'
 import type { Phase } from '../sessions/types'
 
 /**
@@ -27,6 +28,64 @@ const READY: Phase = {
   provider: {} as never,
 }
 
+const ADOPT_ROWS: readonly {
+  readonly name: string
+  readonly intent: ReplacementIntent
+  readonly currentSeq: number
+  readonly phase: Phase
+  readonly capturedPhase: Phase
+  readonly expected: boolean
+}[] = [
+  {
+    name: 'adopts the current opening-candidate on the captured phase',
+    intent: beginIntent('opening-candidate', 2),
+    currentSeq: 2,
+    phase: READY,
+    capturedPhase: READY,
+    expected: true,
+  },
+  {
+    name: 'rejects a superseded sequence',
+    intent: beginIntent('opening-candidate', 1),
+    currentSeq: 2,
+    phase: READY,
+    capturedPhase: READY,
+    expected: false,
+  },
+  {
+    name: 'rejects a phase that is no longer the captured one',
+    intent: beginIntent('opening-candidate', 2),
+    currentSeq: 2,
+    phase: { ...READY },
+    capturedPhase: READY,
+    expected: false,
+  },
+  {
+    name: 'rejects the none intent',
+    intent: NO_REPLACEMENT_INTENT,
+    currentSeq: 2,
+    phase: READY,
+    capturedPhase: READY,
+    expected: false,
+  },
+  {
+    name: 'rejects a guard intent',
+    intent: beginIntent('guard', 2),
+    currentSeq: 2,
+    phase: READY,
+    capturedPhase: READY,
+    expected: false,
+  },
+  {
+    name: 'rejects a choosing intent',
+    intent: beginIntent('choosing', 2),
+    currentSeq: 2,
+    phase: READY,
+    capturedPhase: READY,
+    expected: false,
+  },
+]
+
 describe('WF-06 machine — intent shapes', () => {
   it('carries no sequence on `none` and copies the sequence into every in-flight kind', () => {
     expect(NO_REPLACEMENT_INTENT).toEqual({ kind: 'none' })
@@ -51,46 +110,14 @@ describe('WF-06 machine — late-result identity (T10)', () => {
 })
 
 describe('WF-06 machine — adoption precondition (N8, e2e-unreachable)', () => {
-  it('adopts only the current `opening-candidate` on the captured phase', () => {
+  it.each(ADOPT_ROWS)('canAdopt — $name', (row) => {
     expect(
       canAdopt({
-        intent: beginIntent('opening-candidate', 2),
-        currentSeq: 2,
-        phase: READY,
-        capturedPhase: READY,
+        intent: row.intent,
+        currentSeq: row.currentSeq,
+        phase: row.phase,
+        capturedPhase: row.capturedPhase,
       }),
-    ).toBe(true)
-  })
-
-  it('rejects a superseded sequence', () => {
-    expect(
-      canAdopt({
-        intent: beginIntent('opening-candidate', 1),
-        currentSeq: 2,
-        phase: READY,
-        capturedPhase: READY,
-      }),
-    ).toBe(false)
-  })
-
-  it('rejects a phase that is no longer the captured one', () => {
-    expect(
-      canAdopt({
-        intent: beginIntent('opening-candidate', 2),
-        currentSeq: 2,
-        phase: { ...READY },
-        capturedPhase: READY,
-      }),
-    ).toBe(false)
-  })
-
-  it('rejects every intent that is not opening-candidate', () => {
-    for (const intent of [
-      NO_REPLACEMENT_INTENT,
-      beginIntent('guard', 2),
-      beginIntent('choosing', 2),
-    ]) {
-      expect(canAdopt({ intent, currentSeq: 2, phase: READY, capturedPhase: READY })).toBe(false)
-    }
+    ).toBe(row.expected)
   })
 })

@@ -13,12 +13,29 @@ import type { ArrowTableLike } from './grid/provider'
  * preparation, the atomic adoption and every notice are real code.
  *
  * Copy is pinned as INDEPENDENT literals here (never imported from
- * `replace/messages.ts`), like the export/help precedent.
+ * `replace/messages.ts`), like the export/help precedent — but only ONCE per
+ * claim: the byte-exact guard copy belongs to `replace/ReplaceGuard.test.tsx`
+ * (`:74-99`) and `tests/e2e/replace-guard.spec.ts` (`:232-243`), the open-failure
+ * classification truth table to `edit/session.test.ts` (`:298-425`) and the
+ * `History · N pending` summary to `App.section-summaries.test.tsx` (`:315`).
+ * This file keeps the App-level wiring: it asserts that the composed app routes
+ * each lifecycle path through the approved copy and, above all, that every
+ * NON-adoption path leaves the live session byte-identical.
+ *
+ * Structure (one `it.each` per lifecycle family, existing cases as rows):
+ *
+ * - the dirty guard's exit paths (Stay / Escape / export-first), with the
+ *   adopting exit covered by the T5 case below;
+ * - every non-adoption path for the panel-local drafts (Stay, picker cancel,
+ *   candidate failures, the held preparation window);
+ * - the candidate-failure stage table (cause per stage, C14 detail confinement);
+ * - the K17 "Open is blocked" DOM table across every phase and owned surface;
+ * - the C15/C16 lifecycle independence from higher-priority refusals.
  *
  * Layer: RTL (happy-dom). The real-engine/browser legs live in
  * `tests/e2e/replace-guard.spec.ts`; the RTL-only legs (native picker
- * cancellation/refusal, supersession, the clipboard marker) are labelled
- * below because Playwright cannot dismiss an OS chooser.
+ * cancellation/refusal, supersession, the native guard `cancel` event) are
+ * labelled below because Playwright cannot dismiss an OS chooser.
  */
 
 const APPROVED = {
@@ -84,8 +101,6 @@ const h = vi.hoisted(() => ({
   pickRequests: 0,
   /** For each picker call: was the guard `<dialog>` still open at that moment? */
   pickSawOpenGuard: [] as boolean[],
-  /** The gate's inputs are read before any state write: notice presence at call. */
-  gateSawNotice: [] as { draft: boolean; cast: boolean }[],
   /** Held cast pre-checks (N17): one resolver per column in call order. */
   castHold: false,
   castHeld: [] as Array<{
@@ -202,25 +217,6 @@ vi.mock('./sessions/session-reset', () => ({
   },
 }))
 
-/**
- * WF-06 (§3.2): record what the gate OBSERVED, so the "gate before any state
- * write" rule is testable — with notices cleared first, a pre-existing notice
- * would already be gone when the gate runs.
- */
-vi.mock('./replace/gate', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./replace/gate')>()
-  return {
-    ...actual,
-    evaluateReadyGesture: (input: Parameters<typeof actual.evaluateReadyGesture>[0]) => {
-      h.gateSawNotice.push({
-        draft: document.querySelector('[data-testid="replace-draft-notice"]') !== null,
-        cast: document.querySelector('[data-testid="replace-cast-notice"]') !== null,
-      })
-      return actual.evaluateReadyGesture(input)
-    },
-  }
-})
-
 vi.mock('./lib/engine', () => {
   const engineClient = {
     open: async (): Promise<{ kind: 'table'; id: string }> => {
@@ -320,7 +316,6 @@ beforeEach(() => {
   h.picks = []
   h.pickRequests = 0
   h.pickSawOpenGuard = []
-  h.gateSawNotice = []
   h.castHold = false
   h.castHeld = []
   h.sameSchema = false
@@ -378,6 +373,34 @@ function liveColumns(): string[] {
     .map((cell) => cell.getAttribute('data-col-name') ?? '')
 }
 
+/**
+ * Park the next model `refresh()` so a history commit stays in flight. Returns
+ * the release callback and the spy (some rows pin that the model really did
+ * refresh once released).
+ */
+function holdNextRefresh() {
+  let release: () => void = () => undefined
+  h.refreshGate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const original = GridViewportModel.prototype.refresh
+  const refresh = vi
+    .spyOn(GridViewportModel.prototype, 'refresh')
+    .mockImplementation(async function (this: GridViewportModel) {
+      h.refreshCalls += 1
+      const gate = h.refreshGate
+      h.refreshGate = null
+      if (gate !== null) await gate
+      return original.call(this)
+    })
+  return {
+    release: () => {
+      release()
+    },
+    refresh,
+  }
+}
+
 const COLUMNS_A = ['id', 'label', 'flag']
 const COLUMNS_B = ['order_id', 'region']
 
@@ -399,9 +422,11 @@ describe('WF-06 — clean session: choose, prepare, adopt once', () => {
     await waitFor(() => {
       expect(h.openCalls).toEqual(['t1', 't2'])
     })
-    // One synchronous adoption: no extra refresh, and the previous session's
-    // record request is retired with it.
+    // One synchronous adoption: no extra refresh.
     expect(refresh).not.toHaveBeenCalled()
+    // The UNIQUE claim of this case: the record request is an app-local slot
+    // owned by the session, so adoption retires it with everything else (no
+    // other test in this file mounts the record dock before an adoption).
     await waitFor(() => {
       expect(screen.queryByTestId('record-inspector')).toBeNull()
     })
@@ -434,8 +459,51 @@ describe('WF-06 — clean session: choose, prepare, adopt once', () => {
   })
 })
 
-describe('WF-06 — dirty session: the native guard', () => {
-  it('shows the byte-exact guard, and Stay preserves the live session', async () => {
+interface GuardExitRow {
+  readonly label: string
+  /** How the guard is closed. `choose` is the adopting exit, covered by T5. */
+  readonly exit: 'stay' | 'cancel' | 'export'
+  /** The `data-testid` that must hold focus after the close, if pinned. */
+  readonly focus: string | null
+  /** T4: this exit opens the EXISTING exporter instead of a chooser. */
+  readonly opensExport: boolean
+}
+
+/**
+ * Every non-adopting exit from the dirty guard, as rows of one table: Stay,
+ * Escape's native `cancel` (which is Stay, T3) and export-first (T4). All three
+ * close the guard, leave the intent at `none` and leave the live session
+ * byte-identical.
+ *
+ * The C1–C7 byte-exact copy is asserted ONCE, in the `Stay` row: it is owned by
+ * `replace/ReplaceGuard.test.tsx:74-99` (component, incl. "no pending count")
+ * and `tests/e2e/replace-guard.spec.ts:232-243` (real browser). What only this
+ * file can prove is that the REAL `App` mounts that guard for a dirty session
+ * and that each close path preserves the session.
+ */
+const GUARD_EXITS: readonly GuardExitRow[] = [
+  {
+    label: 'Stay closes the guard and preserves the live session',
+    exit: 'stay',
+    focus: 'open-button',
+    opensExport: false,
+  },
+  {
+    label: 'Escape (the native cancel event) is Stay and writes nothing',
+    exit: 'cancel',
+    focus: 'open-button',
+    opensExport: false,
+  },
+  {
+    label: 'export-first closes the guard, ends the intent and opens the existing exporter',
+    exit: 'export',
+    focus: null,
+    opensExport: true,
+  },
+]
+
+describe('WF-06 — dirty session: the native guard and its non-adopting exits', () => {
+  it.each(GUARD_EXITS)('$label', async (row) => {
     await openFirstDataset()
     await makeDirty()
     await clickReadyOpen()
@@ -443,74 +511,63 @@ describe('WF-06 — dirty session: the native guard', () => {
     const guard = screen.getByTestId('replace-guard')
     expect(guard.tagName).toBe('DIALOG')
     expect(guard.getAttribute('aria-labelledby')).toBe('replace-guard-title')
-    expect(screen.getByTestId('replace-guard-staged').textContent).toBe(APPROVED.guardStaged)
-    expect(screen.getByTestId('replace-guard-export').textContent).toBe(APPROVED.guardExport)
-    expect(screen.getByTestId('replace-guard-stays').textContent).toBe(APPROVED.guardStays)
-    expect(screen.getByTestId('replace-stay').textContent).toBe(APPROVED.stay)
-    expect(screen.getByTestId('replace-export').textContent).toBe(APPROVED.export)
-    expect(screen.getByTestId('replace-choose').textContent).toBe(APPROVED.choose)
-    // The guard never prints a pending-change count.
-    expect((guard.textContent ?? '').includes('1 pending')).toBe(false)
+    if (row.exit === 'stay') {
+      // C1–C7 byte-exact, asserted once for the whole table (owners above).
+      expect(screen.getByTestId('replace-guard-staged').textContent).toBe(APPROVED.guardStaged)
+      expect(screen.getByTestId('replace-guard-export').textContent).toBe(APPROVED.guardExport)
+      expect(screen.getByTestId('replace-guard-stays').textContent).toBe(APPROVED.guardStays)
+      expect(screen.getByTestId('replace-stay').textContent).toBe(APPROVED.stay)
+      expect(screen.getByTestId('replace-export').textContent).toBe(APPROVED.export)
+      expect(screen.getByTestId('replace-choose').textContent).toBe(APPROVED.choose)
+      // Owner: `replace/ReplaceGuard.test.tsx:94-99` — the guard never prints a
+      // pending-change count.
+      expect((guard.textContent ?? '').includes('1 pending')).toBe(false)
+    }
 
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('replace-stay'))
-    })
+    switch (row.exit) {
+      case 'stay':
+        await act(async () => {
+          fireEvent.click(screen.getByTestId('replace-stay'))
+        })
+        break
+      case 'cancel':
+        // RTL-only leg: the native `cancel` event Playwright cannot dispatch
+        // through an OS-level Escape on a modal `<dialog>`.
+        await act(async () => {
+          ;(guard as HTMLDialogElement).dispatchEvent(new Event('cancel', { cancelable: true }))
+        })
+        break
+      case 'export':
+        await act(async () => {
+          fireEvent.click(screen.getByTestId('replace-export'))
+        })
+        break
+    }
+
+    // Every exit closes the dialog itself and re-opens nothing else.
     expect(screen.queryByTestId('replace-guard')).toBeNull()
-    // The guard's close path returns focus to the connected opener (the Open
-    // control), never to `<body>`.
-    expect(document.activeElement?.getAttribute('data-testid')).toBe('open-button')
-    // T3: untouched live session (history text + table id + phase).
+    if (row.opensExport) expect(screen.getByTestId('export-dialog')).not.toBeNull()
+    else expect(screen.queryByTestId('export-dialog')).toBeNull()
+    // T3/T4: the live session is untouched — same table, same phase, no reset,
+    // no chooser and no second open. A non-adoption path can never replace it.
     expect(liveColumns()).toEqual(COLUMNS_A)
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
-    expect(screen.getByTestId('section-summary-history').textContent).toBe('History · 1 pending')
-    expect(h.pickRequests).toBe(1)
-  })
-
-  it('Escape is Stay (the native cancel event) and writes nothing', async () => {
-    await openFirstDataset()
-    await makeDirty()
-    await clickReadyOpen()
-    const guard = screen.getByTestId('replace-guard') as HTMLDialogElement
-    await act(async () => {
-      guard.dispatchEvent(new Event('cancel', { cancelable: true }))
-    })
-    expect(screen.queryByTestId('replace-guard')).toBeNull()
-    expect(liveColumns()).toEqual(COLUMNS_A)
-    expect(h.pickRequests).toBe(1)
-  })
-
-  it('export-first closes the guard, ends the intent and opens the existing exporter', async () => {
-    await openFirstDataset()
-    await makeDirty()
-    await clickReadyOpen()
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('replace-export'))
-    })
-    expect(screen.queryByTestId('replace-guard')).toBeNull()
-    expect(screen.getByTestId('export-dialog')).not.toBeNull()
-    // T4: the session is untouched and nothing auto-replaces afterwards.
-    expect(liveColumns()).toEqual(COLUMNS_A)
-    expect(screen.getByTestId('section-summary-history').textContent).toBe('History · 1 pending')
     expect(h.pickRequests).toBe(1)
     expect(h.openCalls).toEqual(['t1'])
-  })
-
-  it('choosing from the guard adopts the candidate (T5) and only then resets the session', async () => {
-    await openFirstDataset()
-    await makeDirty()
-    await clickReadyOpen()
-    h.picks = [{ file: new File(['order_id,region\n1,SG\n'], 'orders.csv') }]
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('replace-choose'))
-    })
-    await waitFor(() => {
-      expect(h.openCalls).toEqual(['t1', 't2'])
-    })
-    await waitFor(() => {
-      expect(liveColumns()).toEqual(COLUMNS_B)
-    })
-    // The adopted session has no history and no guard-visible staged state.
-    expect(screen.queryByTestId('section-summary-history')).toBeNull()
+    expect(h.beginCalls).toBe(1)
+    // The session is still the DIRTY one. Only the presence is pinned here: the
+    // `History · 1 pending` summary copy is owned by
+    // `App.section-summaries.test.tsx:315`.
+    expect(screen.queryByTestId('section-summary-history')).not.toBeNull()
+    if (row.exit === 'stay') {
+      expect(screen.getByTestId('section-summary-history').textContent).toBe('History · 1 pending')
+    }
+    // The close path returns focus to the connected opener (the Open control),
+    // never to `<body>`.
+    expect(document.activeElement).not.toBe(document.body)
+    if (row.focus !== null) {
+      expect(document.activeElement?.getAttribute('data-testid')).toBe(row.focus)
+    }
   })
 })
 
@@ -550,20 +607,7 @@ describe('WF-06 — refusals leave the intent at none and never touch the sessio
   it('G4 refuses while a commit is materializing (C15) and never self-advances', async () => {
     await openFirstDataset()
     // Hold the next model refresh so the commit stays in flight.
-    let release: (() => void) | null = null
-    h.refreshGate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const original = GridViewportModel.prototype.refresh
-    const refresh = vi
-      .spyOn(GridViewportModel.prototype, 'refresh')
-      .mockImplementation(async function (this: GridViewportModel) {
-        h.refreshCalls += 1
-        const gate = h.refreshGate
-        h.refreshGate = null
-        if (gate !== null) await gate
-        return original.call(this)
-      })
+    const { release, refresh } = holdNextRefresh()
     const panel = within(screen.getByTestId('schema-panel'))
     await act(async () => {
       fireEvent.click(panel.getByRole('button', { name: 'Rename column label' }))
@@ -585,7 +629,7 @@ describe('WF-06 — refusals leave the intent at none and never touch the sessio
     await clickReadyOpen()
     expect(screen.getByTestId('replace-settling-notice')).not.toBeNull()
     await act(async () => {
-      release?.()
+      release()
     })
     await waitFor(() => {
       expect(screen.queryByTestId('replace-settling-notice')).toBeNull()
@@ -594,152 +638,375 @@ describe('WF-06 — refusals leave the intent at none and never touch the sessio
     expect(h.pickRequests).toBe(1)
     expect(refresh).toHaveBeenCalled()
   })
+})
 
-  it('IC-03 disables the Open control while an intent or an owned modal is open', async () => {
-    await openFirstDataset()
-    const open = (): HTMLElement => screen.getByTestId('open-button')
-    expect(open().hasAttribute('disabled')).toBe(false)
+interface OpenBlockedRow {
+  readonly label: string
+  /** `true`: the row runs against an already-open dataset (ready phase). */
+  readonly ready: boolean
+  /** The genuine first-run state: the telemetry disclosure is a native modal. */
+  readonly disclosure?: boolean
+  /**
+   * Puts the row into its surface/state; the Open control must NOT move it.
+   * Returns the teardown (release the held commit, dismiss the surface).
+   */
+  readonly arrange: () => OpenBlockedTeardown | void | Promise<OpenBlockedTeardown | void>
+  /** The owned surface the row opens, if any. */
+  readonly surface: string | null
+  /**
+   * How a dismissed surface looks afterwards: most unmount, Settings keeps a
+   * `hidden` node in the DOM.
+   */
+  readonly closedSurface?: 'removed' | 'hidden'
+  readonly blocked: boolean
+  /** Attempt the activation; a refused control must start nothing. */
+  readonly click: boolean
+  /** The pick count this row must leave untouched (absolute, never re-read). */
+  readonly picks: number
+  /** A notice the refused activation has to surface, if any. */
+  readonly notice?: string
+}
 
-    // Modal-only truth case: the Export dialog owns the modal position.
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('export-open'))
-    })
-    expect(open().hasAttribute('disabled')).toBe(true)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('export-close'))
-    })
-    expect(open().hasAttribute('disabled')).toBe(false)
+type OpenBlockedTeardown = () => void | Promise<void>
 
-    // Intent-only truth case: a held commit keeps the intent at `none` and the
-    // control ENABLED (a refusal, not a state), which is the IC-03 contrast to
-    // the guard/choosing states below.
-    let release: (() => void) | null = null
-    h.refreshGate = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const original = GridViewportModel.prototype.refresh
-    vi.spyOn(GridViewportModel.prototype, 'refresh').mockImplementation(async function (
-      this: GridViewportModel,
-    ) {
-      const gate = h.refreshGate
-      h.refreshGate = null
-      if (gate !== null) await gate
-      return original.call(this)
-    })
-    const panel = within(screen.getByTestId('schema-panel'))
-    await act(async () => {
-      fireEvent.click(panel.getByRole('button', { name: 'Rename column label' }))
-    })
-    const input = panel.getByTestId('column-rename-input')
-    await act(async () => {
-      fireEvent.change(input, { target: { value: 'tag' } })
-      fireEvent.keyDown(input, { key: 'Enter' })
-    })
-    expect(open().hasAttribute('disabled')).toBe(false)
-    await act(async () => {
-      release?.()
-    })
+/**
+ * K17 (v5 §3.2/§7, IC-03): the Open control is unusable while ANY owned surface
+ * is open OR an intent is active — in **every** phase, so the idle-phase legacy
+ * open cannot run behind the telemetry disclosure, Help or Settings and the
+ * ready-phase gate cannot run behind Export or the guard.
+ *
+ * The `opening`/`error` phase cells (and the `intentActive` cross-product) are
+ * the pure predicate's own table, kept as the separate test below; this table
+ * pins the DOM/wiring for every reachable surface.
+ */
+const OPEN_BLOCKED_ROWS: readonly OpenBlockedRow[] = [
+  {
+    label: 'nothing open in ready',
+    ready: true,
+    arrange: () => undefined,
+    surface: null,
+    blocked: false,
+    click: false,
+    picks: 1,
+  },
+  {
+    // A refusal is NOT a state: a held commit (G4) leaves the intent at `none`,
+    // so the control stays enabled and the gesture is refused by the gate.
+    label: 'a G4 refusal while a commit is materializing',
+    ready: true,
+    arrange: async () => {
+      const { release } = holdNextRefresh()
+      const panel = within(screen.getByTestId('schema-panel'))
+      await act(async () => {
+        fireEvent.click(panel.getByRole('button', { name: 'Rename column label' }))
+      })
+      const input = panel.getByTestId('column-rename-input')
+      await act(async () => {
+        fireEvent.change(input, { target: { value: 'tag' } })
+        fireEvent.keyDown(input, { key: 'Enter' })
+      })
+      return async () => {
+        await act(async () => {
+          release()
+        })
+        await waitFor(() => {
+          expect(screen.queryByTestId('replace-settling-notice')).toBeNull()
+        })
+      }
+    },
+    surface: null,
+    blocked: false,
+    click: true,
+    picks: 1,
+    notice: 'replace-settling-notice',
+  },
+  {
+    label: 'the Export dialog in ready',
+    ready: true,
+    arrange: async () => {
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('export-open'))
+      })
+      return () => {
+        fireEvent.click(screen.getByTestId('export-close'))
+      }
+    },
+    surface: 'export-dialog',
+    blocked: true,
+    click: true,
+    picks: 1,
+  },
+  {
+    label: 'the replace guard (an active intent) in ready',
+    ready: true,
+    arrange: async () => {
+      await makeDirty()
+      await clickReadyOpen()
+      return () => {
+        fireEvent.click(screen.getByTestId('replace-stay'))
+      }
+    },
+    surface: 'replace-guard',
+    blocked: true,
+    click: true,
+    picks: 1,
+  },
+  {
+    label: 'the first-run telemetry disclosure in idle',
+    ready: false,
+    disclosure: true,
+    arrange: () => {
+      return () => {
+        fireEvent.click(screen.getByTestId('telemetry-keep-on'))
+      }
+    },
+    surface: 'telemetry-disclosure',
+    blocked: true,
+    click: true,
+    picks: 0,
+  },
+  {
+    label: 'Help in idle',
+    ready: false,
+    arrange: () => {
+      fireEvent.click(screen.getByTestId('help-open'))
+      return () => {
+        fireEvent.click(screen.getByTestId('help-close'))
+      }
+    },
+    surface: 'workbench-help',
+    blocked: true,
+    click: true,
+    picks: 0,
+  },
+  {
+    label: 'Settings in idle',
+    ready: false,
+    arrange: () => {
+      fireEvent.click(screen.getByTestId('settings-toggle'))
+      return () => {
+        fireEvent.click(screen.getByTestId('settings-toggle'))
+      }
+    },
+    surface: 'settings-dialog',
+    closedSurface: 'hidden',
+    blocked: true,
+    click: true,
+    picks: 0,
+  },
+]
 
-    // Intent-only truth case: the guard is open, so Open is disabled.
-    await clickReadyOpen()
-    expect(screen.queryByTestId('replace-guard')).not.toBeNull()
-    expect(open().hasAttribute('disabled')).toBe(true)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('replace-stay'))
-    })
+describe('WF-06 — K17: no open path behind an owned modal or an intent', () => {
+  it.each(OPEN_BLOCKED_ROWS)('blocks Open behind $label', async (row) => {
+    if (row.ready) await openFirstDataset()
+    else render(<App telemetry={fakeRuntime({ disclosure: row.disclosure === true }) as never} />)
+    const teardown = await row.arrange()
+
+    const phase = row.ready ? 'ready' : 'idle'
+    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe(phase)
+    if (row.surface !== null) expect(screen.queryByTestId(row.surface)).not.toBeNull()
+    // The exporter lives inside the READY subtree, so `openModal === 'export'`
+    // is unreachable in `idle` (the pure predicate table below covers the cell).
+    if (!row.ready) expect(screen.queryByTestId('export-open')).toBeNull()
+
+    const open = screen.getByTestId('open-button') as HTMLButtonElement
+    expect(open.hasAttribute('disabled')).toBe(row.blocked)
+    if (row.click) {
+      // A programmatic activation of a refused control starts nothing.
+      await act(async () => {
+        fireEvent.click(open)
+      })
+    }
+    // Unchanged by the surface AND by the refused click: no picker ever opened.
+    expect(h.pickRequests).toBe(row.picks)
+    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe(phase)
+    if (row.notice !== undefined) expect(screen.queryByTestId(row.notice)).not.toBeNull()
+
+    if (teardown !== undefined && teardown !== null) {
+      await teardown()
+      if (row.surface !== null) {
+        if (row.closedSurface === 'hidden') {
+          expect(screen.getByTestId(row.surface).hasAttribute('hidden')).toBe(true)
+        } else {
+          expect(screen.queryByTestId(row.surface)).toBeNull()
+        }
+      }
+      // Dismissing the surface (or letting the commit settle) restores the
+      // control: the block was the surface's, never a new state of its own.
+      expect(
+        (screen.getByTestId('open-button') as HTMLButtonElement).hasAttribute('disabled'),
+      ).toBe(false)
+    }
   })
 })
 
+/**
+ * K17 (v5 §3.2/§7, IC-03): the Open control is unusable while ANY owned surface
+ * is open — in **every** phase, so the idle-phase legacy open cannot run behind
+ * Help, the first-run telemetry disclosure, Export or Settings.
+ */
+describe('WF-06 — K17: the open predicate itself', () => {
+  it('pins the predicate across every phase and owned surface', () => {
+    const modals = ['help', 'tour', 'disclosure', 'replace', 'export', 'settings'] as const
+    const phases = ['idle', 'opening', 'ready', 'error'] as const
+    for (const phase of phases) {
+      // No modal, no intent, not opening → usable.
+      expect(openControlBlocked({ phase, intentActive: false, openModal: null })).toBe(
+        phase === 'opening',
+      )
+      for (const openModal of modals) {
+        expect(openControlBlocked({ phase, intentActive: false, openModal })).toBe(true)
+        expect(openControlBlocked({ phase, intentActive: true, openModal: null })).toBe(true)
+      }
+    }
+  })
+})
+
+interface FailureStageRow {
+  readonly label: string
+  /** C10's classified, value-free sentence for this stage. */
+  readonly cause: string
+  /** Injects this stage's failure into the picker/engine fakes. */
+  readonly inject: () => void
+  /**
+   * The candidate ids the flow opened: a picked-file/format refusal never gets
+   * past `engine.open`, so only the post-open stages reach `t2`.
+   */
+  readonly openCalls: readonly string[]
+  /** The raw diagnostic, when this row also owns the C14 detail assertions. */
+  readonly detail?: string
+  /** N9: the candidate's `engine.schema` call count after the failure. */
+  readonly candidateSchemaCalls?: number
+  /** C11: the row also proves that retry re-enters `choosing`. */
+  readonly retry?: boolean
+}
+
+const RAW_DIAGNOSTIC = 'Invalid Input Error: marker-9f3a no magic bytes'
+const CANDIDATE_FILE = (): File => new File(['order_id,region\n1,SG\n'], 'orders.csv')
+
+/**
+ * The candidate-failure stage table: the live session survives every stage the
+ * preparation can fail at, and each stage routes through the SAME classified
+ * cause path. The classification truth table itself (which raw diagnostic maps
+ * to which cause, including the DOM-exception-name cases) is owned by
+ * `apps/web/src/edit/session.test.ts:298-425`; what is proved here is that the
+ * App-level failure path asks for it at every stage and never touches the
+ * session.
+ *
+ * The raw diagnostic's home (a CLOSED `<details>` outside the announced alert,
+ * IC-04) is asserted once, in the picked-file row that carries it.
+ */
+const FAILURE_STAGES: readonly FailureStageRow[] = [
+  {
+    label: 'a picked-file read rejection reports the unreadable cause',
+    cause: UNREADABLE_CAUSE,
+    inject: () => {
+      h.picks = [{ getFileError: new Error(RAW_DIAGNOSTIC) }]
+    },
+    openCalls: ['t1'],
+    detail: RAW_DIAGNOSTIC,
+    retry: true,
+  },
+  {
+    label: 'an unsupported-format engine refusal reports the unsupported cause',
+    cause: UNSUPPORTED_CAUSE,
+    inject: () => {
+      h.picks = [{ file: new File(['x'], 'notes.txt') }]
+      h.openFailure =
+        'unsupported dataset format: this engine reads .parquet, .csv, .jsonl and .json files'
+    },
+    openCalls: ['t1'],
+  },
+  {
+    label: 'a candidate BASE schema read failure stays cause-neutral (T9b)',
+    cause: NEUTRAL_CAUSE,
+    inject: () => {
+      h.picks = [{ file: CANDIDATE_FILE() }]
+      h.schemaFailure = 'view materialization failed'
+    },
+    openCalls: ['t1', 't2'],
+  },
+  {
+    label: 'a candidate BASE row count failure stays cause-neutral (T9b)',
+    cause: NEUTRAL_CAUSE,
+    inject: () => {
+      h.picks = [{ file: CANDIDATE_FILE() }]
+      // A post-registration failure at the BASE-metadata stage: `engine.open`
+      // succeeded and `engine.schema` succeeded, then the explicit
+      // pre-provider `engineClient.rowCount` read fails. One retained
+      // candidate table (ADR 0047).
+      h.rowCountFailure = 'view materialization failed'
+    },
+    openCalls: ['t1', 't2'],
+  },
+  {
+    label: 'a PROVIDER read inside model.load() stays cause-neutral (N9)',
+    cause: NEUTRAL_CAUSE,
+    inject: () => {
+      h.picks = [{ file: CANDIDATE_FILE() }]
+      // Fail the SECOND `engine.schema` call made for the candidate handle.
+      // Call 1 is App's explicit base read; call 2 is
+      // `DuckDbGridProvider.schema()` awaited by `GridViewportModel.load()` — so
+      // the failure really comes from the provider/model load, after
+      // `engineClient.open` succeeded and after the provider was constructed.
+      h.schemaFailureAtCandidateCall = 2
+    },
+    openCalls: ['t1', 't2'],
+    candidateSchemaCalls: 2,
+  },
+]
+
 describe('WF-06 — candidate failure keeps the live session (C10/C14)', () => {
-  it('reports the classified cause and confines the raw diagnostic to the closed detail block', async () => {
+  it.each(FAILURE_STAGES)('$label', async (row) => {
     await openFirstDataset()
-    const clipboardWrite = vi.fn(async () => undefined)
-    const execCommand = vi.fn()
-    Object.defineProperty(navigator, 'clipboard', {
-      value: { writeText: clipboardWrite },
-      configurable: true,
-    })
-    Object.defineProperty(document, 'execCommand', { value: execCommand, configurable: true })
-
-    const MARKER = 'Invalid Input Error: marker-9f3a no magic bytes'
-    h.picks = [{ getFileError: new Error(MARKER) }]
+    expect(h.beginCalls).toBe(1)
+    row.inject()
     await clickReadyOpen()
-
     await waitFor(() => {
       expect(screen.queryByTestId('replace-error')).not.toBeNull()
     })
-    // C10 is the classified, value-free sentence — never the raw diagnostic.
-    expect(failureText()).toBe(UNREADABLE_CAUSE + FAILURE_SUFFIX)
-    expect(failureText()).not.toContain('marker-9f3a')
-    // IC-04: a CLOSED <details> whose only content block is the <pre>.
-    const details = screen.getByTestId('replace-error-details') as HTMLDetailsElement
-    expect(details.tagName).toBe('DETAILS')
-    expect(details.open).toBe(false)
-    expect(details.querySelectorAll('pre')).toHaveLength(1)
-    expect(details.querySelector('pre')?.textContent).toBe(MARKER)
-    expect(within(details).getByText('Technical detail')).not.toBeNull()
-    // The announced alert text lives OUTSIDE the non-live details subtree.
-    expect(screen.getByTestId('replace-error-text').getAttribute('role')).toBe('alert')
-    expect(screen.getByTestId('replace-error-text').contains(details)).toBe(false)
-    expect(document.title).not.toContain('marker-9f3a')
-    // No app-initiated clipboard write anywhere in the failure flow.
-    expect(clipboardWrite).not.toHaveBeenCalled()
-    expect(execCommand).not.toHaveBeenCalled()
-    // N16 (user-copy half): a USER copy of the visible text is allowed and not
-    // suppressed — no preventDefault, no onCopy handler, and the text stays
-    // selectable (the stylesheet keeps `user-select: text`).
-    const pre = details.querySelector('pre') as HTMLElement
-    const copyEvent = new Event('copy', { bubbles: true, cancelable: true })
-    act(() => {
-      pre.dispatchEvent(copyEvent)
-    })
-    expect(copyEvent.defaultPrevented).toBe(false)
-    expect((pre as unknown as { oncopy: unknown }).oncopy).toBeNull()
-    expect(window.getComputedStyle(pre).userSelect).not.toBe('none')
 
-    // The live session is untouched and C11 re-enters choosing.
+    // C10 is the classified, value-free sentence — never the raw diagnostic.
+    expect(failureText()).toBe(row.cause + FAILURE_SUFFIX)
+
+    if (row.detail !== undefined) {
+      // IC-04: a CLOSED <details> whose only content block is the raw <pre>.
+      const details = screen.getByTestId('replace-error-details') as HTMLDetailsElement
+      expect(details.tagName).toBe('DETAILS')
+      expect(details.open).toBe(false)
+      expect(details.querySelectorAll('pre')).toHaveLength(1)
+      expect(details.querySelector('pre')?.textContent).toBe(row.detail)
+      expect(within(details).getByText('Technical detail')).not.toBeNull()
+      // The announced alert lives OUTSIDE the non-live details subtree and
+      // carries only the cause — the raw text is parked in the disclosure.
+      const alert = screen.getByTestId('replace-error-text')
+      expect(alert.getAttribute('role')).toBe('alert')
+      expect(alert.contains(details)).toBe(false)
+      expect(alert.textContent ?? '').not.toContain(row.detail)
+    }
+
+    // The live session is untouched (no adoption ⇒ no reset) and stays `ready`.
     expect(liveColumns()).toEqual(COLUMNS_A)
     expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
-    expect(screen.getByTestId('replace-retry').textContent).toBe(APPROVED.retry)
-    h.picks = [{ cancel: true }]
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('replace-retry'))
-    })
-    await waitFor(() => {
-      expect(screen.getByTestId('replace-notice').textContent).toBe(APPROVED.pickerNotice)
-    })
-    expect(screen.queryByTestId('replace-error')).toBeNull()
-    expect(liveColumns()).toEqual(COLUMNS_A)
-  })
+    expect(h.openCalls).toEqual(row.openCalls)
+    expect(h.beginCalls).toBe(1)
+    if (row.candidateSchemaCalls !== undefined) {
+      expect(h.candidateSchemaCalls).toBe(row.candidateSchemaCalls)
+    }
 
-  it('maps an unsupported-format engine refusal to the unsupported cause', async () => {
-    await openFirstDataset()
-    h.picks = [{ file: new File(['x'], 'notes.txt') }]
-    h.openFailure =
-      'unsupported dataset format: this engine reads .parquet, .csv, .jsonl and .json files'
-    await clickReadyOpen()
-    await waitFor(() => {
-      expect(screen.queryByTestId('replace-error')).not.toBeNull()
-    })
-    expect(failureText()).toBe(UNSUPPORTED_CAUSE + FAILURE_SUFFIX)
-    expect(screen.getByTestId('replace-error-detail').textContent).toContain('unsupported')
-    expect(liveColumns()).toEqual(COLUMNS_A)
-  })
-
-  it('keeps the live session when the candidate BASE schema read fails before the provider exists (T9b)', async () => {
-    await openFirstDataset()
-    h.picks = [{ file: new File(['order_id,region\n1,SG\n'], 'orders.csv') }]
-    h.schemaFailure = 'view materialization failed'
-    await clickReadyOpen()
-    await waitFor(() => {
-      expect(screen.queryByTestId('replace-error')).not.toBeNull()
-    })
-    // The failure classification is cause-neutral for a non-read failure.
-    expect(failureText()).toBe(
-      'The file could not be opened. You can try another file.' + FAILURE_SUFFIX,
-    )
-    expect(liveColumns()).toEqual(COLUMNS_A)
-    expect(h.openCalls).toEqual(['t1', 't2'])
+    if (row.retry === true) {
+      // C11: retry re-enters `choosing`; it is never the destroy-first flow.
+      expect(screen.getByTestId('replace-retry').textContent).toBe(APPROVED.retry)
+      h.picks = [{ cancel: true }]
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('replace-retry'))
+      })
+      await waitFor(() => {
+        expect(screen.getByTestId('replace-notice').textContent).toBe(APPROVED.pickerNotice)
+      })
+      expect(screen.queryByTestId('replace-error')).toBeNull()
+      expect(liveColumns()).toEqual(COLUMNS_A)
+    }
   })
 })
 
@@ -754,6 +1021,9 @@ async function makeDirty(): Promise<void> {
     fireEvent.change(input, { target: { value: 'tag' } })
     fireEvent.keyDown(input, { key: 'Enter' })
   })
+  // Synchronisation point, not a copy pin: the settled commit is published with
+  // the history summary (the `History · N pending` copy itself is owned by
+  // `App.section-summaries.test.tsx:315`).
   await waitFor(() => {
     expect(screen.getByTestId('section-summary-history').textContent).toBe('History · 1 pending')
   })
@@ -818,62 +1088,133 @@ const SEEDED_DRAFTS = {
   cast: 'VARCHAR',
 }
 
+interface DraftPathRow {
+  readonly label: string
+  /** T3 (Stay) runs on the dirty path, so one rename is applied first. */
+  readonly dirty?: boolean
+  /**
+   * Drives the path up to (and past) its own observable, then returns the row's
+   * settle step — `undefined` for every path that ends in a non-adoption.
+   */
+  readonly run: () => Promise<(() => Promise<void>) | undefined>
+}
+
+/**
+ * Every NON-adoption path in one table: Stay, a picker cancel, a picked-file
+ * read rejection, a post-registration failure and the held preparation window.
+ * The shared tail is the point — every one of them must leave the seeded
+ * panel-local drafts byte-identical and must not run a single session reset.
+ *
+ * The OPPOSING case (an adoption discards every draft) is the separate test
+ * below: it is the only proof that the reset actually fires.
+ */
+const DRAFT_PATHS: readonly DraftPathRow[] = [
+  {
+    label: 'Stay on the guard (T3)',
+    dirty: true,
+    run: async () => {
+      await clickReadyOpen()
+      expect(screen.getByTestId('replace-guard')).not.toBeNull()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('replace-stay'))
+      })
+      return undefined
+    },
+  },
+  {
+    label: 'a picker cancel (T6)',
+    run: async () => {
+      h.picks = [{ cancel: true }]
+      await clickReadyOpen()
+      await waitFor(() => {
+        expect(screen.getByTestId('replace-notice')).not.toBeNull()
+      })
+      return undefined
+    },
+  },
+  {
+    label: 'a picked-file read rejection (T9)',
+    run: async () => {
+      h.picks = [{ getFileError: new Error('Invalid Input Error: no magic bytes') }]
+      await clickReadyOpen()
+      await waitFor(() => {
+        expect(screen.queryByTestId('replace-error')).not.toBeNull()
+      })
+      return undefined
+    },
+  },
+  {
+    label: 'a failure after the candidate provider exists (T9b)',
+    run: async () => {
+      h.picks = [{ getFileError: new Error('Invalid Input Error: no magic bytes') }]
+      await clickReadyOpen()
+      await waitFor(() => {
+        expect(screen.queryByTestId('replace-error')).not.toBeNull()
+      })
+      // The second, post-registration failure on the retry: the picker succeeds
+      // and `engine.open` succeeds, then the BASE row count read fails. One
+      // retained candidate table may exist (ADR 0047); the session is untouched.
+      h.rowCountFailure = 'view materialization failed'
+      h.picks = [{ file: new File(['id,label\n1,x\n'], 'again.csv') }]
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('replace-retry'))
+      })
+      await waitFor(() => {
+        expect(h.openCalls).toEqual(['t1', 't2'])
+      })
+      await waitFor(() => {
+        expect(screen.queryByTestId('replace-error')).not.toBeNull()
+      })
+      return undefined
+    },
+  },
+  {
+    label: 'the candidate preparation window held (T7)',
+    run: async () => {
+      // Park the candidate's `engine.open`, so the whole `opening-candidate`
+      // window is stable while the shared tail runs: the draft state must be
+      // untouched and no reset may have run yet (the ready subtree did not
+      // remount during the preparation).
+      let release: () => void = () => undefined
+      h.upcomingOpenGate = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      h.picks = [{ file: new File(['id,label\n2,y\n'], 'held.csv') }]
+      await clickReadyOpen()
+      await waitFor(() => {
+        expect(screen.queryByTestId('replace-progress')).not.toBeNull()
+      })
+      return async () => {
+        h.upcomingOpenGate = null
+        release()
+        await waitFor(() => {
+          expect(h.beginCalls).toBe(2)
+        })
+      }
+    },
+  },
+]
+
 describe('WF-06 — adoption-disposable drafts (T8/§3.4)', () => {
-  it('preserves SQL/filter/rename drafts across Stay (T3) and resets nothing', async () => {
+  it.each(DRAFT_PATHS)('keeps every draft across $label', async (row) => {
     await openFirstDataset()
     expect(h.beginCalls).toBe(1)
-    // T3 is the DIRTY path's Stay: one applied rename, then the drafts.
-    await makeDirty()
+    if (row.dirty === true) await makeDirty()
     seedDrafts()
     expect(readDrafts()).toEqual(SEEDED_DRAFTS)
 
-    await clickReadyOpen()
-    expect(screen.getByTestId('replace-guard')).not.toBeNull()
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('replace-stay'))
-    })
-    expect(readDrafts()).toEqual(SEEDED_DRAFTS)
-    // No adoption ⇒ NO session reset (the single proof for every slot: editing,
-    // validation, diff, pipeline and the app-local requests).
-    expect(h.beginCalls).toBe(1)
-  })
+    const settle = await row.run()
 
-  it('preserves the same drafts across a picker cancel (T6)', async () => {
-    await openFirstDataset()
-    seedDrafts()
-    h.picks = [{ cancel: true }]
-    await clickReadyOpen()
-    await waitFor(() => {
-      expect(screen.getByTestId('replace-notice')).not.toBeNull()
-    })
+    // Shared tail: no adoption ⇒ every panel-local draft survives byte-for-byte
+    // and NO session reset ran. `beginSession` is the single reset point for
+    // every slot (editing, validation, diff, pipeline, app-local requests), so
+    // one counter is one proof for all of them.
     expect(readDrafts()).toEqual(SEEDED_DRAFTS)
     expect(h.beginCalls).toBe(1)
-  })
+    expect(liveColumns()).toEqual(COLUMNS_A)
+    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('ready')
 
-  it('preserves the same drafts across a candidate failure (T9/T9b)', async () => {
-    await openFirstDataset()
-    seedDrafts()
-    h.picks = [{ getFileError: new Error('Invalid Input Error: no magic bytes') }]
-    await clickReadyOpen()
-    await waitFor(() => {
-      expect(screen.queryByTestId('replace-error')).not.toBeNull()
-    })
-    expect(readDrafts()).toEqual(SEEDED_DRAFTS)
-    expect(h.beginCalls).toBe(1)
-
-    // T9b (post-registration): the provider/`model.load` rejection keeps them
-    // too — one retained candidate table may exist (ADR 0047), the session is
-    // untouched.
-    h.rowCountFailure = 'view materialization failed'
-    h.picks = [{ file: new File(['id,label\n1,x\n'], 'again.csv') }]
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('replace-retry'))
-    })
-    await waitFor(() => {
-      expect(screen.queryByTestId('replace-error')).not.toBeNull()
-    })
-    expect(readDrafts()).toEqual(SEEDED_DRAFTS)
-    expect(h.beginCalls).toBe(1)
+    await settle?.()
   })
 
   it('discards every draft when a replacement is adopted (T8)', async () => {
@@ -898,32 +1239,6 @@ describe('WF-06 — adoption-disposable drafts (T8/§3.4)', () => {
         name: 'Rename column label',
       }),
     ).toBeTruthy()
-  })
-
-  it('proves the panel region does NOT remount during candidate preparation (T7)', async () => {
-    await openFirstDataset()
-    seedDrafts()
-    // Park the candidate's `engine.open`, so the whole `opening-candidate`
-    // window is stable: the draft state must be untouched and no reset may have
-    // run yet (the ready subtree did not remount during preparation).
-    let release: () => void = () => undefined
-    h.upcomingOpenGate = new Promise<void>((resolve) => {
-      release = () => {
-        resolve()
-      }
-    })
-    h.picks = [{ file: new File(['id,label\n2,y\n'], 'held.csv') }]
-    await clickReadyOpen()
-    await waitFor(() => {
-      expect(screen.queryByTestId('replace-progress')).not.toBeNull()
-    })
-    expect(readDrafts()).toEqual(SEEDED_DRAFTS)
-    expect(h.beginCalls).toBe(1)
-    h.upcomingOpenGate = null
-    release()
-    await waitFor(() => {
-      expect(h.beginCalls).toBe(2)
-    })
   })
 })
 
@@ -957,12 +1272,13 @@ describe('WF-06 — N17: the aggregate cast set, non-committing B first', () => 
     expect(h.castHeld.map((held) => held.column)).toEqual(['id', 'label'])
     expect(document.querySelectorAll('[data-testid="column-cast-pending"]')).toHaveLength(2)
 
-    // Both pending: Open is refused with C16 and no picker/guard appears.
+    // Both pending: Open is refused with C16 and no picker/guard appears. The
+    // idle open of this harness consumed exactly one pick, and the refused
+    // gesture adds none.
     await clickReadyOpen()
     expect(screen.getByTestId('replace-cast-notice').textContent).toBe(APPROVED.cast)
     expect(screen.queryByTestId('replace-guard')).toBeNull()
-    const picksBefore = h.pickRequests
-    expect(h.pickRequests).toBe(picksBefore)
+    expect(h.pickRequests).toBe(1)
 
     // Resolve B FIRST as a NON-COMMITTING outcome (a refusal appends nothing,
     // so no mutation starts and C15 cannot take precedence): A is still in
@@ -975,7 +1291,7 @@ describe('WF-06 — N17: the aggregate cast set, non-committing B first', () => 
     expect(screen.getByTestId('replace-cast-notice')).not.toBeNull()
     await clickReadyOpen()
     expect(screen.queryByTestId('replace-guard')).toBeNull()
-    expect(h.pickRequests).toBe(picksBefore)
+    expect(h.pickRequests).toBe(1)
 
     // Resolve A (also non-committing): count 0, C16 clears, and the next Open
     // proceeds into the picker.
@@ -989,38 +1305,27 @@ describe('WF-06 — N17: the aggregate cast set, non-committing B first', () => 
     })
     h.picks = [{ cancel: true }]
     await clickReadyOpen()
-    expect(h.pickRequests).toBe(picksBefore + 1)
+    expect(h.pickRequests).toBe(2)
     await waitFor(() => {
       expect(screen.getByTestId('replace-notice').textContent).toBe(APPROVED.pickerNotice)
     })
   })
-
-  it('runs the gate BEFORE any notice state write (§3.2)', async () => {
-    await openFirstDataset()
-    h.castHold = true
-    await startCast('id')
-    await clickReadyOpen()
-    expect(screen.getByTestId('replace-cast-notice')).not.toBeNull()
-
-    // The gate's own observation: on a second gesture, C16 must still be in the
-    // DOM when `evaluateReadyGesture` runs. Clearing notices first (the round-1
-    // defect) would make this false.
-    const callsBefore = h.gateSawNotice.length
-    await clickReadyOpen()
-    expect(h.gateSawNotice[callsBefore]).toEqual({ draft: false, cast: true })
-
-    // Leave no parked check behind.
-    await act(async () => {
-      h.castHeld.find((held) => held.column === 'id')?.resolve({ hasNonConvertibleValues: true })
-    })
-    await flush()
-  })
 })
 
-describe('WF-06 — T5 closes the guard before the picker, and N9 provider rejection', () => {
-  it('closes the guard dialog synchronously before the gate re-run and the picker (T5)', async () => {
+/**
+ * T5 — Choose is the ONE adopting exit from the guard, and it is the strongest
+ * proof of the close order: `ReplaceGuard` closes the native `<dialog>`
+ * synchronously before it calls the handler, the intent then drops to `none` so
+ * the gate's G1 check passes, and the picker opens on that same gesture. The
+ * fake picker records whether the dialog was still open at call time, so "the
+ * modal closed first" is observed rather than assumed; the adoption (and its
+ * single reset) follows only after the candidate is fully prepared.
+ */
+describe('WF-06 — T5 closes the guard before the picker', () => {
+  it('closes the guard dialog synchronously before the gate re-run and the picker, and only then adopts', async () => {
     await openFirstDataset()
     await makeDirty()
+    expect(h.beginCalls).toBe(1)
     h.picks = [{ file: new File(['order_id,region\n1,SG\n'], 'orders.csv') }]
     await clickReadyOpen()
     const guard = screen.getByTestId('replace-guard') as HTMLDialogElement
@@ -1036,118 +1341,26 @@ describe('WF-06 — T5 closes the guard before the picker, and N9 provider rejec
     await waitFor(() => {
       expect(h.openCalls).toEqual(['t1', 't2'])
     })
+    await waitFor(() => {
+      expect(liveColumns()).toEqual(COLUMNS_B)
+    })
+    // Adoption is the only path that resets the session, and it ran after the
+    // candidate was ready (never before the picker).
     expect(h.beginCalls).toBe(2)
-  })
-
-  it('keeps the live session when the candidate BASE row count fails before the provider exists (T9b)', async () => {
-    await openFirstDataset()
-    expect(h.beginCalls).toBe(1)
-    h.picks = [{ file: new File(['order_id,region\n1,SG\n'], 'orders.csv') }]
-    // A post-registration failure at the BASE-metadata stage: `engine.open`
-    // succeeded and `engine.schema` succeeded, then the explicit pre-provider
-    // `engineClient.rowCount` read fails. One retained candidate table (ADR 0047).
-    h.rowCountFailure = 'view materialization failed'
-    await clickReadyOpen()
-    await waitFor(() => {
-      expect(screen.queryByTestId('replace-error')).not.toBeNull()
-    })
-    expect(failureText()).toBe(NEUTRAL_CAUSE + FAILURE_SUFFIX)
-    expect(liveColumns()).toEqual(COLUMNS_A)
-    expect(h.openCalls).toEqual(['t1', 't2'])
-    expect(h.beginCalls).toBe(1)
-  })
-
-  it('keeps the live session when a PROVIDER read inside model.load() rejects (N9)', async () => {
-    await openFirstDataset()
-    expect(h.beginCalls).toBe(1)
-    h.picks = [{ file: new File(['order_id,region\n1,SG\n'], 'orders.csv') }]
-    // The REQUIRED N9 injection: fail the SECOND `engine.schema` call made for
-    // the candidate handle. Call 1 is App's explicit base read; call 2 is
-    // `DuckDbGridProvider.schema()` awaited by `GridViewportModel.load()` — so
-    // the failure really comes from the provider/model load, after
-    // `engineClient.open` succeeded and after the provider was constructed.
-    h.schemaFailureAtCandidateCall = 2
-    await clickReadyOpen()
-    await waitFor(() => {
-      expect(screen.queryByTestId('replace-error')).not.toBeNull()
-    })
-    expect(h.candidateSchemaCalls).toBe(2)
-    expect(failureText()).toBe(NEUTRAL_CAUSE + FAILURE_SUFFIX)
-    expect(liveColumns()).toEqual(COLUMNS_A)
-    expect(h.openCalls).toEqual(['t1', 't2'])
-    expect(h.beginCalls).toBe(1)
+    // The adopted session has no history and no guard-visible staged state.
+    expect(screen.queryByTestId('section-summary-history')).toBeNull()
   })
 })
 
-/**
- * K17 (v5 §3.2/§7, IC-03): the Open control is unusable while ANY owned surface
- * is open — in **every** phase, so the idle-phase legacy open cannot run behind
- * Help, the first-run telemetry disclosure, Export or Settings.
- */
-describe('WF-06 — K17: no open path behind an owned modal (all phases)', () => {
-  it('pins the predicate across every phase and owned surface', () => {
-    const modals = ['help', 'tour', 'disclosure', 'replace', 'export', 'settings'] as const
-    const phases = ['idle', 'opening', 'ready', 'error'] as const
-    for (const phase of phases) {
-      // No modal, no intent, not opening → usable.
-      expect(openControlBlocked({ phase, intentActive: false, openModal: null })).toBe(
-        phase === 'opening',
-      )
-      for (const openModal of modals) {
-        expect(openControlBlocked({ phase, intentActive: false, openModal })).toBe(true)
-        expect(openControlBlocked({ phase, intentActive: true, openModal: null })).toBe(true)
-      }
-    }
-  })
-
-  it('disables Open in idle behind the disclosure, Help and Settings — and starts nothing', async () => {
-    // The genuine first-run state: the disclosure is a native modal on mount.
-    render(<App telemetry={fakeRuntime({ disclosure: true }) as never} />)
-    const open = (): HTMLElement => screen.getByTestId('open-button')
-    expect(screen.getByTestId('telemetry-disclosure')).not.toBeNull()
-    expect(open().hasAttribute('disabled')).toBe(true)
-    await act(async () => {
-      fireEvent.click(open())
-    })
-    expect(h.pickRequests).toBe(0)
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('idle')
-
-    // Dismissing the disclosure restores the control.
-    fireEvent.click(screen.getByTestId('telemetry-keep-on'))
-    expect(screen.queryByTestId('telemetry-disclosure')).toBeNull()
-    expect(open().hasAttribute('disabled')).toBe(false)
-
-    // Help (a native modal) in the idle phase.
-    fireEvent.click(screen.getByTestId('help-open'))
-    expect(screen.getByTestId('workbench-help')).not.toBeNull()
-    expect(open().hasAttribute('disabled')).toBe(true)
-    await act(async () => {
-      fireEvent.click(open())
-    })
-    expect(h.pickRequests).toBe(0)
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('idle')
-    fireEvent.click(screen.getByTestId('help-close'))
-    expect(open().hasAttribute('disabled')).toBe(false)
-
-    // Settings (a non-modal owned surface) in the idle phase.
-    fireEvent.click(screen.getByTestId('settings-toggle'))
-    expect(screen.getByTestId('settings-dialog')).not.toBeNull()
-    expect(open().hasAttribute('disabled')).toBe(true)
-    await act(async () => {
-      fireEvent.click(open())
-    })
-    expect(h.pickRequests).toBe(0)
-    expect(screen.getByTestId('open-status').getAttribute('data-phase')).toBe('idle')
-    fireEvent.click(screen.getByTestId('settings-toggle'))
-    expect(open().hasAttribute('disabled')).toBe(false)
-
-    // Export owns a slot in the modal priority but lives inside the READY
-    // subtree, so `openModal === 'export'` is unreachable in `idle`: the
-    // predicate table above covers that cell, and the ready-phase case is
-    // pinned by the IC-03 test.
-    expect(screen.queryByTestId('export-open')).toBeNull()
-  })
-})
+interface C16IntrusionRow {
+  readonly label: string
+  /** The column whose held cast check keeps C16 live. */
+  readonly column: string
+  /** Applies the higher-priority refusal/modal and pins ITS own observable. */
+  readonly intrude: () => Promise<void>
+  /** Clears that refusal and pins that C16 survived the clear too. */
+  readonly clear: () => Promise<void>
+}
 
 /**
  * Round-2 review CRITICAL 1 — C15/C16 are lifecycle-derived (K40/v5 §3.7).
@@ -1156,50 +1369,79 @@ describe('WF-06 — K17: no open path behind an owned modal (all phases)', () =>
  * pending-work notice: C16 may only disappear when `castPendingCount` reaches
  * zero, and C15 only when the mutation counter does. C13 stays gesture-scoped.
  */
-describe('WF-06 — C15/C16 lifecycle independence from refusals', () => {
-  /** Open the BOOLEAN cell editor (the kind with no blur handler). */
-  async function openBooleanEditor(): Promise<void> {
-    const cells = screen.getAllByTestId('grid-cell')
-    await act(async () => {
-      fireEvent.doubleClick(cells[2] as HTMLElement)
-    })
-    await waitFor(() => {
-      expect(screen.queryByTestId('grid-editor-boolean')).not.toBeNull()
-    })
-  }
+const C16_INTRUSIONS: readonly C16IntrusionRow[] = [
+  {
+    label: 'a G3 refusal and its C13 clear',
+    column: 'id',
+    intrude: async () => {
+      // Open the BOOLEAN cell's editor: the kind with no blur handler, so the
+      // scripted double click leaves it open and the next gesture is G3.
+      const cells = screen.getAllByTestId('grid-cell')
+      await act(async () => {
+        fireEvent.doubleClick(cells[2] as HTMLElement)
+      })
+      await waitFor(() => {
+        expect(screen.queryByTestId('grid-editor-boolean')).not.toBeNull()
+      })
+      await clickReadyOpen()
+      // G3 wins the gate order: C13 shows and NO picker/guard appears.
+      expect(screen.getByTestId('replace-draft-notice').textContent).toBe(APPROVED.draft)
+      expect(screen.queryByTestId('replace-guard')).toBeNull()
+      expect(h.pickRequests).toBe(1)
+      expect(document.activeElement?.getAttribute('data-testid')).toBe('grid-editor-boolean')
+    },
+    clear: async () => {
+      await act(async () => {
+        fireEvent.keyDown(screen.getByTestId('grid-editor-boolean'), { key: 'Escape' })
+      })
+      await waitFor(() => {
+        expect(screen.queryByTestId('replace-draft-notice')).toBeNull()
+      })
+      // C13 is gesture-scoped and gone; C16 is STILL there, because its own
+      // observable is still live.
+      expect(screen.getByTestId('replace-cast-notice')).not.toBeNull()
+    },
+  },
+  {
+    label: 'an unrelated G1 modal (the existing exporter)',
+    column: 'label',
+    intrude: async () => {
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('export-open'))
+      })
+      expect(screen.getByTestId('export-dialog')).not.toBeNull()
+    },
+    clear: async () => {
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('export-close'))
+      })
+      expect(screen.getByTestId('replace-cast-notice')).not.toBeNull()
+    },
+  },
+]
 
-  it('keeps C16 across a G3 refusal and its C13 clear, until the cast resolves (N17-repair)', async () => {
+describe('WF-06 — C15/C16 lifecycle independence from refusals', () => {
+  it.each(C16_INTRUSIONS)('keeps C16 across $label until the cast settles', async (row) => {
     await openFirstDataset()
     h.castHold = true
-    await startCast('id')
-    expect(h.castHeld.map((held) => held.column)).toEqual(['id'])
+    await startCast(row.column)
+    expect(h.castHeld.map((held) => held.column)).toEqual([row.column])
     // Lifecycle-derived: C16 is live as soon as its own observable is live,
     // before any gesture.
     expect(screen.getByTestId('replace-cast-notice').textContent).toBe(APPROVED.cast)
 
-    await openBooleanEditor()
-    await clickReadyOpen()
-    // G3 wins the gate order: C13 shows and NO picker/guard appears.
-    expect(screen.getByTestId('replace-draft-notice').textContent).toBe(APPROVED.draft)
-    expect(screen.queryByTestId('replace-guard')).toBeNull()
-    expect(h.pickRequests).toBe(1)
-    // …and the higher-priority refusal did NOT clear C16.
+    await row.intrude()
+    // The higher-priority refusal did NOT clear C16.
     expect(screen.getByTestId('replace-cast-notice')).not.toBeNull()
-    expect(document.activeElement?.getAttribute('data-testid')).toBe('grid-editor-boolean')
 
-    // Closing the editor clears C13 — and C16 is STILL there (its own
-    // observable is still live).
-    await act(async () => {
-      fireEvent.keyDown(screen.getByTestId('grid-editor-boolean'), { key: 'Escape' })
-    })
-    await waitFor(() => {
-      expect(screen.queryByTestId('replace-draft-notice')).toBeNull()
-    })
-    expect(screen.getByTestId('replace-cast-notice')).not.toBeNull()
+    await row.clear()
+    // …and it is still there after that refusal cleared.
 
     // The cast settles: C16 clears with it, and only then does Open proceed.
     await act(async () => {
-      h.castHeld.find((held) => held.column === 'id')?.resolve({ hasNonConvertibleValues: true })
+      h.castHeld
+        .find((held) => held.column === row.column)
+        ?.resolve({ hasNonConvertibleValues: true })
     })
     await waitFor(() => {
       expect(screen.queryByTestId('replace-cast-notice')).toBeNull()
@@ -1212,50 +1454,11 @@ describe('WF-06 — C15/C16 lifecycle independence from refusals', () => {
     })
   })
 
-  it('an unrelated modal (G1) cannot clear C16 either', async () => {
-    await openFirstDataset()
-    h.castHold = true
-    await startCast('label')
-    expect(screen.getByTestId('replace-cast-notice')).not.toBeNull()
-
-    // Export owns the modal position; the cast check is still pending.
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('export-open'))
-    })
-    expect(screen.getByTestId('export-dialog')).not.toBeNull()
-    expect(screen.getByTestId('replace-cast-notice')).not.toBeNull()
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('export-close'))
-    })
-    expect(screen.getByTestId('replace-cast-notice')).not.toBeNull()
-
-    await act(async () => {
-      h.castHeld.find((held) => held.column === 'label')?.resolve({ hasNonConvertibleValues: true })
-    })
-    await waitFor(() => {
-      expect(screen.queryByTestId('replace-cast-notice')).toBeNull()
-    })
-  })
-
   it('derives C15 from the mutation counter and lets it win over C16', async () => {
     await openFirstDataset()
 
     // 1. Park a commit (rename a column): C15 is live from its own counter.
-    let release: () => void = () => undefined
-    h.refreshGate = new Promise<void>((resolve) => {
-      release = () => {
-        resolve()
-      }
-    })
-    const original = GridViewportModel.prototype.refresh
-    vi.spyOn(GridViewportModel.prototype, 'refresh').mockImplementation(async function (
-      this: GridViewportModel,
-    ) {
-      const gate = h.refreshGate
-      h.refreshGate = null
-      if (gate !== null) await gate
-      return original.call(this)
-    })
+    const { release } = holdNextRefresh()
     const panel = within(screen.getByTestId('schema-panel'))
     await act(async () => {
       fireEvent.click(panel.getByRole('button', { name: 'Rename column id' }))

@@ -71,6 +71,14 @@ describe('CLI telemetry config — kill switch + precedence (design §6.1)', () 
       installToken: 'a'.repeat(32),
     })
     expect(configFilePath(env)).toBe(join(env['ASSAY_CONFIG_DIR'] as string, 'telemetry.json'))
+    // Corrupt JSON and unknown/invalid fields degrade to the valid subset, never throw.
+    writeFileSync(configFilePath(env), '{not json')
+    expect(readConfig(env)).toEqual({})
+    writeFileSync(
+      configFilePath(env),
+      JSON.stringify({ preference: 'off', mystery: 1, disclosureShown: 'yes' }),
+    )
+    expect(readConfig(env)).toEqual({ preference: 'off' })
   })
 
   it('degrades to empty when the config dir is unwritable', () => {

@@ -12,52 +12,66 @@ import { validateSchema } from './input-validation.js'
  * purpose, so accepting both would fabricate a two-column schema the engine
  * cannot address. Distinct names that merely look case-similar (`Name` vs
  * `name_`) stay accepted. Duplicates are typed issues with
- * first-occurrence-wins, never a silent merge.
+ * first-occurrence-wins, never a silent merge. The issue *codes*, sides and
+ * columns are the contract; the message wording is not pinned (substring
+ * probes only).
  */
 
 const schema = (...names: string[]): readonly EngineSchemaColumn[] =>
   names.map((name) => ({ name, type: 'BIGINT' }))
 
 describe('validateSchema — duplicate-name guards', () => {
-  it('refuses an exact duplicate with the existing issue shape (first occurrence wins)', () => {
-    const issues: DiffIssue[] = []
-    const result = validateSchema(schema('x', 'x'), 'A', issues)
-    expect(result?.columns).toEqual([{ name: 'x', type: 'BIGINT' }])
-    expect(issues).toEqual([
-      {
-        code: 'duplicate-column-name',
-        message: expect.stringContaining('first occurrence is kept'),
-        side: 'A',
-        column: 'x',
-      },
-    ])
-    expect(issues[0]?.message).not.toContain('case-insensitive')
-  })
+  const DUPLICATE_ROWS: readonly {
+    readonly label: string
+    readonly names: readonly string[]
+    readonly side: 'A' | 'B'
+    readonly kept: readonly string[]
+    readonly issues: readonly {
+      readonly code: string
+      readonly side: 'A' | 'B'
+      readonly column: string
+    }[]
+    readonly messageIncludes?: string
+    readonly messageExcludes?: string
+  }[] = [
+    {
+      label: 'refuses an exact duplicate with the existing issue shape (first occurrence wins)',
+      names: ['x', 'x'],
+      side: 'A',
+      kept: ['x'],
+      issues: [{ code: 'duplicate-column-name', side: 'A', column: 'x' }],
+      messageIncludes: 'first occurrence is kept',
+      // an exact duplicate is not reported as a case-insensitive collision
+      messageExcludes: 'case-insensitive',
+    },
+    {
+      label: 'refuses a case-variant duplicate (`Name` + `name`) as a case-insensitive collision',
+      names: ['Name', 'name'],
+      side: 'B',
+      kept: ['Name'],
+      issues: [{ code: 'duplicate-column-name', side: 'B', column: 'name' }],
+      messageIncludes: 'case-insensitive',
+    },
+    {
+      label: 'still accepts distinct names that only look case-similar',
+      names: ['Name', 'name_', 'NAME2'],
+      side: 'A',
+      kept: ['Name', 'name_', 'NAME2'],
+      issues: [],
+    },
+  ]
 
-  it('refuses a case-variant duplicate (`Name` + `name`) as a case-insensitive collision', () => {
+  it.each(DUPLICATE_ROWS)('$label', (row) => {
     const issues: DiffIssue[] = []
-    const result = validateSchema(schema('Name', 'name'), 'B', issues)
-    // The first (exact-case) spelling is kept; the case variant is dropped.
-    expect(result?.columns).toEqual([{ name: 'Name', type: 'BIGINT' }])
-    expect(issues).toEqual([
-      {
-        code: 'duplicate-column-name',
-        message: expect.stringContaining('case-insensitive'),
-        side: 'B',
-        column: 'name',
-      },
-    ])
-    // The message names the collision class (fixed idiom), never echoing the
-    // colliding column spellings as data.
-    expect(issues[0]?.message).toBe(
-      'duplicate column name (case-insensitive); the first occurrence is kept and later ones are ignored',
-    )
-  })
-
-  it('still accepts distinct names that only look case-similar', () => {
-    const issues: DiffIssue[] = []
-    const result = validateSchema(schema('Name', 'name_', 'NAME2'), 'A', issues)
-    expect(issues).toEqual([])
-    expect(result?.columns.map((column) => column.name)).toEqual(['Name', 'name_', 'NAME2'])
+    const result = validateSchema(schema(...row.names), row.side, issues)
+    // The first occurrence is kept; later colliding spellings are dropped.
+    expect(result?.columns.map((column) => column.name)).toEqual(row.kept)
+    expect(issues.map(({ code, side, column }) => ({ code, side, column }))).toEqual(row.issues)
+    if (row.messageIncludes !== undefined) {
+      expect(issues[0]?.message).toContain(row.messageIncludes)
+    }
+    if (row.messageExcludes !== undefined) {
+      expect(issues[0]?.message).not.toContain(row.messageExcludes)
+    }
   })
 })

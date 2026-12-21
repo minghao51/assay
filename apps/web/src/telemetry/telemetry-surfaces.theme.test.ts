@@ -107,8 +107,9 @@ function contrast(foreground: string, background: string): number {
 }
 
 describe('telemetry surfaces use a defined, scheme-aware surface token (R-09)', () => {
-  for (const selector of TELEMETRY_SURFACES) {
-    it(`${selector} paints a single defined token with no colour fallback`, () => {
+  it.each(TELEMETRY_SURFACES)(
+    '%s paints a single defined token with no colour fallback',
+    (selector) => {
       const body = ruleBody(selector)
       const background = declaration(body, 'background') ?? declaration(body, 'background-color')
       expect(background, `${selector} must declare a background`).not.toBeNull()
@@ -136,9 +137,12 @@ describe('telemetry surfaces use a defined, scheme-aware surface token (R-09)', 
       expect(darkValues.at(-1), `--${token} must change with the scheme`).not.toBe(
         lightValues.at(-1),
       )
-    })
+    },
+  )
 
-    it(`${selector} normal text clears the ${String(AA_NORMAL_TEXT)}:1 AA floor in both schemes`, () => {
+  it.each(TELEMETRY_SURFACES)(
+    `%s normal text clears the ${String(AA_NORMAL_TEXT)}:1 AA floor in both schemes`,
+    (selector) => {
       const body = ruleBody(selector)
       const background = declaration(body, 'background') ?? declaration(body, 'background-color')
       const token = /^var\(\s*--([a-z0-9-]+)\s*\)$/i.exec(background ?? '')?.[1] ?? ''
@@ -163,6 +167,6 @@ describe('telemetry surfaces use a defined, scheme-aware surface token (R-09)', 
         contrast(textDark, surfaceDark),
         `dark: --${String(textToken)} on --${token} must clear AA`,
       ).toBeGreaterThanOrEqual(AA_NORMAL_TEXT)
-    })
-  }
+    },
+  )
 })

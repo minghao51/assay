@@ -16,7 +16,6 @@ import {
   schemaDelta,
   viewableRelationsForRun,
 } from './pipeline-model'
-import { sanitizePipelineText } from './sanitize'
 
 /**
  * Pure pins for the pipeline panel model (p-5; p2-6 gates/lineage/delta).
@@ -370,39 +369,57 @@ describe('viewable relations, previewability, and gate verdicts', () => {
 })
 
 describe('buildLineage', () => {
-  it('derives dataset and node lineage in topological order', () => {
-    const { pipeline, order } = load()
-    const lineage = buildLineage(pipeline, order)
-    expect(lineage.datasets).toEqual([
-      { sourceId: 'customers', consumers: ['renamed', 'sg_only', 'by_country'] },
-    ])
-    const renamed = lineage.nodes.find((node) => node.nodeId === 'renamed')
-    expect(renamed?.inputs).toEqual(['customers'])
-    expect(renamed?.consumers).toEqual(['sg_only'])
-    const byCountry = lineage.nodes.find((node) => node.nodeId === 'by_country')
-    expect(byCountry?.inputs).toEqual(['sg_only'])
-    expect(byCountry?.consumers).toEqual([])
-  })
+  interface LineageNodeCheck {
+    readonly inputs: readonly string[]
+    readonly requires?: readonly string[]
+    readonly consumers: readonly string[]
+  }
 
-  it('includes gate consumers and publish requirements (dataset lineage is transitive)', () => {
-    const { pipeline, order } = load(GATED_DOC)
-    const lineage = buildLineage(pipeline, order)
-    // `clean` is consumed by the gate and the publish, both downstream of raw.
-    expect(lineage.datasets).toEqual([{ sourceId: 'raw', consumers: ['clean', 'gate', 'out'] }])
-    const out = lineage.nodes.find((node) => node.nodeId === 'out')
-    expect(out?.inputs).toEqual(['clean'])
-    expect(out?.requires).toEqual(['gate'])
-    expect(out?.consumers).toEqual([])
-  })
-})
+  const LINEAGE_CASES: readonly {
+    readonly label: string
+    readonly doc: string
+    readonly expectedDatasets: readonly {
+      readonly sourceId: string
+      readonly consumers: readonly string[]
+    }[]
+    readonly nodeChecks: Readonly<Record<string, LineageNodeCheck>>
+  }[] = [
+    {
+      label: 'the cli_run-shaped document — transitive dataset consumers and node edges',
+      doc: DOC,
+      expectedDatasets: [
+        { sourceId: 'customers', consumers: ['renamed', 'sg_only', 'by_country'] },
+      ],
+      nodeChecks: {
+        renamed: { inputs: ['customers'], consumers: ['sg_only'] },
+        by_country: { inputs: ['sg_only'], consumers: [] },
+      },
+    },
+    {
+      label: 'the gated document — gate consumers and publish requirements',
+      doc: GATED_DOC,
+      // `clean` is consumed by the gate and the publish, both downstream of raw.
+      expectedDatasets: [{ sourceId: 'raw', consumers: ['clean', 'gate', 'out'] }],
+      nodeChecks: {
+        out: { inputs: ['clean'], requires: ['gate'], consumers: [] },
+      },
+    },
+  ]
 
-describe('sanitizePipelineText (web render discipline)', () => {
-  it('rewrites C0/C1 control characters as visible \\uXXXX escapes (CLI-parity)', () => {
-    expect(sanitizePipelineText('plain-id')).toBe('plain-id')
-    expect(sanitizePipelineText('a\u001b[31mb')).toBe('a\\u001b[31mb')
-    expect(sanitizePipelineText('x\u007fy')).toBe('x\\u007fy')
-    expect(sanitizePipelineText('q\u009fw')).toBe('q\\u009fw')
-    expect(sanitizePipelineText('a\tb')).toBe('a\\u0009b')
-    expect(sanitizePipelineText('ünï')).toBe('ünï')
-  })
+  it.each(LINEAGE_CASES)(
+    'derives dataset and node lineage in topological order: $label',
+    ({ doc, expectedDatasets, nodeChecks }) => {
+      const { pipeline, order } = load(doc)
+      const lineage = buildLineage(pipeline, order)
+      expect(lineage.datasets).toEqual(expectedDatasets)
+      for (const [nodeId, check] of Object.entries(nodeChecks)) {
+        const node = lineage.nodes.find((entry) => entry.nodeId === nodeId)
+        expect(node?.inputs, `${nodeId} inputs`).toEqual(check.inputs)
+        if (check.requires !== undefined) {
+          expect(node?.requires, `${nodeId} requires`).toEqual(check.requires)
+        }
+        expect(node?.consumers, `${nodeId} consumers`).toEqual(check.consumers)
+      }
+    },
+  )
 })

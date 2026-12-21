@@ -129,7 +129,8 @@ describe('@assay/engine target compatibility pin (au2-2, D13-pending)', () => {
   it('type pins compile', () => {
     // The assertions are the exported type aliases above: a broken relation is
     // a `tsc` error under `pnpm typecheck`, and an unused `@ts-expect-error`
-    // (a reconciled divergence) is likewise an error. Nothing runs at runtime.
-    expect(true).toBe(true)
+    // (a reconciled divergence) is likewise an error. There is no runtime
+    // behavior to assert here, so pin the vacuous runtime contract explicitly.
+    expect.assertions(0)
   })
 })

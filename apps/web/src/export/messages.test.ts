@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest'
+import type { EngineExportFormat, EngineExportResult } from '@assay/engine-duckdb'
 import {
   EXPORT_CANCELLED_MESSAGE,
   EXPORT_SAME_SOURCE_MESSAGE,
@@ -37,26 +38,124 @@ describe('formatRowCount — honest pluralization', () => {
   })
 })
 
-describe('exportSuccessMessage — copy, never rewrite (ADR 0012)', () => {
-  it('names the engine format/rows/bytes for a File System Access write', () => {
-    const message = exportSuccessMessage(
-      { path: 'assay-exports/x.csv', format: 'csv', rowCount: 6, bytes: 1536 },
-      'file-system-access',
-    )
-    expect(message).toBe(
-      'Exported 6 rows as CSV (1.5 KB) to a new file. The opened file is unchanged.',
-    )
-  })
-
-  it('states the browser is downloading a NEW file on the fallback path', () => {
-    const message = exportSuccessMessage(
-      { path: 'assay-exports/x.jsonl', format: 'jsonl', rowCount: 1, bytes: 20 },
-      'download',
-    )
-    expect(message).toBe(
+const SUCCESS_ROWS: readonly {
+  readonly strategy: 'file-system-access' | 'download'
+  readonly result: EngineExportResult
+  readonly expected: string
+}[] = [
+  {
+    strategy: 'file-system-access',
+    result: { path: 'assay-exports/x.csv', format: 'csv', rowCount: 6, bytes: 1536 },
+    expected: 'Exported 6 rows as CSV (1.5 KB) to a new file. The opened file is unchanged.',
+  },
+  {
+    strategy: 'download',
+    result: { path: 'assay-exports/x.jsonl', format: 'jsonl', rowCount: 1, bytes: 20 },
+    expected:
       'Exported 1 row as JSON Lines (20 B) — your browser is downloading it as a new file. The opened file is unchanged.',
-    )
-  })
+  },
+]
+
+const REOPEN_ROWS: readonly {
+  readonly format: EngineExportFormat
+  readonly includes: readonly string[]
+  readonly excludes: readonly string[]
+}[] = [
+  {
+    // The engine opens .parquet, .csv, .jsonl and .json — exactly these may
+    // suggest the open flow as the way to view the copy.
+    format: 'parquet',
+    includes: ['Open a data file', 'choose the file you wrote'],
+    excludes: [],
+  },
+  {
+    format: 'csv',
+    includes: ['Open a data file', 'choose the file you wrote'],
+    excludes: [],
+  },
+  {
+    format: 'jsonl',
+    includes: ['Open a data file', 'choose the file you wrote'],
+    excludes: [],
+  },
+  {
+    format: 'json',
+    includes: ['Open a data file', 'choose the file you wrote'],
+    excludes: [],
+  },
+  {
+    // The engine rejects .arrow on open ("unsupported dataset format"), so
+    // the previous unconditional hint promised a journey that could not
+    // happen. The arrow guidance must be honest instead.
+    format: 'arrow',
+    includes: [
+      'interchange format for other tools',
+      'Assay opens .parquet, .csv, .jsonl and .json files',
+    ],
+    excludes: ['Open a data file', 'view it here', 'choose the file you wrote'],
+  },
+]
+
+const SUBSET_ROWS: readonly {
+  readonly name: string
+  readonly filtered: boolean
+  readonly sorted: boolean
+  readonly expected: string | null
+  readonly includes: readonly string[]
+  readonly excludes: readonly RegExp[]
+}[] = [
+  {
+    name: 'plain view',
+    filtered: false,
+    sorted: false,
+    expected: null,
+    includes: [],
+    excludes: [],
+  },
+  {
+    name: 'filter-only view',
+    filtered: true,
+    sorted: false,
+    expected: 'non-null',
+    includes: ['filtered subset', 'the copy ignores the view’s filters', 'contains every row'],
+    // Filter-only: no claim about sorting.
+    excludes: [/sort/i],
+  },
+  {
+    // Round-2 pin: a sort-only view used to produce the "filtered/sorted
+    // subset" wording and refer to active filters that do not exist.
+    name: 'sort-only view',
+    filtered: false,
+    sorted: true,
+    expected: 'non-null',
+    includes: [
+      'The grid is currently sorted',
+      'not applied to the copy',
+      'every row in natural order',
+    ],
+    excludes: [/filter/i],
+  },
+  {
+    name: 'both active view',
+    filtered: true,
+    sorted: true,
+    expected: 'non-null',
+    includes: [
+      'filtered/sorted subset',
+      'ignores the view’s filters and sorting',
+      'contains every row',
+    ],
+    excludes: [],
+  },
+]
+
+describe('exportSuccessMessage — copy, never rewrite (ADR 0012)', () => {
+  it.each(SUCCESS_ROWS)(
+    'names the engine format/rows/bytes for a $strategy write',
+    ({ result, strategy, expected }) => {
+      expect(exportSuccessMessage(result, strategy)).toBe(expected)
+    },
+  )
 
   it('never implies an in-place rewrite', () => {
     const messages = [
@@ -96,71 +195,40 @@ describe('exportErrorSummary / exportFailureMessage — readable, never glue', (
 })
 
 describe('exportReopenGuidance — per-format honesty (m4-5 fix round)', () => {
-  it('offers the re-open journey only for the formats the engine can read back', () => {
-    // The engine opens .parquet, .csv, .jsonl and .json — exactly these may
-    // suggest the open flow as the way to view the copy.
-    for (const format of ['parquet', 'csv', 'jsonl', 'json'] as const) {
+  it.each(REOPEN_ROWS)(
+    'guidance for $format matches the journeys the engine can deliver',
+    ({ format, includes, excludes }) => {
       const guidance = exportReopenGuidance(format)
-      expect(guidance).toContain('Open a data file')
-      expect(guidance).toContain('choose the file you wrote')
-    }
-  })
-
-  it('does not promise a re-open for arrow; names it an interchange format for other tools', () => {
-    // The engine rejects .arrow on open ("unsupported dataset format"), so
-    // the previous unconditional hint promised a journey that could not
-    // happen. The arrow guidance must be honest instead.
-    const guidance = exportReopenGuidance('arrow')
-    expect(guidance).toContain('interchange format for other tools')
-    expect(guidance).toContain('Assay opens .parquet, .csv, .jsonl and .json files')
-    expect(guidance).not.toContain('Open a data file')
-    expect(guidance).not.toContain('view it here')
-    expect(guidance).not.toContain('choose the file you wrote')
-  })
+      for (const expected of includes) expect(guidance).toContain(expected)
+      for (const unexpected of excludes) expect(guidance).not.toContain(unexpected)
+    },
+  )
 })
 
 describe('EXPORT_SAME_SOURCE_MESSAGE — same-source refusal (m4-5 fix round)', () => {
-  it('names the problem and the way out, and states nothing was written', () => {
+  it('names the problem and the way out, states nothing was written, and never implies an in-place rewrite', () => {
     expect(EXPORT_SAME_SOURCE_MESSAGE).toContain('That is the opened file')
     expect(EXPORT_SAME_SOURCE_MESSAGE).toContain('would change the source')
     expect(EXPORT_SAME_SOURCE_MESSAGE).toContain('Choose a different name or location')
     expect(EXPORT_SAME_SOURCE_MESSAGE).toContain('Nothing was written')
     expect(EXPORT_SAME_SOURCE_MESSAGE).toContain('the opened file is unchanged')
-  })
-
-  it('never implies an in-place rewrite', () => {
     expect(EXPORT_SAME_SOURCE_MESSAGE).not.toMatch(/overwrit|in place|in-place/i)
   })
 })
 
 describe('exportViewSubsetNote — filters and sorting described separately (m4-5 fix round 2)', () => {
-  it('is null for a plain view — no subset claim without a subset', () => {
-    expect(exportViewSubsetNote(false, false)).toBeNull()
-  })
-
-  it('describes only the filter for a filter-only view', () => {
-    const note = exportViewSubsetNote(true, false)
-    expect(note).toContain('filtered subset')
-    expect(note).toContain('the copy ignores the view’s filters')
-    expect(note).toContain('contains every row')
-    // Filter-only: no claim about sorting.
-    expect(note).not.toMatch(/sort/i)
-  })
-
-  it('describes only the sorting for a sort-only view — filters are not mentioned', () => {
-    // Round-2 pin: a sort-only view used to produce the "filtered/sorted
-    // subset" wording and refer to active filters that do not exist.
-    const note = exportViewSubsetNote(false, true)
-    expect(note).toContain('The grid is currently sorted')
-    expect(note).toContain('not applied to the copy')
-    expect(note).toContain('every row in natural order')
-    expect(note).not.toMatch(/filter/i)
-  })
-
-  it('names the filtered/sorted subset when both are active', () => {
-    const note = exportViewSubsetNote(true, true)
-    expect(note).toContain('filtered/sorted subset')
-    expect(note).toContain('ignores the view’s filters and sorting')
-    expect(note).toContain('contains every row')
-  })
+  it.each(SUBSET_ROWS)(
+    'describes the $name accurately',
+    ({ filtered, sorted, expected, includes, excludes }) => {
+      const note = exportViewSubsetNote(filtered, sorted)
+      if (expected === null) {
+        expect(note).toBeNull()
+        return
+      }
+      expect(note).not.toBeNull()
+      const text = note ?? ''
+      for (const expectedText of includes) expect(text).toContain(expectedText)
+      for (const pattern of excludes) expect(text).not.toMatch(pattern)
+    },
+  )
 })

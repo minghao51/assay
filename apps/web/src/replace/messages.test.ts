@@ -7,10 +7,12 @@ import * as messages from './messages'
  * WF-06 copy pin (v5 §8, C1–C16). Every string is asserted against an
  * INDEPENDENT literal here — never against another implementation constant —
  * so a reworded or partially reworded string fails instead of passing on a
- * substring (the `export/messages.test` precedent).
+ * substring (the `export/messages.test` precedent). Each constant is its own
+ * named row, so a failure names the copy slot.
  *
- * Truth constraints checked structurally: no count interpolation, no "saved"
- * promise, no duration promise, no filename/path vocabulary.
+ * Truth constraints checked structurally per exported constant: no count
+ * interpolation, no "saved" promise, no duration promise, no filename/path
+ * vocabulary (including standalone filenames like `orders.csv`).
  */
 
 const APPROVED = {
@@ -30,46 +32,106 @@ const APPROVED = {
   C16: 'A column type check is still running. Replacement stays unavailable until it finishes.',
 } as const
 
-describe('WF-06 copy — C1–C16 byte-exact', () => {
-  it('pins every approved string', () => {
-    expect(messages.REPLACE_GUARD_TITLE).toBe(APPROVED.C1)
-    expect(messages.REPLACE_GUARD_BODY_STAGED).toBe(APPROVED.C2)
-    expect(messages.REPLACE_GUARD_BODY_EXPORT).toBe(APPROVED.C3)
-    expect(messages.REPLACE_GUARD_BODY_STAYS).toBe(APPROVED.C4)
-    expect(messages.REPLACE_STAY_LABEL).toBe(APPROVED.C5)
-    expect(messages.REPLACE_EXPORT_LABEL).toBe(APPROVED.C6)
-    expect(messages.REPLACE_CHOOSE_LABEL).toBe(APPROVED.C7)
-    expect(messages.REPLACE_PICKER_NOTICE).toBe(APPROVED.C8)
-    expect(messages.REPLACE_PROGRESS_TEXT).toBe(APPROVED.C9)
-    expect(messages.REPLACE_RETRY_LABEL).toBe(APPROVED.C11)
-    expect(messages.REPLACE_BUSY_NOTICE).toBe(APPROVED.C12)
-    expect(messages.REPLACE_DRAFT_NOTICE).toBe(APPROVED.C13)
-    expect(messages.REPLACE_SETTLING_NOTICE).toBe(APPROVED.C15)
-    expect(messages.REPLACE_CAST_NOTICE).toBe(APPROVED.C16)
-    // C10's constant tail and C9/C14's fixed labels.
-    expect(messages.REPLACE_FAILURE_SUFFIX).toBe(' Nothing in this session changed.')
-    expect(messages.REPLACE_PROGRESS_LABEL).toBe('Opening progress')
-    expect(messages.REPLACE_TECHNICAL_SUMMARY).toBe('Technical detail')
-  })
+const PINNED_ROWS: readonly {
+  readonly name: string
+  readonly actual: string
+  readonly expected: string
+}[] = [
+  { name: 'REPLACE_GUARD_TITLE (C1)', actual: messages.REPLACE_GUARD_TITLE, expected: APPROVED.C1 },
+  {
+    name: 'REPLACE_GUARD_BODY_STAGED (C2)',
+    actual: messages.REPLACE_GUARD_BODY_STAGED,
+    expected: APPROVED.C2,
+  },
+  {
+    name: 'REPLACE_GUARD_BODY_EXPORT (C3)',
+    actual: messages.REPLACE_GUARD_BODY_EXPORT,
+    expected: APPROVED.C3,
+  },
+  {
+    name: 'REPLACE_GUARD_BODY_STAYS (C4)',
+    actual: messages.REPLACE_GUARD_BODY_STAYS,
+    expected: APPROVED.C4,
+  },
+  { name: 'REPLACE_STAY_LABEL (C5)', actual: messages.REPLACE_STAY_LABEL, expected: APPROVED.C5 },
+  {
+    name: 'REPLACE_EXPORT_LABEL (C6)',
+    actual: messages.REPLACE_EXPORT_LABEL,
+    expected: APPROVED.C6,
+  },
+  {
+    name: 'REPLACE_CHOOSE_LABEL (C7)',
+    actual: messages.REPLACE_CHOOSE_LABEL,
+    expected: APPROVED.C7,
+  },
+  {
+    name: 'REPLACE_PICKER_NOTICE (C8)',
+    actual: messages.REPLACE_PICKER_NOTICE,
+    expected: APPROVED.C8,
+  },
+  {
+    name: 'REPLACE_PROGRESS_TEXT (C9)',
+    actual: messages.REPLACE_PROGRESS_TEXT,
+    expected: APPROVED.C9,
+  },
+  {
+    name: 'REPLACE_RETRY_LABEL (C11)',
+    actual: messages.REPLACE_RETRY_LABEL,
+    expected: APPROVED.C11,
+  },
+  {
+    name: 'REPLACE_BUSY_NOTICE (C12)',
+    actual: messages.REPLACE_BUSY_NOTICE,
+    expected: APPROVED.C12,
+  },
+  {
+    name: 'REPLACE_DRAFT_NOTICE (C13)',
+    actual: messages.REPLACE_DRAFT_NOTICE,
+    expected: APPROVED.C13,
+  },
+  {
+    name: 'REPLACE_SETTLING_NOTICE (C15)',
+    actual: messages.REPLACE_SETTLING_NOTICE,
+    expected: APPROVED.C15,
+  },
+  {
+    name: 'REPLACE_CAST_NOTICE (C16)',
+    actual: messages.REPLACE_CAST_NOTICE,
+    expected: APPROVED.C16,
+  },
+  // C10's constant tail and C9/C14's fixed labels.
+  {
+    name: 'REPLACE_FAILURE_SUFFIX (C10 tail)',
+    actual: messages.REPLACE_FAILURE_SUFFIX,
+    expected: ' Nothing in this session changed.',
+  },
+  {
+    name: 'REPLACE_PROGRESS_LABEL (C9 label)',
+    actual: messages.REPLACE_PROGRESS_LABEL,
+    expected: 'Opening progress',
+  },
+  {
+    name: 'REPLACE_TECHNICAL_SUMMARY (C14)',
+    actual: messages.REPLACE_TECHNICAL_SUMMARY,
+    expected: 'Technical detail',
+  },
+]
 
-  it('uses a single U+2026 ellipsis (never three periods)', () => {
-    for (const label of [
-      messages.REPLACE_EXPORT_LABEL,
-      messages.REPLACE_CHOOSE_LABEL,
-      messages.REPLACE_RETRY_LABEL,
-      messages.REPLACE_PROGRESS_TEXT,
-    ]) {
-      expect(label.includes('...')).toBe(false)
-      expect(label.includes('\u2026')).toBe(true)
-    }
+const TRUTH_ROWS = Object.entries(messages).map(([name, value]) => ({
+  name,
+  text: String(value),
+}))
+
+describe('WF-06 copy — C1–C16 byte-exact', () => {
+  it.each(PINNED_ROWS)('pins $name byte-exactly', ({ actual, expected }) => {
+    expect(actual).toBe(expected)
   })
 })
 
-describe('WF-06 copy — truth constraints', () => {
-  it('makes no saved/autosave/persistence or duration promise', () => {
-    const all: string[] = Object.values(messages).map((value) => String(value))
-    expect(all.length).toBeGreaterThan(0)
-    for (const text of all) {
+describe('WF-06 copy — truth constraints per exported constant', () => {
+  it.each(TRUTH_ROWS)(
+    '$name: no save/duration promise or filename/count vocabulary',
+    ({ text }) => {
       // "not saved"/"are not saved automatically" is the only "saved" usage,
       // and it is a NEGATION; an affirmative save claim would be a new promise.
       const saved = text.match(/saved/gi) ?? []
@@ -82,15 +144,14 @@ describe('WF-06 copy — truth constraints', () => {
       }
       // No duration promise (the waits are unbounded, §3.5).
       expect(text).not.toMatch(/\bin a moment\b|\bshortly\b|\bwithin \d/i)
-    }
-  })
 
-  it('never names a count, filename, path or dataset value', () => {
-    const all: string[] = Object.values(messages).map((value) => String(value))
-    for (const text of all) {
+      // No count, filename/path or dataset value anywhere in the copy. The
+      // standalone-filename pattern catches `orders.csv` (no "name/file" word
+      // after the extension) as well as the older extension+word shape.
       expect(text).not.toMatch(/\b\d+\s+(changes?|rows?|columns?)\b/i)
       expect(text).not.toMatch(/\.(parquet|csv|jsonl|json)\b.*(?:name|file)/i)
+      expect(text).not.toMatch(/[A-Za-z0-9_-]+\.(parquet|csv|jsonl|json)\b/i)
       expect(text).not.toMatch(/\/(tmp|home|Users|var)\//)
-    }
-  })
+    },
+  )
 })

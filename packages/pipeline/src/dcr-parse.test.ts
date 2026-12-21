@@ -50,6 +50,101 @@ function parseCorrupted(patch: string): ReturnType<typeof parseDcr> {
   return parseDcr(MINIMAL.replace('deltas: {}', patch))
 }
 
+type ParsedDcrArtifact = Extract<ReturnType<typeof parseDcr>, { ok: true }>['artifact']
+type RefusedParse = Extract<ReturnType<typeof parseDcr>, { ok: false }>
+
+/** Normalisation rows: one input form per row, each asserting the one-shape-per-meaning AST. */
+const NORMALISATION_ROWS: readonly (readonly [
+  string,
+  string,
+  (artifact: ParsedDcrArtifact) => void,
+])[] = [
+  [
+    'empty schemaDrift/columnDeltas normalize to absent (one shape per meaning)',
+    `deltas:
+  schemaDrift: []
+  columnDeltas: []`,
+    (artifact) => {
+      expect(artifact.deltas).toEqual({})
+    },
+  ],
+  [
+    'rowDiff absent is legal — the one spelling of "no keys were supplied" (D17-Q7c)',
+    `deltas:
+  schemaDrift:
+    - kind: column-added
+      column: priority_flag`,
+    (artifact) => {
+      expect(artifact.deltas.rowDiff).toBeUndefined()
+      expect(artifact.deltas.schemaDrift).toHaveLength(1)
+    },
+  ],
+  [
+    'rowDiff aspects are normalized into the documented order',
+    `deltas:
+  rowDiff:
+    keys: [ order_id ]
+    sampleLimit: 20
+    rowCountA: 1
+    rowCountB: 1
+    aspects:
+      - aspect: changed
+        count: 0
+        samples: []
+      - aspect: removed
+        count: 0
+        samples: []
+      - aspect: added
+        count: 0
+        samples: []`,
+    (artifact) => {
+      expect(artifact.deltas.rowDiff?.aspects.map((aspect) => aspect.aspect)).toEqual([
+        'added',
+        'removed',
+        'changed',
+      ])
+    },
+  ],
+]
+
+/** Malformed-document rows: each input function yields a typed refusal, checked per row. */
+const MALFORMED_ROWS: readonly (readonly [
+  string,
+  () => ReturnType<typeof parseDcr>,
+  (parsed: RefusedParse) => void,
+])[] = [
+  [
+    'a foreign format stamp is reported alone (never guessed at)',
+    () => parseDcr(MINIMAL.replace('format: assay-dcr', 'format: assay-diff')),
+    (parsed) => {
+      expect(codesOf(parsed.errors)).toEqual(['unsupported-format'])
+    },
+  ],
+  [
+    'a foreign version is reported alone (a version bump is maintainer-visible, D17-Q12)',
+    () => parseDcr(MINIMAL.replace('version: 1', 'version: 2')),
+    (parsed) => {
+      expect(codesOf(parsed.errors)).toEqual(['unsupported-version'])
+    },
+  ],
+  [
+    'non-string input degrades to a typed error, never a throw',
+    // A caller bug behind a cast: the parser is total over document inputs.
+    () => parseDcr(42 as unknown as string),
+    (parsed) => {
+      expect(codesOf(parsed.errors)).toEqual(['wrong-type'])
+    },
+  ],
+  [
+    'empty and non-mapping documents are typed errors with positions',
+    () => parseDcr('- just\n- a list\n'),
+    (parsed) => {
+      expect(parseDcr('').ok).toBe(false)
+      expect(codesOf(parsed.errors)).toEqual(['wrong-type'])
+    },
+  ],
+]
+
 describe('parseDcr: accepts the canonical form', () => {
   it('parses the minimal document and round-trips it byte-stably', () => {
     const parsed = parseDcr(MINIMAL)
@@ -62,24 +157,11 @@ describe('parseDcr: accepts the canonical form', () => {
     expect(serializeDcr(parsed.artifact)).toBe(MINIMAL)
   })
 
-  it('empty schemaDrift/columnDeltas normalize to absent (one shape per meaning)', () => {
-    const parsed = parseCorrupted(`deltas:
-  schemaDrift: []
-  columnDeltas: []`)
-    expect(parsed.ok).toBe(true)
+  it.each(NORMALISATION_ROWS)('%s', (_label, patch, check) => {
+    const parsed = parseCorrupted(patch)
+    expect(parsed.ok, _label).toBe(true)
     if (!parsed.ok) return
-    expect(parsed.artifact.deltas).toEqual({})
-  })
-
-  it('rowDiff absent is legal — the one spelling of "no keys were supplied" (D17-Q7c)', () => {
-    const parsed = parseCorrupted(`deltas:
-  schemaDrift:
-    - kind: column-added
-      column: priority_flag`)
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) return
-    expect(parsed.artifact.deltas.rowDiff).toBeUndefined()
-    expect(parsed.artifact.deltas.schemaDrift).toHaveLength(1)
+    check(parsed.artifact)
   })
 
   it('name-keyed collections are normalized into canonical order on parse', () => {
@@ -127,32 +209,6 @@ describe('parseDcr: accepts the canonical form', () => {
     ])
   })
 
-  it('rowDiff aspects are normalized into the documented order', () => {
-    const parsed = parseCorrupted(`deltas:
-  rowDiff:
-    keys: [ order_id ]
-    sampleLimit: 20
-    rowCountA: 1
-    rowCountB: 1
-    aspects:
-      - aspect: changed
-        count: 0
-        samples: []
-      - aspect: removed
-        count: 0
-        samples: []
-      - aspect: added
-        count: 0
-        samples: []`)
-    expect(parsed.ok).toBe(true)
-    if (!parsed.ok) return
-    expect(parsed.artifact.deltas.rowDiff?.aspects.map((aspect) => aspect.aspect)).toEqual([
-      'added',
-      'removed',
-      'changed',
-    ])
-  })
-
   it('an anchored grid row key (`base:<anchor>#<ordinal>`) is refused — anchors never enter the artifact', () => {
     const parsed = parseCorrupted(`deltas:
   rowDiff:
@@ -185,33 +241,11 @@ describe('parseDcr: accepts the canonical form', () => {
 })
 
 describe('parseDcr: refuses malformed documents with typed located errors', () => {
-  it('a foreign format stamp is reported alone (never guessed at)', () => {
-    const parsed = parseDcr(MINIMAL.replace('format: assay-dcr', 'format: assay-diff'))
-    expect(parsed.ok).toBe(false)
+  it.each(MALFORMED_ROWS)('%s', (_label, run, check) => {
+    const parsed = run()
+    expect(parsed.ok, _label).toBe(false)
     if (parsed.ok) return
-    expect(codesOf(parsed.errors)).toEqual(['unsupported-format'])
-  })
-
-  it('a foreign version is reported alone (a version bump is maintainer-visible, D17-Q12)', () => {
-    const parsed = parseDcr(MINIMAL.replace('version: 1', 'version: 2'))
-    expect(parsed.ok).toBe(false)
-    if (parsed.ok) return
-    expect(codesOf(parsed.errors)).toEqual(['unsupported-version'])
-  })
-
-  it('non-string input degrades to a typed error, never a throw', () => {
-    // A caller bug behind a cast: the parser is total over document inputs.
-    const parsed = parseDcr(42 as unknown as string)
-    expect(parsed.ok).toBe(false)
-    if (parsed.ok) return
-    expect(codesOf(parsed.errors)).toEqual(['wrong-type'])
-  })
-
-  it('empty and non-mapping documents are typed errors with positions', () => {
-    expect(parseDcr('').ok).toBe(false)
-    const seq = parseDcr('- just\n- a list\n')
-    expect(seq.ok).toBe(false)
-    if (!seq.ok) expect(codesOf(seq.errors)).toEqual(['wrong-type'])
+    check(parsed)
   })
 
   it('unknown keys are refused at every level, with a misplaced-key hint', () => {
@@ -434,17 +468,23 @@ validation:
     if (parsed.ok) return
     expect(parsed.errors[0]?.line).toBe(3)
     expect(parsed.errors[0]?.column).toBe(1)
-    const rendered = describeDcrError(parsed.errors[0] as DcrError)
-    expect(rendered).toBe(`${parsed.errors[0]?.path}:3:1: ${parsed.errors[0]?.message}`)
+    expect(parsed.errors[0]?.path).toBe('document')
+    expect(describeDcrError(parsed.errors[0] as DcrError)).toBe(
+      'document:3:1: unknown key "bogus_key" at "document" — it is not part of DCR artifact v1 (additive-only within v1: unknown keys are refused, D17-Q12)',
+    )
   })
 
-  it('an alias cycle is a typed error; the document round-trips anchor-free', () => {
+  it('an alias cycle is degraded to a typed error, never a throw', () => {
     const cycled = MINIMAL.replace('deltas: {}', 'deltas: &loop\n  self: *loop')
     let result: ReturnType<typeof parseDcr> | undefined
     expect(() => {
       result = parseDcr(cycled)
     }).not.toThrow()
     expect(result?.ok).toBe(false)
+    if (result !== undefined && !result.ok) {
+      expect(codesOf(result.errors)).toEqual(['unknown-key'])
+      expect(result.errors[0]?.path).toBe('deltas')
+    }
   })
 })
 
@@ -482,47 +522,52 @@ describe('parseDcr: the D19-OQ-4 bounding disclosure (p3-1b)', () => {
     expect(parseDcr(canonical)).toEqual({ ok: true, artifact: parsed.artifact })
   })
 
-  it('a present `false` is refused (one shape per meaning — omit the key instead)', () => {
-    const patched = MINIMAL.replace(
-      'deltas: {}',
-      `${CATEGORICAL_PATCH}        newCategoriesBounded: false\n`,
-    )
-    const parsed = parseDcr(patched)
-    expect(parsed.ok).toBe(false)
-    if (parsed.ok) return
-    expect(codesOf(parsed.errors)).toEqual(['out-of-range'])
-    expect(parsed.errors[0]?.message).toContain('presence-is-meaning')
-    expect(parsed.errors[0]?.path).toBe('deltas.columnDeltas[0].categorical.newCategoriesBounded')
-    // Located: points at the offending scalar.
-    expect(parsed.errors[0]?.line).toBeGreaterThan(1)
-    expect(parsed.errors[0]?.column).toBeGreaterThan(0)
-  })
+  const DISCLOSURE_REFUSAL_ROWS: readonly (readonly [
+    string,
+    string,
+    (parsed: RefusedParse) => void,
+  ])[] = [
+    [
+      'a present `false` (one shape per meaning — omit the key instead)',
+      '        newCategoriesBounded: false\n',
+      (parsed) => {
+        expect(codesOf(parsed.errors)).toEqual(['out-of-range'])
+        expect(parsed.errors[0]?.message).toContain('presence-is-meaning')
+        expect(parsed.errors[0]?.path).toBe(
+          'deltas.columnDeltas[0].categorical.newCategoriesBounded',
+        )
+        // Located: points at the offending scalar.
+        expect(parsed.errors[0]?.line).toBeGreaterThan(1)
+        expect(parsed.errors[0]?.column).toBeGreaterThan(0)
+      },
+    ],
+    [
+      'a non-boolean spelling as a wrong-type error at the key',
+      '        vanishedCategoriesBounded: "true"\n',
+      (parsed) => {
+        expect(codesOf(parsed.errors)).toEqual(['wrong-type'])
+        expect(parsed.errors[0]?.path).toBe(
+          'deltas.columnDeltas[0].categorical.vanishedCategoriesBounded',
+        )
+      },
+    ],
+    [
+      'a lookalike misspelling as an unknown key — the allowlist is exact',
+      '        newCategoryBounded: true\n',
+      (parsed) => {
+        expect(codesOf(parsed.errors)).toEqual(['unknown-key'])
+        expect(parsed.errors[0]?.message).toContain('newCategoryBounded')
+        expect(parsed.errors[0]?.message).toContain('unknown keys are refused')
+      },
+    ],
+  ]
 
-  it('a non-boolean spelling is a wrong-type error at the key', () => {
-    const patched = MINIMAL.replace(
-      'deltas: {}',
-      `${CATEGORICAL_PATCH}        vanishedCategoriesBounded: "true"\n`,
-    )
+  it.each(DISCLOSURE_REFUSAL_ROWS)('refuses %s', (_label, tail, check) => {
+    const patched = MINIMAL.replace('deltas: {}', `${CATEGORICAL_PATCH}${tail}`)
     const parsed = parseDcr(patched)
-    expect(parsed.ok).toBe(false)
+    expect(parsed.ok, _label).toBe(false)
     if (parsed.ok) return
-    expect(codesOf(parsed.errors)).toEqual(['wrong-type'])
-    expect(parsed.errors[0]?.path).toBe(
-      'deltas.columnDeltas[0].categorical.vanishedCategoriesBounded',
-    )
-  })
-
-  it('a lookalike misspelling is still an unknown key — the allowlist is exact', () => {
-    const patched = MINIMAL.replace(
-      'deltas: {}',
-      `${CATEGORICAL_PATCH}        newCategoryBounded: true\n`,
-    )
-    const parsed = parseDcr(patched)
-    expect(parsed.ok).toBe(false)
-    if (parsed.ok) return
-    expect(codesOf(parsed.errors)).toEqual(['unknown-key'])
-    expect(parsed.errors[0]?.message).toContain('newCategoryBounded')
-    expect(parsed.errors[0]?.message).toContain('unknown keys are refused')
+    check(parsed)
   })
 })
 

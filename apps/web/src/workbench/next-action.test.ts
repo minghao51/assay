@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { deriveNextAction } from './next-action'
-import type { NextActionInput } from './next-action'
+import type { NextAction, NextActionInput } from './next-action'
 
 function input(overrides: Partial<NextActionInput> = {}): NextActionInput {
   return {
@@ -16,201 +16,198 @@ function input(overrides: Partial<NextActionInput> = {}): NextActionInput {
   }
 }
 
-describe('deriveNextAction — contract and check states', () => {
-  it('offers the contract picker when nothing is loaded', () => {
-    expect(deriveNextAction(input({ contract: 'none' }))).toMatchObject({
+const CANCEL_DIFF = {
+  kind: 'cancel-diff',
+  action: 'Cancel',
+  state: 'Comparing datasets…',
+} as const
+
+const MAPPING_ROWS: readonly {
+  readonly name: string
+  readonly input: NextActionInput
+  readonly expected: Partial<NextAction>
+}[] = [
+  {
+    name: 'nothing loaded → offers the contract picker',
+    input: input({ contract: 'none' }),
+    expected: {
       kind: 'open-contract',
       action: 'Open a contract…',
       tone: 'neutral',
       secondaryReview: false,
-    })
-  })
-
-  it('asks for review when the contract could not be read', () => {
-    expect(deriveNextAction(input({ contract: 'unreadable' }))).toMatchObject({
-      kind: 'review-contract',
-      action: 'Review contract',
-    })
-  })
-
-  it('offers Validate when a contract is loaded but unchecked', () => {
-    expect(deriveNextAction(input())).toMatchObject({
+    },
+  },
+  {
+    name: 'unreadable contract → asks for review',
+    input: input({ contract: 'unreadable' }),
+    expected: { kind: 'review-contract', action: 'Review contract' },
+  },
+  {
+    name: 'contract loaded but unchecked → offers Validate',
+    input: input(),
+    expected: {
       kind: 'validate',
       state: 'Contract loaded — not checked yet',
       action: 'Validate',
-    })
-  })
-
-  it('always lets the user cancel a running check', () => {
-    expect(deriveNextAction(input({ validation: 'running' }))).toMatchObject({
+    },
+  },
+  {
+    name: 'running check → always lets the user cancel',
+    input: input({ validation: 'running' }),
+    expected: {
       kind: 'cancel-validation',
       action: 'Cancel',
       state: 'Validating the current dataset view…',
-    })
-  })
-
-  it('running check wins over an unreadable contract (cancel first)', () => {
-    expect(deriveNextAction(input({ contract: 'unreadable', validation: 'running' })).kind).toBe(
-      'cancel-validation',
-    )
-  })
-
-  it('offers a retry after a failed check', () => {
-    expect(deriveNextAction(input({ validation: 'failed' }))).toMatchObject({
-      kind: 'validate',
-      action: 'Retry check',
-    })
-  })
-
-  it('sends binding errors to the findings', () => {
-    expect(deriveNextAction(input({ validation: 'binding-errors' }))).toMatchObject({
+    },
+  },
+  {
+    name: 'running check wins over an unreadable contract (cancel first)',
+    input: input({ contract: 'unreadable', validation: 'running' }),
+    expected: {
+      kind: 'cancel-validation',
+      action: 'Cancel',
+      state: 'Validating the current dataset view…',
+    },
+  },
+  {
+    name: 'failed check → offers a retry',
+    input: input({ validation: 'failed' }),
+    expected: { kind: 'validate', action: 'Retry check' },
+  },
+  {
+    name: 'binding errors → sends to the findings',
+    input: input({ validation: 'binding-errors' }),
+    expected: {
       kind: 'review-findings',
       action: 'Review findings',
       state: 'The contract does not bind to the current schema',
-    })
-  })
-
-  it('keeps the previous result readable after a cancel', () => {
-    expect(deriveNextAction(input({ validation: 'cancelled' }))).toMatchObject({
+    },
+  },
+  {
+    name: 'cancelled check → keeps the previous result readable',
+    input: input({ validation: 'cancelled' }),
+    expected: {
       kind: 'validate',
       state: 'Check cancelled — the previous result is unchanged',
       action: 'Validate',
-    })
-  })
-})
-
-describe('deriveNextAction — verdict truthfulness', () => {
-  it('offers Recheck for a stale verdict and never claims changed contents', () => {
-    const action = deriveNextAction(
-      input({ validation: 'verdict', validationStale: true, failingRules: 3 }),
-    )
-    expect(action).toMatchObject({
-      kind: 'validate',
-      action: 'Recheck',
-      tone: 'stale',
-      secondaryReview: true,
-    })
-    expect(action.state).toContain('session’s staged state changed')
-    expect(action.state).not.toMatch(/dataset changed/i)
-    expect(action.state).not.toMatch(/\d/)
-  })
-
-  it('stale wins over the failing count (no second run path)', () => {
-    const action = deriveNextAction(
-      input({ validation: 'verdict', validationStale: true, failingRules: 3 }),
-    )
-    expect(action.action).toBe('Recheck')
-    expect(action.secondaryReview).toBe(true)
-  })
-
-  it('sends a fresh failing verdict to the findings without copying the count', () => {
-    const action = deriveNextAction(
-      input({ validation: 'verdict', failingRules: 3, diffStale: true }),
-    )
-    expect(action).toMatchObject({ kind: 'review-findings', action: 'Review findings' })
-    expect(action.state).toBe('The current check found failures')
-    expect(action.state).not.toMatch(/\d/)
-  })
-
-  it('offers delivery only for a current, valid verdict', () => {
-    expect(deriveNextAction(input({ validation: 'verdict', failingRules: 0 }))).toMatchObject({
+    },
+  },
+  {
+    name: 'current valid verdict → offers delivery',
+    input: input({ validation: 'verdict', failingRules: 0 }),
+    expected: {
       kind: 'export',
       action: 'Export a copy…',
       tone: 'ok',
       state: 'Verdict is current — no violations',
-    })
-  })
-})
+    },
+  },
+  {
+    name: 'failed comparison → offers review',
+    input: input({ validation: 'verdict', failingRules: 0, diff: 'failed' }),
+    expected: { kind: 'rerun-diff', state: 'The last comparison failed' },
+  },
+  {
+    name: 'comparison binding errors → offers review',
+    input: input({ validation: 'verdict', failingRules: 0, diff: 'binding-errors' }),
+    expected: { kind: 'review-comparison', action: 'Review comparison' },
+  },
+  {
+    name: 'comparison state does not hide an unrun check',
+    input: input({ validation: 'idle', diffStale: true, diff: 'result' }),
+    expected: { kind: 'validate', state: 'Contract loaded — not checked yet' },
+  },
+  {
+    name: 'running comparison with no contract stays cancellable',
+    input: input({ contract: 'none', diff: 'running' }),
+    expected: CANCEL_DIFF,
+  },
+  {
+    name: 'running comparison with unreadable contract stays cancellable',
+    input: input({ contract: 'unreadable', diff: 'running' }),
+    expected: CANCEL_DIFF,
+  },
+  {
+    name: 'running comparison with failed check stays cancellable',
+    input: input({ validation: 'failed', diff: 'running' }),
+    expected: CANCEL_DIFF,
+  },
+  {
+    name: 'running comparison with binding errors stays cancellable',
+    input: input({ validation: 'binding-errors', diff: 'running' }),
+    expected: CANCEL_DIFF,
+  },
+  {
+    name: 'running comparison with a stale verdict stays cancellable',
+    input: input({
+      validation: 'verdict',
+      validationStale: true,
+      failingRules: 2,
+      diff: 'running',
+    }),
+    expected: CANCEL_DIFF,
+  },
+  {
+    name: 'running comparison with a failing verdict stays cancellable',
+    input: input({ validation: 'verdict', failingRules: 2, diff: 'running' }),
+    expected: CANCEL_DIFF,
+  },
+  {
+    name: 'running comparison with a current verdict stays cancellable',
+    input: input({ validation: 'verdict', failingRules: 0, diff: 'running' }),
+    expected: CANCEL_DIFF,
+  },
+]
 
-describe('deriveNextAction — comparison continuation', () => {
-  it('offers review (not a hidden second run) for a stale comparison', () => {
-    const action = deriveNextAction(
-      input({ validation: 'verdict', failingRules: 0, diffStale: true, diff: 'result' }),
-    )
-    expect(action).toMatchObject({
-      kind: 'rerun-diff',
-      action: 'Review comparison',
+const TRUTH_ROWS: readonly {
+  readonly name: string
+  readonly input: NextActionInput
+  readonly expected: Partial<NextAction>
+  readonly stateHas?: readonly string[]
+  readonly stateLacks?: readonly RegExp[]
+}[] = [
+  {
+    name: 'stale verdict → Recheck without claiming changed contents',
+    input: input({ validation: 'verdict', validationStale: true, failingRules: 3 }),
+    expected: {
+      kind: 'validate',
+      action: 'Recheck',
       tone: 'stale',
-    })
-    expect(action.state).toContain('session’s staged state changed after it ran')
-  })
+      secondaryReview: true,
+    },
+    stateHas: ['session’s staged state changed'],
+    stateLacks: [/dataset changed/i, /\d/],
+  },
+  {
+    name: 'fresh failing verdict → findings without copying the count',
+    input: input({ validation: 'verdict', failingRules: 3, diffStale: true }),
+    expected: {
+      kind: 'review-findings',
+      action: 'Review findings',
+      state: 'The current check found failures',
+    },
+    stateLacks: [/\d/],
+  },
+  {
+    name: 'stale comparison → review, not a hidden second run',
+    input: input({ validation: 'verdict', failingRules: 0, diffStale: true, diff: 'result' }),
+    expected: { kind: 'rerun-diff', action: 'Review comparison', tone: 'stale' },
+    stateHas: ['session’s staged state changed after it ran'],
+  },
+]
 
-  it('lets the user cancel a running comparison', () => {
-    expect(
-      deriveNextAction(input({ validation: 'verdict', failingRules: 0, diff: 'running' })),
-    ).toMatchObject({ kind: 'cancel-diff', action: 'Cancel' })
-  })
-
-  it('offers review after a failed comparison', () => {
-    expect(
-      deriveNextAction(input({ validation: 'verdict', failingRules: 0, diff: 'failed' })),
-    ).toMatchObject({ kind: 'rerun-diff', state: 'The last comparison failed' })
-  })
-
-  it('offers review for comparison binding errors', () => {
-    expect(
-      deriveNextAction(input({ validation: 'verdict', failingRules: 0, diff: 'binding-errors' })),
-    ).toMatchObject({ kind: 'review-comparison', action: 'Review comparison' })
-  })
-
-  it('does not let a comparison state hide an unrun check', () => {
-    expect(
-      deriveNextAction(input({ validation: 'idle', diffStale: true, diff: 'result' })),
-    ).toMatchObject({ kind: 'validate', state: 'Contract loaded — not checked yet' })
-  })
-
-  it('still lets the user cancel a running comparison before a check', () => {
-    expect(deriveNextAction(input({ validation: 'idle', diff: 'running' }))).toMatchObject({
-      kind: 'cancel-diff',
-      action: 'Cancel',
-    })
-  })
-
-  it('keeps a running comparison cancellable in every contract/check state', () => {
-    const states: NextActionInput[] = [
-      input({ contract: 'none', diff: 'running' }),
-      input({ contract: 'unreadable', diff: 'running' }),
-      input({ validation: 'failed', diff: 'running' }),
-      input({ validation: 'binding-errors', diff: 'running' }),
-      input({ validation: 'verdict', validationStale: true, failingRules: 2, diff: 'running' }),
-      input({ validation: 'verdict', failingRules: 2, diff: 'running' }),
-      input({ validation: 'verdict', failingRules: 0, diff: 'running' }),
-    ]
-    for (const state of states) {
-      expect(deriveNextAction(state), JSON.stringify(state)).toMatchObject({
-        kind: 'cancel-diff',
-        action: 'Cancel',
-        state: 'Comparing datasets…',
-      })
-    }
+describe('deriveNextAction — state mapping', () => {
+  it.each(MAPPING_ROWS)('$name', ({ input: state, expected }) => {
+    expect(deriveNextAction(state)).toMatchObject(expected)
   })
 })
 
-describe('deriveNextAction — single action invariants', () => {
-  it('returns a non-empty state and at most one primary label in every state', () => {
-    const states: NextActionInput[] = [
-      input({ contract: 'none' }),
-      input({ contract: 'unreadable' }),
-      input(),
-      input({ validation: 'running' }),
-      input({ validation: 'cancelled' }),
-      input({ validation: 'failed' }),
-      input({ validation: 'binding-errors' }),
-      input({ validation: 'verdict', validationStale: true, failingRules: 1 }),
-      input({ validation: 'verdict', failingRules: 1 }),
-      input({ validation: 'verdict', failingRules: 0 }),
-      input({ validation: 'verdict', failingRules: 0, diffStale: true }),
-      input({ validation: 'verdict', failingRules: 0, diff: 'running' }),
-      input({ validation: 'verdict', failingRules: 0, diff: 'failed' }),
-      input({ validation: 'verdict', failingRules: 0, diff: 'binding-errors' }),
-      input({ validation: 'idle', diff: 'running' }),
-    ]
-    for (const state of states) {
-      const action = deriveNextAction(state)
-      expect(action.state.length).toBeGreaterThan(0)
-      expect(typeof action.action === 'string' || action.action === null).toBe(true)
-      expect(action.secondaryReview).toBe(action.tone === 'stale' && action.action === 'Recheck')
-    }
+describe('deriveNextAction — verdict and comparison truthfulness', () => {
+  it.each(TRUTH_ROWS)('$name', ({ input: state, expected, stateHas, stateLacks }) => {
+    const action = deriveNextAction(state)
+    expect(action).toMatchObject(expected)
+    for (const needle of stateHas ?? []) expect(action.state).toContain(needle)
+    for (const pattern of stateLacks ?? []) expect(action.state).not.toMatch(pattern)
   })
 })
 
@@ -226,7 +223,9 @@ describe('deriveNextAction — single action invariants', () => {
  * The test drives the FULL input cross-product, so a new state, action or
  * sentence cannot ship without failing here: every derived row must be in the
  * approved set (no unenumerated copy) and every approved row must be produced by
- * at least one reachable state (no dead or orphaned copy). Keep the two lists in
+ * at least one reachable state (no dead or orphaned copy). The single-action
+ * invariants (non-empty state, string-or-null action, secondary review only for
+ * the stale Recheck verdict) are checked in the same loop. Keep the two lists in
  * step — that is the point.
  */
 const APPROVED_COPY = [
@@ -269,7 +268,7 @@ describe('deriveNextAction — approved copy is exhaustive and closed', () => {
     return `${action.state} → ${action.action ?? '(no action)'}`
   }
 
-  it('only ever emits approved copy across the full input cross-product', () => {
+  it('only ever emits approved copy and single-action invariants across the full input cross-product', () => {
     const produced = new Set<string>()
     for (const contract of contracts) {
       for (const validation of validations) {
@@ -279,18 +278,24 @@ describe('deriveNextAction — approved copy is exhaustive and closed', () => {
           for (const validationStale of [false, true]) {
             for (const diffStale of [false, true]) {
               for (const failingRules of [0, 2]) {
-                produced.add(
-                  row(
-                    deriveNextAction({
-                      contract,
-                      validation,
-                      validationStale,
-                      failingRules,
-                      diff,
-                      diffStale,
-                    }),
-                  ),
+                const action = deriveNextAction({
+                  contract,
+                  validation,
+                  validationStale,
+                  failingRules,
+                  diff,
+                  diffStale,
+                })
+                // Single-action invariants (folded from the former per-state
+                // loop): every state has a non-empty sentence, a string-or-null
+                // primary action, and the only secondary control is the stale
+                // verdict's Recheck.
+                expect(action.state.length).toBeGreaterThan(0)
+                expect(typeof action.action === 'string' || action.action === null).toBe(true)
+                expect(action.secondaryReview).toBe(
+                  action.tone === 'stale' && action.action === 'Recheck',
                 )
+                produced.add(row(action))
               }
             }
           }
@@ -298,12 +303,5 @@ describe('deriveNextAction — approved copy is exhaustive and closed', () => {
       }
     }
     expect([...produced].sort()).toEqual([...APPROVED_COPY].sort())
-  })
-
-  it('has no dead approved row and keeps the bar to one primary action', () => {
-    expect(new Set(APPROVED_COPY).size).toBe(APPROVED_COPY.length)
-    // The only classification the copy contract allows a second control in is
-    // the stale verdict (Recheck + Review findings).
-    expect(APPROVED_COPY.filter((entry) => entry.endsWith('Recheck'))).toHaveLength(1)
   })
 })

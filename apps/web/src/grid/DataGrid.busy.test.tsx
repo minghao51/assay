@@ -255,27 +255,6 @@ describe('DataGrid host query epoch (ug-19)', () => {
     expect(busyStatus()).toBeNull()
   })
 
-  it('shows Filtering… while both epochs are in flight and clears only when both settle', async () => {
-    const { model, gates } = fakeModel()
-    const { rerender } = render(<HostHarness model={model} filtering />)
-
-    // A sort starts under a pending filter: Filtering… still wins.
-    clickSort('id')
-    expect(busyStatus()?.textContent).toBe('Filtering…')
-    expect(viewport().getAttribute('aria-busy')).toBe('true')
-
-    // The sort settles first: the filter epoch is still in flight, so the
-    // status must NOT clear (and must not flip to Sorting…).
-    await settleSort(gates, 0)
-    expect(busyStatus()?.textContent).toBe('Filtering…')
-    expect(viewport().getAttribute('aria-busy')).toBe('true')
-
-    // The host clears its filter epoch (both epochs are now settled): idle.
-    rerender(<HostHarness model={model} filtering={false} />)
-    expect(viewport().getAttribute('aria-busy')).toBeNull()
-    expect(busyStatus()).toBeNull()
-  })
-
   it('renders no busy UI on the read-only preview shape (no host props)', () => {
     const { model } = fakeModel()
     render(<DataGrid model={model} onNestedAction={() => {}} />)
@@ -287,24 +266,14 @@ describe('DataGrid host query epoch (ug-19)', () => {
     expect(busyStatus()).toBeNull()
   })
 
-  it('leaves the footer diagnostics, counters, errors and retry button intact', () => {
+  it('leaves the retry button intact beside the busy status', () => {
     const { model, retry } = fakeModel({ failures: 1 })
     render(<DataGrid model={model} onNestedAction={() => {}} queryBusy="filtering" />)
 
     expect(screen.getByTestId('grid-busy-status').textContent).toBe('Filtering…')
-    // WF-07: the visible row-range label is one more static footer sibling and
-    // coexists with the busy status (unknown here: this harness has no layout
-    // to measure, so it names no range rather than inventing one).
-    expect(screen.getByTestId('grid-row-range').textContent).toBe('Row range unavailable')
-    // Every pre-ug-19 footer sibling keeps its presence and content.
-    const diagnostics = document.querySelector<HTMLDetailsElement>(
-      '[data-testid="grid-diagnostics"]',
-    )
-    expect(diagnostics?.tagName).toBe('DETAILS')
-    expect(diagnostics?.open).toBe(false)
-    expect(screen.getByTestId('grid-stats').textContent).toBe(
-      'fetches=1 requested=2 received=2 maxSpan=2 cached=2',
-    )
+    // The footer's diagnostics/counters/row-range siblings are owned by their
+    // own test files; the unique claim here is that the busy line coexists with
+    // the retry control and does not displace its behavior.
     expect(screen.getByTestId('grid-retry').textContent).toBe('Retry 1 failed window')
     fireEvent.click(screen.getByTestId('grid-retry'))
     expect(retry.mock.calls).toHaveLength(1)

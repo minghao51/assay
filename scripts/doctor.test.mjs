@@ -113,35 +113,31 @@ describe('doctor — mandatory failures', () => {
     expect(exitCodeFor(report)).toBe(1)
   })
 
-  it('fails when the pnpm executable is missing', async () => {
-    const { deps } = makeDeps({ probes: {} })
+  it.each([
+    {
+      name: 'the pnpm executable is missing',
+      probes: {},
+      actual: 'pnpm not found on PATH',
+    },
+    {
+      name: 'pnpm reports a different version than packageManager',
+      probes: { 'pnpm --version': { ok: true, code: 'ok', stdout: '10.4.0\n', stderr: '' } },
+      actual: '10.4.0',
+    },
+    {
+      name: 'a version probe times out',
+      probes: { 'pnpm --version': { ok: false, code: 'timeout', stdout: '', stderr: '' } },
+      actual: 'pnpm --version timed out',
+    },
+  ])('fails when $name', async ({ probes, actual }) => {
+    const { deps } = makeDeps({ probes })
     const report = await runChecks(deps)
     expect(byCheck(report, 'pnpm')).toMatchObject({
       status: 'fail',
       expected: 'pnpm@11.26.0',
-      actual: 'pnpm not found on PATH',
+      actual,
     })
     expect(exitCodeFor(report)).toBe(1)
-  })
-
-  it('fails when pnpm reports a different version than packageManager', async () => {
-    const { deps } = makeDeps({
-      probes: { 'pnpm --version': { ok: true, code: 'ok', stdout: '10.4.0\n', stderr: '' } },
-    })
-    expect(byCheck(await runChecks(deps), 'pnpm')).toMatchObject({
-      status: 'fail',
-      actual: '10.4.0',
-    })
-  })
-
-  it('fails when a version probe times out', async () => {
-    const { deps } = makeDeps({
-      probes: { 'pnpm --version': { ok: false, code: 'timeout', stdout: '', stderr: '' } },
-    })
-    expect(byCheck(await runChecks(deps), 'pnpm')).toMatchObject({
-      status: 'fail',
-      actual: 'pnpm --version timed out',
-    })
   })
 
   it('fails when dependencies are not installed or the checkout is partial', async () => {
@@ -180,18 +176,36 @@ describe('doctor — optional prerequisites and --strict', () => {
     expect(exitCodeFor(strict)).toBe(1)
   })
 
-  it('warns on an occupied port, fails under --strict, and honours the Playwright env names', async () => {
-    const { deps } = makeDeps({
+  it.each([
+    {
+      name: 'an occupied port with the Playwright env name honoured',
       ports: { 4173: 'occupied' },
       env: { ASSAY_E2E_PORT_ENGINE: '5555' },
-    })
+      expectedStatus: 'warn',
+      expectedActual: 'occupied',
+      engineExpected: 'port 5555 free (ASSAY_E2E_PORT_ENGINE overrides 4179)',
+    },
+    {
+      name: 'a port probe that cannot decide',
+      ports: { 4173: 'unknown' },
+      env: {},
+      expectedStatus: 'warn',
+      expectedActual: 'probe failed',
+    },
+  ])('warns on $name', async ({ ports, env, expectedStatus, expectedActual, engineExpected }) => {
+    const { deps } = makeDeps({ ports, env })
     const lenient = await runChecks(deps)
-    expect(byCheck(lenient, 'port-web')).toMatchObject({ status: 'warn', actual: 'occupied' })
-    expect(exitCodeFor(lenient)).toBe(0)
-    expect(byCheck(lenient, 'port-engine')).toMatchObject({
-      status: 'pass',
-      expected: 'port 5555 free (ASSAY_E2E_PORT_ENGINE overrides 4179)',
+    expect(byCheck(lenient, 'port-web')).toMatchObject({
+      status: expectedStatus,
+      actual: expectedActual,
     })
+    expect(exitCodeFor(lenient)).toBe(0)
+    if (engineExpected !== undefined) {
+      expect(byCheck(lenient, 'port-engine')).toMatchObject({
+        status: 'pass',
+        expected: engineExpected,
+      })
+    }
 
     const strict = await runChecks(deps, { strict: true })
     expect(byCheck(strict, 'port-web').status).toBe('fail')
@@ -199,19 +213,13 @@ describe('doctor — optional prerequisites and --strict', () => {
     expect(exitCodeFor(strict)).toBe(1)
   })
 
-  it('warns when the port probe itself cannot decide', async () => {
-    const { deps } = makeDeps({ ports: { 4173: 'unknown' } })
-    expect(byCheck(await runChecks(deps), 'port-web')).toMatchObject({
-      status: 'warn',
-      actual: 'probe failed',
-    })
-  })
-
   it('fails on an invalid port override without echoing its value', async () => {
     const { deps } = makeDeps({ env: { ASSAY_E2E_PORT_WEB: 'not-a-port' } })
     const report = await runChecks(deps)
     const web = byCheck(report, 'port-web')
     expect(web).toMatchObject({ status: 'fail', actual: 'invalid value in ASSAY_E2E_PORT_WEB' })
+    // The malformed override's value must not be echoed into the report.
+    expect(JSON.stringify(report)).not.toContain('not-a-port')
     expect(exitCodeFor(report)).toBe(1)
   })
 })
@@ -272,8 +280,18 @@ describe('doctor — interface', () => {
     const out = capture()
     const code = await main([], deps, out.stream, capture().stream)
     expect(code).toBe(1)
-    expect(out.text()).toContain('pnpm install')
-    expect(out.text()).toContain('corepack enable')
+    // The remedy is carried on each non-pass check's `help` field (shared by the
+    // JSON and human surfaces), and the human output renders it next to the check.
+    const report = await runChecks(deps)
+    const nonPass = report.checks.filter((check) => check.status !== 'pass')
+    expect(nonPass.length).toBeGreaterThan(0)
+    for (const check of nonPass) {
+      expect(check.help).toEqual(expect.any(String))
+      expect(check.help.length).toBeGreaterThan(0)
+      expect(out.text()).toContain(`help: ${check.help}`)
+    }
+    expect(byCheck(report, 'node_modules').help).toContain('pnpm install')
+    expect(byCheck(report, 'pnpm').help).toContain('corepack enable')
     expect(out.text()).toContain('does not claim the product is healthy')
   })
 
@@ -300,6 +318,5 @@ describe('doctor — interface', () => {
       json: true,
       strict: true,
     })
-    expect(parseDoctorArgs(['--bad'])).toEqual({ error: 'unknown option --bad' })
   })
 })

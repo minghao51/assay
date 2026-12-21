@@ -9,15 +9,15 @@
  *     JSON payload is never colored;
  *   - progress stays on stderr and is silent under a pipe (the unit-level
  *     policy lives in `progress.test.ts`);
- *   - `--version` reads the package manifest, and `--help` documents the
- *     global surface.
+ *   - `--version` and the global `--help` surface are pinned in the
+ *     validate/pipeline integration files (single-spawn global help pin).
  *
  * The full JSON byte pins live in the validate/diff/profile integration
  * files; here the same payloads are re-asserted across `--quiet` and
  * `FORCE_COLOR` to prove neither touches stdout bytes.
  */
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,9 +27,6 @@ import { CliError } from './errors.js'
 import { SMALL_DIRTY_CONTRACT, SMALL_DIRTY_CSV } from './test-datasets.js'
 
 const CLI_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
-const PACKAGE_VERSION = (
-  JSON.parse(readFileSync(join(CLI_DIR, 'package.json'), 'utf8')) as { version: string }
-).version
 const ESC = '\u001b'
 
 interface CliRun {
@@ -93,41 +90,62 @@ beforeAll(() => {
 })
 
 describe('q-4 --quiet (reports unaffected, stderr unchanged)', () => {
-  it('human validate report is byte-identical with --quiet; stderr stays empty', () => {
-    const loud = runCli(['validate', dirty, '--contract', contract])
-    const quiet = runCli(['validate', dirty, '--contract', contract, '--quiet'])
-    expect(loud.exitCode).toBe(1)
-    expect(quiet.exitCode).toBe(1)
-    expect(quiet.stdout).toBe(loud.stdout)
-    expect(quiet.stderr).toBe('')
-    expect(loud.stderr).toBe('')
-  })
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])(
+    'validate report is byte-identical with --quiet and stderr stays empty (%s)',
+    (_format, formatArgs) => {
+      const loud = runCli(['validate', dirty, '--contract', contract, ...formatArgs])
+      const quiet = runCli(['validate', dirty, '--contract', contract, ...formatArgs, '--quiet'])
+      expect(loud.exitCode).toBe(1)
+      expect(quiet.exitCode).toBe(1)
+      expect(quiet.stdout).toBe(loud.stdout)
+      expect(loud.stderr).toBe('')
+      expect(quiet.stderr).toBe('')
+    },
+  )
 
-  it('JSON validate report is byte-identical with --quiet', () => {
-    const loud = runCli(['validate', dirty, '--contract', contract, '--format', 'json'])
-    const quiet = runCli(['validate', dirty, '--contract', contract, '--format', 'json', '--quiet'])
-    expect(quiet.stdout).toBe(loud.stdout)
-  })
-
-  it('--quiet is accepted globally (diff and profile)', () => {
-    const diff = runCli(['diff', cleanA, cleanB, '--key', 'id', '--quiet'])
-    expect(diff.exitCode).toBe(0)
-    expect(diff.stderr).toBe('')
-    const profile = runCli(['profile', dirty, '--quiet'])
-    expect(profile.exitCode).toBe(0)
-    expect(profile.stderr).toBe('')
+  it.each<[string, () => string[], string[]]>([
+    ['diff', () => ['diff', cleanA, cleanB, '--key', 'id', '--quiet'], ['verdict: IDENTICAL']],
+    [
+      'profile',
+      () => ['profile', dirty, '--quiet'],
+      ['dataset: dirty.csv (csv) — base view only', 'rows: 6'],
+    ],
+  ])('--quiet is accepted globally and leaves the report intact (%s)', (_name, args, fragments) => {
+    const run = runCli(args())
+    expect(run.exitCode).toBe(0)
+    expect(run.stderr).toBe('')
+    for (const fragment of fragments) {
+      expect(run.stdout).toContain(fragment)
+    }
   })
 })
 
 describe('q-4 TTY-aware color (none when piped; color on a TTY)', () => {
-  it('piped stdout carries no ANSI escapes, even with FORCE_COLOR set (human or JSON)', () => {
-    expect(runCli(['validate', dirty, '--contract', contract]).stdout).not.toContain(ESC)
-    const json = runCli(['validate', dirty, '--contract', contract, '--format', 'json'])
-    expect(json.stdout).not.toContain(ESC)
-    expect(
-      runCli(['validate', dirty, '--contract', contract], { FORCE_COLOR: '1' }).stdout,
-    ).not.toContain(ESC)
-  })
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])(
+    'piped stdout carries no ANSI escapes, even with FORCE_COLOR set (%s, in-process)',
+    async (format, formatArgs) => {
+      const stdout = fakeSink(false)
+      const code = await main(['validate', dirty, '--contract', contract, ...formatArgs], {
+        stdout,
+        stderr: fakeSink(false),
+        env: { FORCE_COLOR: '1' },
+      })
+      expect(code).toBe(1)
+      const text = stdout.chunks.join('')
+      expect(text).not.toContain(ESC)
+      if (format === 'json') {
+        expect(JSON.parse(text)).toBeTruthy()
+      } else {
+        expect(text).toContain('verdict: INVALID')
+      }
+    },
+  )
 
   it('a TTY stdout colorizes the human status words and issue counts (in-process)', async () => {
     const stdout = fakeSink(true)
@@ -144,17 +162,18 @@ describe('q-4 TTY-aware color (none when piped; color on a TTY)', () => {
     expect(text).toContain(`${ESC}[31mINVALID${ESC}[0m`)
   })
 
-  it('NO_COLOR disables a TTY; FORCE_COLOR=0 too (in-process)', async () => {
-    for (const env of [{ NO_COLOR: '1' }, { FORCE_COLOR: '0' }]) {
-      const stdout = fakeSink(true)
-      const code = await main(['validate', dirty, '--contract', contract], {
-        stdout,
-        stderr: fakeSink(false),
-        env,
-      })
-      expect(code).toBe(1)
-      expect(stdout.chunks.join('')).not.toContain(ESC)
-    }
+  it.each<[string, NodeJS.ProcessEnv]>([
+    ['NO_COLOR=1', { NO_COLOR: '1' }],
+    ['FORCE_COLOR=0', { FORCE_COLOR: '0' }],
+  ])('NO_COLOR/FORCE_COLOR=0 disable a TTY stdout (%s, in-process)', async (_label, env) => {
+    const stdout = fakeSink(true)
+    const code = await main(['validate', dirty, '--contract', contract], {
+      stdout,
+      stderr: fakeSink(false),
+      env,
+    })
+    expect(code).toBe(1)
+    expect(stdout.chunks.join('')).not.toContain(ESC)
   })
 
   it('JSON is never colored, even on a TTY stdout (in-process)', async () => {
@@ -173,6 +192,7 @@ describe('q-4 TTY-aware color (none when piped; color on a TTY)', () => {
 describe('q-4 progress stays on stderr (silent under a pipe)', () => {
   it('a full validate scan writes nothing to stderr', () => {
     const run = runCli(['validate', dirty, '--contract', contract, '--format', 'json'])
+    expect(run.exitCode).toBe(1)
     expect(run.stderr).toBe('')
     expect(JSON.parse(run.stdout)).toBeTruthy()
   })
@@ -288,28 +308,5 @@ describe('gb-5 workspace dist resolution diagnostics', () => {
     expect(code).toBe(2)
     expect(stderr.chunks.join('')).toBe(`${diagnostic}\ninternal error (no details)\n`)
     expect(stderr.chunks.join('')).not.toContain('private value')
-  })
-})
-
-describe('q-4 --version/--help as global options', () => {
-  it('--version prints the package.json version (single source of truth)', () => {
-    const run = runCli(['--version'])
-    expect(run.exitCode).toBe(0)
-    expect(run.stdout).toBe(`assay ${PACKAGE_VERSION}\n`)
-    expect(run.stderr).toBe('')
-  })
-
-  it('--help documents every global option and the color policy', () => {
-    const run = runCli(['--help'])
-    expect(run.exitCode).toBe(0)
-    expect(run.stdout).toContain('global options:')
-    expect(run.stdout).toContain('--quiet')
-    expect(run.stdout).toContain('suppress progress on stderr')
-    expect(run.stdout).not.toContain('hints on stderr')
-    expect(run.stdout).toContain('--version')
-    expect(run.stdout).toContain('--help')
-    expect(run.stdout).toContain('NO_COLOR')
-    expect(run.stdout).toContain('FORCE_COLOR')
-    expect(run.stdout).toContain('non-zero signal')
   })
 })

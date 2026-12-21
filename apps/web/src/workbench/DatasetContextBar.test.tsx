@@ -35,19 +35,65 @@ function renderBar(overrides: Partial<React.ComponentProps<typeof DatasetContext
 
 afterEach(cleanup)
 
-describe('DatasetContextBar — neutral facts', () => {
-  it('names the current dataset view, counts and staged operations', () => {
-    renderBar()
-    expect(screen.getByText('Current dataset view')).toBeTruthy()
-    expect(screen.getByTestId('context-rows').textContent).toBe('12 rows × 10 columns')
-    expect(screen.getByTestId('context-staged').textContent).toBe('1 staged operation')
-  })
+const FACT_ROWS: readonly {
+  readonly name: string
+  readonly rows: number
+  readonly columns: number
+  readonly stagedOperations: number
+  readonly rowsText: string
+  readonly stagedText: string
+}[] = [
+  {
+    name: 'default counts',
+    rows: 12,
+    columns: 10,
+    stagedOperations: 1,
+    rowsText: '12 rows × 10 columns',
+    stagedText: '1 staged operation',
+  },
+  {
+    name: 'singular counts and none staged',
+    rows: 1,
+    columns: 1,
+    stagedOperations: 0,
+    rowsText: '1 row × 1 column',
+    stagedText: 'No staged operations',
+  },
+  {
+    name: 'multiple staged operations',
+    rows: 2,
+    columns: 3,
+    stagedOperations: 2,
+    rowsText: '2 rows × 3 columns',
+    stagedText: '2 staged operations',
+  },
+]
 
-  it('pluralizes rows, columns and staged operations honestly', () => {
-    renderBar({ rows: 1, columns: 1, stagedOperations: 0 })
-    expect(screen.getByTestId('context-rows').textContent).toBe('1 row × 1 column')
-    expect(screen.getByTestId('context-staged').textContent).toBe('No staged operations')
-  })
+const HANDLER_ROWS: readonly {
+  readonly name: string
+  readonly testId: string
+  readonly pick: 'onAction' | 'onBackToFindings'
+  readonly overrides: Partial<React.ComponentProps<typeof DatasetContextBar>>
+}[] = [
+  { name: 'primary action', testId: 'context-action', pick: 'onAction', overrides: {} },
+  {
+    name: 'back to findings',
+    testId: 'context-back-to-findings',
+    pick: 'onBackToFindings',
+    overrides: { jumpOrigin: true },
+  },
+]
+
+describe('DatasetContextBar — neutral facts', () => {
+  it.each(FACT_ROWS)(
+    'names the current dataset view: $name',
+    ({ rows, columns, stagedOperations, rowsText, stagedText }) => {
+      renderBar({ rows, columns, stagedOperations })
+      expect(screen.getByText('Current dataset view')).toBeTruthy()
+      expect(screen.getByTestId('context-rows').textContent).toBe(rowsText)
+      expect(screen.getByTestId('context-staged').textContent).toBe(stagedText)
+    },
+  )
 
   it('never renders a filename', () => {
     const { container } = render(
@@ -76,10 +122,10 @@ describe('DatasetContextBar — one action and one status', () => {
     expect(screen.queryByTestId('context-review')).toBeNull()
   })
 
-  it('calls the existing handler exactly once', () => {
-    const { onAction } = renderBar()
-    fireEvent.click(screen.getByTestId('context-action'))
-    expect(onAction).toHaveBeenCalledTimes(1)
+  it.each(HANDLER_ROWS)('calls the $name handler exactly once', ({ testId, pick, overrides }) => {
+    const handlers = renderBar(overrides)
+    fireEvent.click(screen.getByTestId(testId))
+    expect(handlers[pick]).toHaveBeenCalledTimes(1)
   })
 
   it('offers the secondary review only for the stale verdict', () => {
@@ -132,11 +178,5 @@ describe('DatasetContextBar — return path', () => {
       />,
     )
     expect(screen.getByTestId('context-back-to-findings').textContent).toBe('Back to findings')
-  })
-
-  it('calls the return handler', () => {
-    const { onBackToFindings } = renderBar({ jumpOrigin: true })
-    fireEvent.click(screen.getByTestId('context-back-to-findings'))
-    expect(onBackToFindings).toHaveBeenCalledTimes(1)
   })
 })

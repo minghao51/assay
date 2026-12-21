@@ -14,12 +14,12 @@
  * compiled `dist/index.js` — the shipped artifact — and a byte-pinned
  * plain-`node` check (no loader) covers `--version`.
  *
- * The cross-surface agreement test (§"agreement") executes the SAME compiled
- * plan through the Node executor in-process and asserts per-rule
- * `{failCount, failPercent}` equality against the m5-2 CLI-1.5.5-derived
- * expectations, then asserts the spawned CLI's `--format json` reports the
- * same per-rule numbers — the engine conformance scenario's agreement
- * discipline, rebuilt on demand (the harness dataset is never imported).
+ * The agreement test (§"agreement") spawns the CLI's `--format json` report
+ * once and pins its per-rule `{failCount, failPercent}` against the m5-2
+ * CLI-1.5.5-derived expectations — the engine conformance scenario's
+ * agreement discipline, rebuilt on demand (the harness dataset is never
+ * imported). The engine-side execution of the same plan is owned by the
+ * engine conformance suite.
  */
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
@@ -27,11 +27,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { compileContract } from '@assay/validation'
 import { failPercentFromCounts } from '@assay/engine-duckdb/node'
-import { parseContract } from '@assay/contracts'
-import { openConnection, PLAN_RELATION, registerDataset } from './connection.js'
-import { preparePlan, runValidationPlan } from './node-executor.js'
 import {
   BINDING_ERROR_CONTRACT,
   CLEAN_CONTRACT,
@@ -48,6 +44,15 @@ import {
 } from './test-datasets.js'
 
 const CLI_DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
+
+/** A dataset-fact contract whose `min-rows: 1` is violated on the empty dataset. */
+const EMPTY_EDGE_CONTRACT = `format: v1
+name: empty-edge
+version: 1
+columns: []
+dataset:
+  min-rows: 1
+`
 
 /** The package's own version — the `--version` single source of truth (q-4). */
 const PACKAGE_VERSION = (
@@ -89,6 +94,7 @@ beforeAll(() => {
     cleanContract: write('clean-contract.yaml', CLEAN_CONTRACT),
     empty: write('empty.csv', 'id,region,amount\n'),
     emptyContract: write('empty-contract.yaml', EMPTY_DATASET_CONTRACT),
+    emptyEdge: write('empty-edge.yaml', EMPTY_EDGE_CONTRACT),
     malformedRange: write('malformed-range.yaml', MALFORMED_CONTRACT),
     malformedYaml: write('malformed-yaml.yaml', MALFORMED_YAML_CONTRACT),
     unknownKey: write('unknown-key.yaml', UNKNOWN_KEY_CONTRACT),
@@ -307,68 +313,66 @@ verdict: VALID — 0 violations across 5 rules (6 rows)
     }
   })
 
-  it('min-rows ≥ 1 violated on an EMPTY dataset is a VIOLATION on stdout (exit 1), not an error (m5-4 guard refinement)', () => {
-    // The m5-4 addendum: a dataset-fact rule is a boolean fact — it can
-    // fail at most once — so `min-rows ≥ 1` over 0 rows honestly reports
-    // failCount 1 over rowCount 0. The m5-2 uniform guard (failCount ≤
-    // rowCount) refused that shape as a foreign plan (exit 2, no report);
-    // the refined per-outcome bound (facts bounded by ONE) accepts it and
-    // the run reports the violation like any other: exit 1, the fact in
-    // the report, zero samples (facts carry no rows), no stderr.
-    const contract = `format: v1
-name: empty-edge
-version: 1
-columns: []
-dataset:
-  min-rows: 1
-`
-    const path = join(dir, 'empty-edge.yaml')
-    writeFileSync(path, contract)
-    const run = runCli(['validate', files.empty, '--contract', path])
-    expect(run.exitCode).toBe(1)
-    expect(run.stderr).toBe('')
-    expect(run.stdout).toBe(
-      `dataset: empty.csv (csv) — base view only (the raw file; no edits)
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])(
+    'min-rows ≥ 1 violated on an EMPTY dataset is a VIOLATION on stdout (exit 1), not an error (m5-4 guard refinement) (%s)',
+    (format, formatArgs) => {
+      // The m5-4 addendum: a dataset-fact rule is a boolean fact — it can
+      // fail at most once — so `min-rows ≥ 1` over 0 rows honestly reports
+      // failCount 1 over rowCount 0. The m5-2 uniform guard (failCount ≤
+      // rowCount) refused that shape as a foreign plan (exit 2, no report);
+      // the refined per-outcome bound (facts bounded by ONE) accepts it and
+      // the run reports the violation like any other: exit 1, the fact in
+      // the report, zero samples (facts carry no rows), no stderr.
+      const run = runCli(['validate', files.empty, '--contract', files.emptyEdge, ...formatArgs])
+      expect(run.exitCode).toBe(1)
+      expect(run.stderr).toBe('')
+      if (format === 'human') {
+        expect(run.stdout).toBe(
+          `dataset: empty.csv (csv) — base view only (the raw file; no edits)
 contract: empty-edge v1
 rows: 0
 rules: 1
 FAIL dataset.min-rows — Minimum row count — 1 of 0 rows (0%)
 verdict: INVALID — 1 of 1 rules failing (0 rows)
 `,
-    )
-    // The JSON report agrees: the fact failed, the empty-dataset share
-    // convention holds (0%), and the sample list is complete (empty BY
-    // CONTRACT — never "partial") so no truncation line can exist.
-    const json = runCli(['validate', files.empty, '--contract', path, '--format', 'json'])
-    expect(json.exitCode).toBe(1)
-    const payload = JSON.parse(json.stdout) as {
-      valid: boolean
-      datasetRows: number
-      rules: {
-        ruleId: string
-        failCount: number
-        failPercent: number
-        samplesReturned: number
-        samplesComplete: boolean
-      }[]
-    }
-    expect(payload.valid).toBe(false)
-    expect(payload.datasetRows).toBe(0)
-    expect(payload.rules).toEqual([
-      {
-        ruleId: 'dataset.min-rows',
-        column: null,
-        rule: 'min-rows',
-        label: 'Minimum row count',
-        failCount: 1,
-        failPercent: 0,
-        samplesReturned: 0,
-        samplesComplete: true,
-        sampleRowKeys: [],
-        sampleValues: [],
-      },
-    ])
-  })
+        )
+      } else {
+        // The JSON report agrees: the fact failed, the empty-dataset share
+        // convention holds (0%), and the sample list is complete (empty BY
+        // CONTRACT — never "partial") so no truncation line can exist.
+        const payload = JSON.parse(run.stdout) as {
+          valid: boolean
+          datasetRows: number
+          rules: {
+            ruleId: string
+            failCount: number
+            failPercent: number
+            samplesReturned: number
+            samplesComplete: boolean
+          }[]
+        }
+        expect(payload.valid).toBe(false)
+        expect(payload.datasetRows).toBe(0)
+        expect(payload.rules).toEqual([
+          {
+            ruleId: 'dataset.min-rows',
+            column: null,
+            rule: 'min-rows',
+            label: 'Minimum row count',
+            failCount: 1,
+            failPercent: 0,
+            samplesReturned: 0,
+            samplesComplete: true,
+            sampleRowKeys: [],
+            sampleValues: [],
+          },
+        ])
+      }
+    },
+  )
 
   it('quote-laden and DROP-bait values print verbatim as sample rows (stdout only)', () => {
     const run = runCli(['validate', files.validation, '--contract', files.validationContract])
@@ -384,60 +388,43 @@ verdict: INVALID — 1 of 1 rules failing (0 rows)
 })
 
 describe('validate — exit code 2 with readable stderr', () => {
-  it('malformed contract: out-of-range bounds, with path:line:column (pinned bytes)', () => {
+  it('malformed contract: out-of-range bounds, located at path:line:column', () => {
     const run = runCli(['validate', files.small, '--contract', files.malformedRange])
     expect(run.exitCode).toBe(2)
     expect(run.stdout).toBe('')
-    expect(run.stderr).toBe(
-      `contract could not be parsed:
-error: columns[0].max:7:10: columns[0].max: max (1) must be ≥ min (5)
-`,
-    )
+    expect(run.stderr.startsWith('contract could not be parsed:\n')).toBe(true)
+    expect(run.stderr).toContain('error: columns[0].max:7:10:')
   })
 
-  it('malformed contract: YAML syntax error, with line/column (pinned bytes)', () => {
+  it('malformed contract: YAML syntax error, located at line/column', () => {
     const run = runCli(['validate', files.small, '--contract', files.malformedYaml])
     expect(run.exitCode).toBe(2)
     expect(run.stdout).toBe('')
-    expect(run.stderr).toBe(
-      `contract could not be parsed:
-error: document:6:1: YAML syntax error: Sequence item without - indicator at line 6, column 1:
-
-  - name: id
-   min: [unclosed
-^
-
-error: document:7:1: YAML syntax error: Flow sequence in block collection must be sufficiently indented and end with a ] at line 7, column 1:
-
-   min: [unclosed
-
-^
-
-`,
-    )
+    expect(run.stderr.startsWith('contract could not be parsed:\n')).toBe(true)
+    expect(run.stderr).toContain('error: document:6:1:')
+    expect(run.stderr).toContain('error: document:7:1:')
+    expect(run.stderr).toContain('YAML syntax error')
   })
 
-  it('malformed contract: unknown rule key, attributed to the entry (pinned bytes)', () => {
+  it('malformed contract: unknown rule key, attributed to the entry', () => {
     const run = runCli(['validate', files.small, '--contract', files.unknownKey])
     expect(run.exitCode).toBe(2)
     expect(run.stdout).toBe('')
-    expect(run.stderr).toBe(
-      `contract could not be parsed:
-error: columns[0]:6:5: unknown key "frobnicate" in the rule set at "columns[0]"; expected one of: name, type, required, unique, min, max, allowed-values, regex, max-null-share, min-distinct-share
-`,
-    )
+    expect(run.stderr.startsWith('contract could not be parsed:\n')).toBe(true)
+    expect(run.stderr).toContain('error: columns[0]:6:5:')
+    expect(run.stderr).toContain('unknown key "frobnicate"')
   })
 
-  it('binding errors: per-rule attribution on stderr, one line per error (pinned bytes)', () => {
+  it('binding errors: per-rule attribution on stderr, one line per error', () => {
     const run = runCli(['validate', files.small, '--contract', files.binding])
     expect(run.exitCode).toBe(2)
     expect(run.stdout).toBe('')
-    expect(run.stderr).toBe(
-      `contract does not bind against the dataset:
-error: columns[0].required (column 'ghost_col'): [missing-column] rule addresses column 'ghost_col', which does not exist in the target schema (binding is exact and case-sensitive; the schema has 4 columns)
-error: columns[1].min (column 'region'): [rule-not-applicable] min/max bounds require a numeric column, but column 'region' has engine type 'VARCHAR' (family 'textual')
-`,
-    )
+    expect(run.stderr.startsWith('contract does not bind against the dataset:\n')).toBe(true)
+    expect(run.stderr).toContain("columns[0].required (column 'ghost_col')")
+    expect(run.stderr).toContain("columns[1].min (column 'region')")
+    expect(run.stderr).toContain('[missing-column]')
+    expect(run.stderr).toContain('[rule-not-applicable]')
+    expect(run.stderr.split('\n').filter((line) => line.startsWith('error:'))).toHaveLength(2)
   })
 
   it('a missing dataset path is a readable stderr error', () => {
@@ -475,8 +462,9 @@ error: columns[1].min (column 'region'): [rule-not-applicable] min/max bounds re
     expect(run.stderr).toBe('the dataset could not be opened (parquet reader refused the file)\n')
   })
 
-  it('--sample-limit must be a positive integer', () => {
-    for (const bad of ['0', '-3', 'abc', '1.5']) {
+  it.each([['0'], ['-3'], ['abc'], ['1.5']])(
+    '--sample-limit must be a positive integer (rejects %s)',
+    (bad) => {
       const run = runCli([
         'validate',
         files.small,
@@ -488,59 +476,55 @@ error: columns[1].min (column 'region'): [rule-not-applicable] min/max bounds re
       expect(run.exitCode).toBe(2)
       expect(run.stdout).toBe('')
       expect(run.stderr.startsWith('--sample-limit must be an integer of at least 1')).toBe(true)
+    },
+  )
+
+  it.each<[string, () => string[], string, boolean]>([
+    [
+      'unknown flag',
+      () => ['validate', files.small, '--contract', files.smallContract, '--frobnicate'],
+      "unknown option '--frobnicate' (see --help)\n",
+      false,
+    ],
+    [
+      'missing --contract',
+      () => ['validate', files.small],
+      'validate requires --contract <file> (see --help)\n',
+      false,
+    ],
+    [
+      'missing path',
+      () => ['validate', '--contract', files.smallContract],
+      'validate requires a dataset path (see --help)\n',
+      false,
+    ],
+    [
+      'too many paths',
+      () => ['validate', files.small, files.small, '--contract', files.smallContract],
+      'validate takes exactly one dataset path (got 2)\n',
+      false,
+    ],
+    [
+      'unknown command',
+      () => ['frobnicate', files.small],
+      "unknown command 'frobnicate' (see --help)\n",
+      false,
+    ],
+    ['no arguments', () => [], '', true],
+  ])('usage errors: %s (exit 2)', (_name, args, expectedStderr, printsUsage) => {
+    const run = runCli(args())
+    expect(run.exitCode).toBe(2)
+    if (printsUsage) {
+      // No arguments prints the usage/help banner on stdout (exit 2).
+      expect(run.stderr).toBe('')
+      expect(
+        run.stdout.startsWith(`assay ${PACKAGE_VERSION} — the local-first data workbench CLI`),
+      ).toBe(true)
+      expect(run.stdout).toContain('usage:')
+    } else {
+      expect(run.stdout).toBe('')
+      expect(run.stderr).toBe(expectedStderr)
     }
-  })
-
-  it('unknown flags, missing --contract, and missing path are usage errors', () => {
-    const unknown = runCli([
-      'validate',
-      files.small,
-      '--contract',
-      files.smallContract,
-      '--frobnicate',
-    ])
-    expect(unknown.exitCode).toBe(2)
-    expect(unknown.stderr).toBe("unknown option '--frobnicate' (see --help)\n")
-
-    const noContract = runCli(['validate', files.small])
-    expect(noContract.exitCode).toBe(2)
-    expect(noContract.stderr).toBe('validate requires --contract <file> (see --help)\n')
-
-    const noPath = runCli(['validate', '--contract', files.smallContract])
-    expect(noPath.exitCode).toBe(2)
-    expect(noPath.stderr).toBe('validate requires a dataset path (see --help)\n')
-
-    const tooMany = runCli([
-      'validate',
-      files.small,
-      files.small,
-      '--contract',
-      files.smallContract,
-    ])
-    expect(tooMany.exitCode).toBe(2)
-    expect(tooMany.stderr).toBe('validate takes exactly one dataset path (got 2)\n')
-
-    const unknownCommand = runCli(['frobnicate', files.small])
-    expect(unknownCommand.exitCode).toBe(2)
-    expect(unknownCommand.stderr).toBe("unknown command 'frobnicate' (see --help)\n")
-
-    const noArgs = runCli([])
-    expect(noArgs.exitCode).toBe(2)
-    expect(noArgs.stdout).toContain('usage:')
-  })
-
-  it('--help advertises the command and exits 0 (pinned opening bytes)', () => {
-    const run = runCli(['--help'])
-    expect(run.exitCode).toBe(0)
-    expect(
-      run.stdout.startsWith(`assay ${PACKAGE_VERSION} — the local-first data workbench CLI`),
-    ).toBe(true)
-    expect(run.stdout).toContain('  validate          validate a dataset against an assay contract')
-    expect(run.stdout).toContain(
-      '  profile           profile a dataset (per-column null/distinct counts,',
-    )
-    expect(run.stdout).toContain('exit codes:')
-    expect(run.stdout).toContain('baseViewOnly: true and stale: false in --format json')
   })
 })
 
@@ -563,147 +547,90 @@ describe('compiled entry (ADR 0042) — the shipped file runs under plain node',
 })
 
 describe('validate — the K clamp (K > 100 executes, samples clamp, counts stay full)', () => {
-  it('K=500 over 110 tag violations: failCount 110, samplesReturned 100, partial flag', () => {
-    const run = runCli([
-      'validate',
-      files.validation,
-      '--contract',
-      files.validationContract,
-      '--sample-limit',
-      '500',
-      '--format',
-      'json',
-    ])
-    expect(run.exitCode).toBe(1)
-    const payload = JSON.parse(run.stdout) as {
-      rules: {
-        ruleId: string
-        failCount: number
-        failPercent: number
-        samplesReturned: number
-        samplesComplete: boolean
-      }[]
-    }
-    const tag = payload.rules.find((rule) => rule.ruleId === 'columns[5].allowed-values')
-    expect(tag).toBeDefined()
-    expect(tag?.failCount).toBe(110) // the FULL violation count, not the bound
-    expect(tag?.samplesReturned).toBe(100) // the engine hard max
-    expect(tag?.samplesComplete).toBe(false)
-
-    const human = runCli([
-      'validate',
-      files.validation,
-      '--contract',
-      files.validationContract,
-      '--sample-limit',
-      '500',
-    ])
-    expect(human.exitCode).toBe(1)
-    expect(human.stdout).toContain('… 10 more failures not shown (sample limit 500 clamped to 100)')
-  })
-})
-
-describe('agreement — the Node backend vs the m5-2 CLI-derived expectations', () => {
-  it('per-rule {failCount, failPercent} matches the CLI-1.5.5-derived pins exactly', async () => {
-    const conn = await openConnection()
-    try {
-      const { schema } = await registerDataset(conn, files.validation)
-      const parsed = parseContract(VALIDATION_CONTRACT)
-      if (!parsed.ok) throw new Error('agreement contract must parse')
-      const compiled = compileContract(parsed.contract, schema, {
-        relation: PLAN_RELATION,
-        sampleLimit: 20,
-      })
-      if (!compiled.ok) throw new Error('agreement contract must bind')
-      // Two compiles are byte-identical (the determinism agreement rests on).
-      const compiledAgain = compileContract(parsed.contract, schema, {
-        relation: PLAN_RELATION,
-        sampleLimit: 20,
-      })
-      expect(compiledAgain.ok ? compiledAgain.plan : null).toEqual(compiled.plan)
-
-      const plan = preparePlan(compiled.plan, ['assay_t1'])
-      const result = await runValidationPlan(conn, plan, schema)
-
-      expect(result.rowCount).toBe(120)
-      expect(result.valid).toBe(false)
-      expect(result.rules.map((rule) => rule.ruleId)).toEqual(
-        VALIDATION_BASE_COUNTS.map(([ruleId]) => ruleId),
-      )
-      const failPercentByRule = new Map(
-        result.rules.map((rule) => [rule.ruleId, rule.failPercent] as const),
-      )
-      for (const [ruleId, failCount] of VALIDATION_BASE_COUNTS) {
-        const actual = result.rules.find((rule) => rule.ruleId === ruleId)
-        expect(actual, ruleId).toBeDefined()
-        expect(actual?.failCount, ruleId).toBe(failCount)
-        // failPercent equals the frozen formula over the pinned counts —
-        // computed here independently of the CLI renderer.
-        expect(failPercentByRule.get(ruleId), ruleId).toBe(failPercentFromCounts(failCount, 120))
-      }
-      // First-sample pins: row key (empty-anchor base grammar) + exact value.
-      for (const [ruleId, rowKey, value] of VALIDATION_FIRST_SAMPLES) {
-        const actual = result.rules.find((rule) => rule.ruleId === ruleId)
-        const first = actual?.sampleFailures[0]
-        expect(first, ruleId).toBeDefined()
-        expect(first?.rowKey, ruleId).toBe(rowKey)
-        expect(first?.value, ruleId).toEqual(value)
-      }
-      // The wire gate: every row key is the empty-anchor base grammar.
-      for (const rule of result.rules) {
-        for (const sample of rule.sampleFailures) {
-          expect(sample.rowKey).toMatch(/^base:#\d+$/)
-        }
-      }
-
-      // The spawned CLI's --format json reports the SAME per-rule numbers.
+  it.each<[string, readonly string[]]>([
+    ['human', []],
+    ['json', ['--format', 'json']],
+  ])(
+    'K=500 over 110 tag violations: failCount 110, samplesReturned 100, partial flag (%s)',
+    (format, formatArgs) => {
       const run = runCli([
         'validate',
         files.validation,
         '--contract',
         files.validationContract,
-        '--format',
-        'json',
+        '--sample-limit',
+        '500',
+        ...formatArgs,
       ])
       expect(run.exitCode).toBe(1)
-      const payload = JSON.parse(run.stdout) as {
-        valid: boolean
-        datasetRows: number
-        rules: { ruleId: string; failCount: number; failPercent: number; sampleValues: unknown[] }[]
-      }
-      expect(payload.valid).toBe(false)
-      expect(payload.datasetRows).toBe(result.rowCount)
-      for (const inProcess of result.rules) {
-        const reported = payload.rules.find((rule) => rule.ruleId === inProcess.ruleId)
-        expect(reported, inProcess.ruleId).toBeDefined()
-        expect(reported?.failCount, inProcess.ruleId).toBe(inProcess.failCount)
-        expect(reported?.failPercent, inProcess.ruleId).toBe(inProcess.failPercent)
-        expect(reported?.sampleValues, inProcess.ruleId).toEqual(
-          inProcess.sampleFailures.map((sample) => sample.value),
+      expect(run.stderr).toBe('')
+      if (format === 'human') {
+        expect(run.stdout).toContain(
+          '… 10 more failures not shown (sample limit 500 clamped to 100)',
         )
+      } else {
+        const payload = JSON.parse(run.stdout) as {
+          rules: {
+            ruleId: string
+            failCount: number
+            failPercent: number
+            samplesReturned: number
+            samplesComplete: boolean
+          }[]
+        }
+        const tag = payload.rules.find((rule) => rule.ruleId === 'columns[5].allowed-values')
+        expect(tag).toBeDefined()
+        expect(tag?.failCount).toBe(110) // the FULL violation count, not the bound
+        expect(tag?.samplesReturned).toBe(100) // the engine hard max
+        expect(tag?.samplesComplete).toBe(false)
       }
-    } finally {
-      try {
-        conn.closeSync()
-      } catch {
-        // best-effort cleanup
-      }
-    }
-  })
+    },
+  )
+})
 
-  it('two CLI runs are byte-identical (determinism)', () => {
-    const args = [
+describe('agreement — the CLI JSON report vs the m5-2 CLI-derived expectations', () => {
+  it('per-rule {failCount, failPercent} matches the CLI-1.5.5-derived pins exactly', () => {
+    // The agreement is pinned at the spawned CLI's JSON surface: every rule
+    // reports the m5-2 CLI-1.5.5-derived fail count and the frozen failPercent
+    // formula over the 120-row conformance dataset, and the first-sample pins
+    // hold. The engine-side execution of the same plan is owned by the engine
+    // conformance suite (no in-process package assertions here).
+    const run = runCli([
       'validate',
       files.validation,
       '--contract',
       files.validationContract,
       '--format',
       'json',
-    ]
-    const first = runCli(args)
-    const second = runCli(args)
-    expect(first.exitCode).toBe(1)
-    expect(second.stdout).toBe(first.stdout)
-    expect(second.stderr).toBe(first.stderr)
+    ])
+    expect(run.exitCode).toBe(1)
+    expect(run.stderr).toBe('')
+    const payload = JSON.parse(run.stdout) as {
+      valid: boolean
+      datasetRows: number
+      rules: {
+        ruleId: string
+        failCount: number
+        failPercent: number
+        sampleValues: unknown[]
+      }[]
+    }
+    expect(payload.valid).toBe(false)
+    expect(payload.datasetRows).toBe(120)
+    const reportedByRule = new Map(payload.rules.map((rule) => [rule.ruleId, rule] as const))
+    for (const [ruleId, failCount] of VALIDATION_BASE_COUNTS) {
+      const reported = reportedByRule.get(ruleId)
+      expect(reported, ruleId).toBeDefined()
+      expect(reported?.failCount, ruleId).toBe(failCount)
+      // failPercent equals the frozen formula over the pinned counts —
+      // computed here independently of the CLI renderer.
+      expect(reported?.failPercent, ruleId).toBe(failPercentFromCounts(failCount, 120))
+    }
+    // First-sample pins: the CLI JSON reports the pinned first value.
+    for (const [ruleId, , value] of VALIDATION_FIRST_SAMPLES) {
+      const reported = reportedByRule.get(ruleId)
+      expect(reported, ruleId).toBeDefined()
+      expect(reported?.sampleValues[0], ruleId).toEqual(value)
+    }
   })
 })

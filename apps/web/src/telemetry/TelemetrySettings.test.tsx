@@ -26,19 +26,28 @@ function fakeRuntime(overrides: Partial<WebTelemetryRuntime> = {}): WebTelemetry
 afterEach(cleanup)
 
 describe('TelemetrySettings — the persistent web toggle (design §6.2/OQ6)', () => {
-  it('opens the dialog and flips the preference off', () => {
-    const runtime = fakeRuntime()
-    render(
-      <TelemetryProvider runtime={runtime}>
-        <TelemetrySettings />
-      </TelemetryProvider>,
-    )
-    fireEvent.click(screen.getByTestId('settings-toggle'))
-    const toggle = screen.getByTestId('telemetry-toggle') as HTMLInputElement
-    expect(toggle.checked).toBe(true)
-    fireEvent.click(toggle)
-    expect(runtime.setPreference).toHaveBeenCalledWith('off')
-  })
+  it.each([
+    { initial: 'on', expected: 'off', checkedAfter: false },
+    { initial: 'off', expected: 'on', checkedAfter: true },
+  ] as const)(
+    // The re-enable row catches a setPreference constant-'off' mutant: turning
+    // telemetry back on from 'off' must call setPreference('on').
+    'opens the dialog and flips the preference to $expected when initially $initial',
+    ({ initial, expected, checkedAfter }) => {
+      const runtime = fakeRuntime({ getPreference: () => initial })
+      render(
+        <TelemetryProvider runtime={runtime}>
+          <TelemetrySettings />
+        </TelemetryProvider>,
+      )
+      fireEvent.click(screen.getByTestId('settings-toggle'))
+      const toggle = screen.getByTestId('telemetry-toggle') as HTMLInputElement
+      expect(toggle.checked).toBe(initial === 'on')
+      fireEvent.click(toggle)
+      expect(toggle.checked).toBe(checkedAfter)
+      expect(runtime.setPreference).toHaveBeenCalledWith(expected)
+    },
+  )
 
   it('reflects an already-off preference on open', () => {
     const runtime = fakeRuntime({ getPreference: () => 'off' })

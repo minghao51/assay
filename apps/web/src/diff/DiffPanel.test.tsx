@@ -96,42 +96,9 @@ describe('DiffPanel key-candidate list', () => {
 })
 
 /**
- * rd-5 D1: the three approved A/B orientation strings are pinned by exact
- * strings, not substrings, so the copy cannot drift silently. Side A's counts
- * stay in the context bar only — the staged line keeps side B's counts alone.
- */
-describe('DiffPanel A/B orientation copy (rd-5 D1)', () => {
-  it('names side A in the intro first sentence and leaves the rest unchanged', () => {
-    renderPanel({ kind: 'none' })
-
-    expect(screen.getByTestId('diff-intro').textContent).toBe(
-      'Stage a second dataset version to compare against the open dataset (A). The comparison file is read locally, is not added to the grid, and nothing is uploaded. Original schema; current rows. Schema drift, column deltas, then the keyed row diff.',
-    )
-  })
-
-  it('names side A in the zero state as one sentence with no counts', () => {
-    renderPanel({ kind: 'none' })
-
-    expect(screen.getByTestId('diff-comparison-none').textContent).toBe(
-      'No comparison staged. Open a second dataset version to compare against the open dataset (A).',
-    )
-  })
-
-  it('names side B on the staged line and keeps only side B counts', () => {
-    renderPanel(staged([]))
-
-    expect(screen.getByTestId('diff-comparison-info').textContent).toBe(
-      'Comparison file (B) staged — 3 rows × 0 columns',
-    )
-    expect(screen.getByTestId('diff-comparison-rows').textContent).toBe('3 rows')
-    expect(screen.getByTestId('diff-comparison-columns').textContent).toBe('0')
-  })
-})
-
-/**
  * ADR 0056 — the built-in demo scenario follow-up. The button renders only in
  * the no-comparison zero state and only when App passed the handler (matching
- * scenario active). Staging the demo B side is not running the diff.
+ * scenario context is active). Staging the demo B side is not running the diff.
  */
 describe('demo scenario follow-up — comparison zero state', () => {
   it('renders the explicit demo button and helper only when a handler is supplied', () => {

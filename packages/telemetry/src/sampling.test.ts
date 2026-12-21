@@ -39,6 +39,19 @@ function hmacForBucket(bucket: number): HmacSha256 {
   return async () => digestForValue(bucket)
 }
 
+/** First-of-session and error/cancelled/aborted outcomes bypass sampling; success does not. */
+const BYPASS_CASES: readonly {
+  readonly name: string
+  readonly overrides: Partial<SamplingContext>
+  readonly expected: boolean
+}[] = [
+  { name: 'first-of-session', overrides: { firstOfSession: true }, expected: true },
+  { name: 'error outcome', overrides: { outcome: 'error' }, expected: true },
+  { name: 'cancelled outcome', overrides: { outcome: 'cancelled' }, expected: true },
+  { name: 'aborted outcome', overrides: { outcome: 'aborted' }, expected: true },
+  { name: 'success outcome', overrides: { outcome: 'success' }, expected: false },
+]
+
 describe('sampling — compiled-in rates and overrides (design §5.3)', () => {
   it('pins the §5 per-mille defaults', () => {
     expect(DEFAULT_RATES_PER_MILLE).toEqual({
@@ -90,22 +103,21 @@ describe('sampling — §5.1 predicate', () => {
     expect(hmac).not.toHaveBeenCalled()
   })
 
-  it('bypasses on first-of-session without touching tokens or HMAC', async () => {
-    const hmac = vi.fn(hmacForBucket(999))
-    const installToken = vi.fn(() => INSTALL)
-    const sampler = createSampler({ hmac, rates: { query_run: 0 } })
-    await expect(sampler(context({ firstOfSession: true, installToken }))).resolves.toBe(true)
-    expect(hmac).not.toHaveBeenCalled()
-    expect(installToken).not.toHaveBeenCalled()
-  })
-
-  it('bypasses on error/cancelled/aborted outcomes, but not success', async () => {
-    const sampler = createSampler({ hmac: hmacForBucket(999), rates: { query_run: 0 } })
-    await expect(sampler(context({ outcome: 'error' }))).resolves.toBe(true)
-    await expect(sampler(context({ outcome: 'cancelled' }))).resolves.toBe(true)
-    await expect(sampler(context({ outcome: 'aborted' }))).resolves.toBe(true)
-    await expect(sampler(context({ outcome: 'success' }))).resolves.toBe(false)
-  })
+  it.each(BYPASS_CASES)(
+    'sampling bypass and token/HMAC laziness: $name',
+    async ({ overrides, expected }) => {
+      const hmac = vi.fn(hmacForBucket(999))
+      const installToken = vi.fn(() => INSTALL)
+      const sessionToken = vi.fn(() => SESSION)
+      const sampler = createSampler({ hmac, rates: { query_run: 0 } })
+      await expect(sampler(context({ ...overrides, installToken, sessionToken }))).resolves.toBe(
+        expected,
+      )
+      expect(hmac).not.toHaveBeenCalled()
+      expect(installToken).not.toHaveBeenCalled()
+      expect(sessionToken).not.toHaveBeenCalled()
+    },
+  )
 
   it('boundary semantics are bucket < rate', async () => {
     const at = (bucket: number, rate: number) =>

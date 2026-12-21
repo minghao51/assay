@@ -2,18 +2,16 @@
 
 import { describe, expect, it } from 'vitest'
 import {
-  ENVELOPE_SCHEMA,
   EVENTS,
-  EVENT_SCHEMAS,
   bucketDuration,
   createTelemetryCore,
   generateInstallToken,
   generateSessionToken,
-  isTelemetryEnabled,
   validateEndpoint,
   validateEvent,
+  type EventName,
 } from './index.js'
-import { CANARY_CORPUS, containsCanary, digestForValue, validEventFor } from './test-support.js'
+import { validEventFor } from './test-support.js'
 
 interface ImportMetaWithGlob {
   glob: (
@@ -52,46 +50,71 @@ function nonTestSources(): readonly [string, string][] {
   return Object.entries(SOURCES).filter(([path]) => !path.endsWith('.test.ts'))
 }
 
+interface UnknownFieldCase {
+  readonly name: string
+  readonly event: EventName
+  readonly overrides: Readonly<Record<string, unknown>>
+  readonly expected: 'unknown-field' | 'ok'
+}
+
+const UNKNOWN_FIELD_CASES: readonly UnknownFieldCase[] = [
+  {
+    name: 'D1 raw SQL/driver error text',
+    event: 'dataset_open_failed',
+    overrides: { driver_error: 'SELECT 1 -- secret' },
+    expected: 'unknown-field',
+  },
+  {
+    name: 'D5 contract rule text/allowed values',
+    event: 'validation_run',
+    overrides: { rule_text: 'not null allowed values' },
+    expected: 'unknown-field',
+  },
+  {
+    name: 'D5 valid checks_run still accepted',
+    event: 'validation_run',
+    overrides: { checks_run: 7 },
+    expected: 'ok',
+  },
+  {
+    name: 'D7 path-derived field',
+    event: 'dataset_opened',
+    overrides: { path_kind: 'nested' },
+    expected: 'unknown-field',
+  },
+  {
+    name: 'D12 raw argv blob',
+    event: 'app_boot',
+    overrides: { argv: ['assay', '--key', 'patient_id'] },
+    expected: 'unknown-field',
+  },
+]
+
+interface KeyFieldCase {
+  readonly name: string
+  readonly overrides: Readonly<Record<string, unknown>>
+  readonly expected: 'unknown-field' | 'ok'
+}
+
+const KEY_FIELD_CASES: readonly KeyFieldCase[] = [
+  {
+    name: 'R4 key column names',
+    overrides: { key_columns: ['patient_id'] },
+    expected: 'unknown-field',
+  },
+  {
+    name: 'D4 --key column names',
+    overrides: { key: 'patient_id' },
+    expected: 'unknown-field',
+  },
+  {
+    name: 'R4 key_mode remains representable',
+    overrides: { key_mode: 'inferred' },
+    expected: 'ok',
+  },
+]
+
 describe('§7 red lines — t-1-applicable', () => {
-  it('R1: no canary (SQL, paths, columns, cells, argv) survives validation', () => {
-    for (const event of EVENTS) {
-      for (const field of Object.keys(EVENT_SCHEMAS[event].fields)) {
-        for (const canary of CANARY_CORPUS) {
-          const result = validateEvent(validEventFor(event, { [field]: canary }))
-          expect(result.ok).toBe(false)
-          expect(containsCanary(result)).toBe(false)
-        }
-      }
-    }
-  })
-
-  it('R2: every field is enum/boolean/bounded-int/token; none is a free-form string', () => {
-    const specs = [
-      ...Object.values(ENVELOPE_SCHEMA),
-      ...EVENTS.flatMap((event) => Object.values(EVENT_SCHEMAS[event].fields)),
-    ]
-    for (const spec of specs) {
-      expect(['enum', 'boolean', 'bounded-int', 'token']).toContain(spec.kind)
-    }
-  })
-
-  it('R3: failure events carry only a closed reason_code/outcome enum', () => {
-    const result = validateEvent(
-      validEventFor('dataset_open_failed', {
-        reason_code: 'unknown',
-        stack: 'Error: at /home/user/secret.parquet',
-      }),
-    )
-    expect(result).toEqual({ ok: false, error: 'unknown-field' })
-  })
-
-  it('R4: only key_mode is representable — key column names are rejected', () => {
-    const result = validateEvent(validEventFor('diff_run', { key_columns: ['patient_id'] }))
-    expect(result).toEqual({ ok: false, error: 'unknown-field' })
-    const keyMode = validateEvent(validEventFor('diff_run', { key_mode: 'inferred' }))
-    expect(keyMode.ok).toBe(true)
-  })
-
   it('R5: no raw user-agent/URL/hostname field is representable', () => {
     for (const field of ['user_agent', 'url', 'referrer', 'hostname', 'username', 'email']) {
       expect(validateEvent(validEventFor('app_boot', { [field]: 'raw-value' }))).toEqual({
@@ -99,16 +122,6 @@ describe('§7 red lines — t-1-applicable', () => {
         error: 'unknown-field',
       })
     }
-  })
-
-  it('R6: no endpoint configured ⇒ disabled, and no network surface exists', () => {
-    const core = createTelemetryCore({
-      endpoint: undefined,
-      installToken: generateInstallToken(),
-      sessionToken: generateSessionToken(),
-    })
-    expect(core.enabled).toBe(false)
-    expect(isTelemetryEnabled(undefined)).toBe(false)
   })
 
   it('R6/R12/R13: every source module imports only relative modules (no SDK/fs/network)', () => {
@@ -167,33 +180,37 @@ describe('§7 red lines — t-1-applicable', () => {
     }
   })
 
-  it('R7: a disabled core constructs or samples zero events', async () => {
+  it('R7: a disabled core constructs or samples zero events (absorbs R6)', async () => {
     let constructions = 0
     const core = createTelemetryCore({
       endpoint: undefined,
       installToken: generateInstallToken(),
       sessionToken: generateSessionToken(),
     })
+    expect(core.enabled).toBe(false)
     for (const event of EVENTS) {
       const emitted = await core.shouldEmit(event, { localSeq: constructions })
       if (emitted) constructions += 1
     }
     expect(constructions).toBe(0)
   })
-
-  it('R10: the descriptor pins the full schema (any added field would change the snapshot)', () => {
-    expect(Object.keys(EVENT_SCHEMAS).sort()).toEqual([...EVENTS].sort())
-    expect(Object.keys(EVENT_SCHEMAS).length).toBe(9)
-  })
 })
 
 describe('Appendix A leak drills — the t-1-applicable subset', () => {
-  it('D1: raw SQL/driver error text cannot be attached to a failure event', () => {
-    const result = validateEvent(
-      validEventFor('dataset_open_failed', { driver_error: 'SELECT 1 -- secret' }),
-    )
-    expect(result).toEqual({ ok: false, error: 'unknown-field' })
+  it.each(KEY_FIELD_CASES)('key identity privacy: $name', ({ overrides, expected }) => {
+    const result = validateEvent(validEventFor('diff_run', overrides))
+    if (expected === 'ok') expect(result.ok).toBe(true)
+    else expect(result).toEqual({ ok: false, error: expected })
   })
+
+  it.each(UNKNOWN_FIELD_CASES)(
+    'rejects non-representable field values: $name',
+    ({ event, overrides, expected }) => {
+      const result = validateEvent(validEventFor(event, overrides))
+      if (expected === 'ok') expect(result.ok).toBe(true)
+      else expect(result).toEqual({ ok: false, error: expected })
+    },
+  )
 
   it('D2: no filename/path field exists; unknown format is an enum, not the extension', () => {
     expect(validateEvent(validEventFor('dataset_opened', { filename: 'a.parquet' }))).toEqual({
@@ -213,98 +230,5 @@ describe('Appendix A leak drills — the t-1-applicable subset', () => {
       error: 'unknown-field',
     })
     expect(validateEvent(validEventFor('app_boot', { app_version_patch: '3' })).ok).toBe(false)
-  })
-
-  it('D4: --key column names are never read; only key_mode is representable', () => {
-    expect(validateEvent(validEventFor('diff_run', { key: 'patient_id' }))).toEqual({
-      ok: false,
-      error: 'unknown-field',
-    })
-  })
-
-  it('D5: contract rule text/allowed values have no field', () => {
-    expect(
-      validateEvent(validEventFor('validation_run', { rule_text: 'not null allowed values' })),
-    ).toEqual({ ok: false, error: 'unknown-field' })
-    const result = validateEvent(validEventFor('validation_run', { checks_run: 7 }))
-    expect(result.ok).toBe(true)
-  })
-
-  it('D6: counts are clamped small integers and durations are coarse buckets', () => {
-    const result = validateEvent(validEventFor('validation_run', { checks_run: 10 ** 12 }))
-    expect(result.ok).toBe(true)
-    if (result.ok && result.value.event === 'validation_run') {
-      expect(result.value.checks_run).toBe(10_000)
-    }
-    expect(validateEvent(validEventFor('validation_run', { duration_bucket: '123456ms' }))).toEqual(
-      {
-        ok: false,
-        error: 'invalid-enum',
-      },
-    )
-  })
-
-  it('D7: no path-derived field exists', () => {
-    expect(validateEvent(validEventFor('dataset_opened', { path_kind: 'nested' }))).toEqual({
-      ok: false,
-      error: 'unknown-field',
-    })
-  })
-
-  it('D9: tokens are CSPRNG, fixed-grammar, and never derived from inputs', () => {
-    const token = generateInstallToken()
-    expect(token).toMatch(/^[0-9a-f]{32}$/)
-    expect(generateInstallToken()).not.toBe(token)
-    expect(validateEvent(validEventFor('app_boot', { install_token: 'user-controlled' }))).toEqual({
-      ok: false,
-      error: 'invalid-token',
-    })
-  })
-
-  it('D12: a raw argv blob is rejected as an unknown field', () => {
-    expect(
-      validateEvent(validEventFor('app_boot', { argv: ['assay', '--key', 'patient_id'] })),
-    ).toEqual({ ok: false, error: 'unknown-field' })
-  })
-})
-
-describe('seeded property suite — hostile canary corpus never survives', () => {
-  function mulberry32(seed: number): () => number {
-    let state = seed >>> 0
-    return () => {
-      state = (state + 0x6d2b79f5) | 0
-      let t = Math.imul(state ^ (state >>> 15), 1 | state)
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-    }
-  }
-
-  it('rejects every seeded mutation of a valid event', () => {
-    const random = mulberry32(20260929)
-    for (let iteration = 0; iteration < 300; iteration++) {
-      const event = EVENTS[Math.floor(random() * EVENTS.length)] as (typeof EVENTS)[number]
-      const fields = Object.keys(EVENT_SCHEMAS[event].fields)
-      const field = fields[Math.floor(random() * fields.length)] as string
-      const canary = CANARY_CORPUS[Math.floor(random() * CANARY_CORPUS.length)] as string
-      const result = validateEvent(validEventFor(event, { [field]: canary }))
-      expect(result.ok, `${event}.${field} iteration=${iteration}`).toBe(false)
-      expect(containsCanary(result)).toBe(false)
-    }
-  })
-
-  it('sampling is deterministic for the same seeded context', async () => {
-    const sampler = createTelemetryCore({
-      endpoint: 'https://collector.example',
-      installToken: generateInstallToken(),
-      sessionToken: generateSessionToken(),
-      hmac: async () => digestForValue(123),
-      rates: { query_run: 500 },
-    })
-    const decisions = await Promise.all([
-      sampler.shouldEmit('query_run', { localSeq: 1 }),
-      sampler.shouldEmit('query_run', { localSeq: 1 }),
-      sampler.shouldEmit('query_run', { localSeq: 1 }),
-    ])
-    expect(new Set(decisions).size).toBe(1)
   })
 })

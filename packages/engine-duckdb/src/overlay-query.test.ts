@@ -19,11 +19,12 @@
  * - the CSV formula-injection guard: applied to VARCHAR columns only, on
  *   both the base branch AND the insert branches (a bait value inserted into
  *   a row must be sanitized exactly like an edited base cell);
- * - exports: deterministic per-format COPY options; `arrow` returns null
- *   (streamed path) with the identical SELECT available separately.
+ * - exports: effective order and the csv-only sanitization guard; the
+ *   per-format COPY options, `arrow` null return and extension mapping are
+ *   pinned in `export-query.test.ts` (the header-alias pins likewise).
  */
 import { foldOverlay } from '@assay/domain'
-import type { EditOp, OverlayBase, RowId } from '@assay/domain'
+import type { CellValue, EditOp, OverlayBase, RowId } from '@assay/domain'
 import { execFileSync } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -47,13 +48,9 @@ import {
   OVERLAY_ROW_ID_COLUMN,
   RESERVED_OVERLAY_COLUMN_NAMES,
 } from './overlay-query'
-import {
-  composeOverlayExportSelectSql,
-  composeOverlayExportSql,
-  exportFileExtension,
-} from './export-query'
+import { composeOverlayExportSelectSql, composeOverlayExportSql } from './export-query'
 import { EngineTypeError } from './type-expr'
-import { quotedIdentifier, sqlStringLiteral } from './format-view'
+import { sqlStringLiteral } from './format-view'
 
 /** The pinned DuckDB CLI for the behavioural probes (skipped when absent). */
 const DUCKDB_CLI = process.env['DUCKDB'] ?? '/tmp/duckdb'
@@ -80,6 +77,8 @@ function compositionFor(ops: EditOp[]): {
 } {
   return { viewName: 'assay_t1', base: BASE, state: stateFor(ops) }
 }
+
+type Composition = ReturnType<typeof compositionFor>
 
 describe('overlay composition — empty overlay', () => {
   it('composes the plain base view when there are no ops', () => {
@@ -200,44 +199,54 @@ describe('overlay composition — tombstones, edits, renames, casts', () => {
     )
   })
 
-  it('rejects reserved column names with a clear error', () => {
-    for (const reserved of RESERVED_OVERLAY_COLUMN_NAMES) {
-      const hostile: OverlayBase = { ...BASE, columns: [{ name: reserved, type: 'BIGINT' }] }
-      expect(() =>
-        composeOverlayWindowSql({
-          viewName: 'assay_t1',
-          base: hostile,
-          state: foldOverlay(hostile, []).state,
-          limit: 1,
-          offset: 0,
-        }),
-      ).toThrow(/reserved/)
-    }
-  })
-
-  it('rejects a reserved name on a BASE column even when an overlay renames it away (AR-E4)', () => {
-    // The defect: the assertion ran on `state.columns` only, so a base column
-    // named exactly the ordinal alias (`assay_overlay_ord`) that a rename
-    // moved away escaped the check — the base branch would still project it
-    // and shadow the generated ordinal, corrupting the edit CASE arms.
-    const reservedBase: OverlayBase = {
-      ...BASE,
-      columns: [
-        { name: 'assay_overlay_ord', type: 'BIGINT' },
-        { name: 'label', type: 'VARCHAR' },
+  it.each([
+    {
+      name: 'rejects every reserved effective column name with a clear error',
+      compositions: [...RESERVED_OVERLAY_COLUMN_NAMES].map((reserved): Composition => {
+        const hostile: OverlayBase = { ...BASE, columns: [{ name: reserved, type: 'BIGINT' }] }
+        return { viewName: 'assay_t1', base: hostile, state: foldOverlay(hostile, []).state }
+      }),
+      composers: [
+        (composition: Composition) =>
+          composeOverlayWindowSql({ ...composition, limit: 1, offset: 0 }),
       ],
+    },
+    {
+      // The defect: the assertion ran on `state.columns` only, so a base
+      // column named exactly the ordinal alias (`assay_overlay_ord`) that a
+      // rename moved away escaped the check — the base branch would still
+      // project it and shadow the generated ordinal, corrupting the edit CASE
+      // arms.
+      name: 'rejects a reserved name on a BASE column even when an overlay renames it away (AR-E4)',
+      effectiveColumns: ['ord_v2', 'label'],
+      compositions: (() => {
+        const reservedBase: OverlayBase = {
+          ...BASE,
+          columns: [
+            { name: 'assay_overlay_ord', type: 'BIGINT' },
+            { name: 'label', type: 'VARCHAR' },
+          ],
+        }
+        const ops: EditOp[] = [{ kind: 'column-rename', from: 'assay_overlay_ord', to: 'ord_v2' }]
+        const state = foldOverlay(reservedBase, ops).state
+        return [{ viewName: 'assay_t1', base: reservedBase, state }]
+      })(),
+      composers: [
+        (composition: Composition) => composeOverlaySchemaSql(composition),
+        (composition: Composition) =>
+          composeOverlayWindowSql({ ...composition, limit: 1, offset: 0 }),
+        (composition: Composition) => composeOverlayCountSql(composition),
+        (composition: Composition) => composeOverlayExportSql(composition, 'csv', 'e1'),
+      ],
+    },
+  ])('$name', ({ compositions, composers, effectiveColumns }) => {
+    if (effectiveColumns !== undefined) {
+      // The effective name is not reserved; only the BASE name trips the check.
+      expect(compositions[0]?.state.columns.map((column) => column.name)).toEqual(effectiveColumns)
     }
-    const ops: EditOp[] = [{ kind: 'column-rename', from: 'assay_overlay_ord', to: 'ord_v2' }]
-    const state = foldOverlay(reservedBase, ops).state
-    // The effective name is not reserved; only the BASE name trips the check.
-    expect(state.columns.map((column) => column.name)).toEqual(['ord_v2', 'label'])
-    const composition = { viewName: 'assay_t1', base: reservedBase, state }
-    expect(() => composeOverlaySchemaSql(composition)).toThrow(/reserved/)
-    expect(() => composeOverlayWindowSql({ ...composition, limit: 1, offset: 0 })).toThrow(
-      /reserved/,
-    )
-    expect(() => composeOverlayCountSql(composition)).toThrow(/reserved/)
-    expect(() => composeOverlayExportSql(composition, 'csv', 'e1')).toThrow(/reserved/)
+    for (const composition of compositions) {
+      for (const compose of composers) expect(() => compose(composition)).toThrow(/reserved/)
+    }
   })
 })
 
@@ -298,142 +307,129 @@ describe('overlay composition — insert branches and the sort-key grammar', () 
 })
 
 describe('overlay composition — edits on inserted rows merge into the insert branch (m4-2b)', () => {
-  it('projects the folded cell-set value instead of the insert value or NULL', () => {
-    // The m4-2b defect: the insert carried no `label` and the composer read
-    // `InsertedRowRecord.values` only, so it emitted `CAST(NULL AS VARCHAR)
-    // AS "label"` and silently dropped the edit. The merged value must win.
-    const ops: EditOp[] = [
-      {
-        kind: 'row-insert',
-        rowId: rid('ins:o1#0'),
-        position: { kind: 'start' },
-        values: new Map([['id', { kind: 'number', value: 1 }]]),
-      },
-      {
-        kind: 'cell-set',
-        rowId: rid('ins:o1#0'),
-        column: 'label',
-        value: { kind: 'string', value: 'edited' },
-      },
-    ]
-    const sql = composeSourceSql(compositionFor(ops), {
-      withRowIds: false,
-      sanitizeCsv: false,
-      withKey: true,
-    })
-    expect(sql).toContain('CAST(1 AS BIGINT) AS "id", CAST(\'edited\' AS VARCHAR) AS "label"')
-    expect(sql).not.toContain('CAST(NULL AS VARCHAR) AS "label"')
-  })
-
-  it('lets the edit win over the insert value on the same column', () => {
-    const ops: EditOp[] = [
-      {
-        kind: 'row-insert',
-        rowId: rid('ins:o1#0'),
-        position: { kind: 'start' },
-        values: new Map([
-          ['id', { kind: 'number', value: 1 }],
-          ['label', { kind: 'string', value: 'inserted' }],
-        ]),
-      },
-      {
-        kind: 'cell-set',
-        rowId: rid('ins:o1#0'),
-        column: 'label',
-        value: { kind: 'string', value: 'edited' },
-      },
-    ]
-    const sql = composeSourceSql(compositionFor(ops), {
-      withRowIds: false,
-      sanitizeCsv: false,
-      withKey: true,
-    })
-    expect(sql).toContain('CAST(\'edited\' AS VARCHAR) AS "label"')
-    expect(sql).not.toContain('CAST(\'inserted\' AS VARCHAR) AS "label"')
-  })
-
-  it('falls back to the insert value when the edit is reverted', () => {
-    // `cell-revert` deletes the fold entry (`no state.edits` entry left), so
-    // the insert value stands again at this fold position — exactly what
-    // `overlayEdit` returns for the reverted cell.
-    const ops: EditOp[] = [
-      {
-        kind: 'row-insert',
-        rowId: rid('ins:o1#0'),
-        position: { kind: 'start' },
-        values: new Map([
-          ['id', { kind: 'number', value: 1 }],
-          ['label', { kind: 'string', value: 'inserted' }],
-        ]),
-      },
-      {
-        kind: 'cell-set',
-        rowId: rid('ins:o1#0'),
-        column: 'label',
-        value: { kind: 'string', value: 'edited' },
-      },
-      { kind: 'cell-revert', rowId: rid('ins:o1#0'), column: 'label' },
-    ]
-    const sql = composeSourceSql(compositionFor(ops), {
-      withRowIds: false,
-      sanitizeCsv: false,
-      withKey: true,
-    })
-    expect(sql).toContain('CAST(\'inserted\' AS VARCHAR) AS "label"')
-    expect(sql).not.toContain("CAST('edited' AS VARCHAR)")
-  })
-
-  it('keeps the edit on the renamed column after a column-rename', () => {
-    // `column-rename` re-keys `state.edits` AND `record.values`, so the merge
-    // that reads the effective column name follows the rename.
-    const ops: EditOp[] = [
-      {
-        kind: 'row-insert',
-        rowId: rid('ins:o1#0'),
-        position: { kind: 'start' },
-        values: new Map([
-          ['id', { kind: 'number', value: 1 }],
-          ['label', { kind: 'string', value: 'inserted' }],
-        ]),
-      },
-      {
-        kind: 'cell-set',
-        rowId: rid('ins:o1#0'),
-        column: 'label',
-        value: { kind: 'string', value: 'edited' },
-      },
-      { kind: 'column-rename', from: 'label', to: 'label_v2' },
-    ]
-    const sql = composeSourceSql(compositionFor(ops), {
-      withRowIds: false,
-      sanitizeCsv: false,
-      withKey: true,
-    })
-    expect(sql).toContain('CAST(\'edited\' AS VARCHAR) AS "label_v2"')
-    expect(sql).not.toContain("CAST('inserted' AS VARCHAR)")
-  })
-
-  it('applies the CSV guard to the merged edit value', () => {
-    const ops: EditOp[] = [
-      {
-        kind: 'row-insert',
-        rowId: rid('ins:o1#0'),
-        position: { kind: 'start' },
-        values: new Map([['id', { kind: 'number', value: 1 }]]),
-      },
-      {
-        kind: 'cell-set',
-        rowId: rid('ins:o1#0'),
-        column: 'label',
-        value: { kind: 'string', value: '=1+1' },
-      },
-    ]
-    const sql = composeSourceSql(compositionFor(ops), {
-      withRowIds: false,
+  it.each([
+    {
+      // The m4-2b defect: the insert carried no `label` and the composer read
+      // `InsertedRowRecord.values` only, so it emitted `CAST(NULL AS VARCHAR)
+      // AS "label"` and silently dropped the edit. The merged value must win.
+      name: 'projects the folded cell-set value instead of the insert value or NULL',
+      ops: [
+        {
+          kind: 'row-insert',
+          rowId: rid('ins:o1#0'),
+          position: { kind: 'start' },
+          values: new Map([['id', { kind: 'number', value: 1 }]]),
+        },
+        {
+          kind: 'cell-set',
+          rowId: rid('ins:o1#0'),
+          column: 'label',
+          value: { kind: 'string', value: 'edited' },
+        },
+      ] as EditOp[],
+      contains: ['CAST(1 AS BIGINT) AS "id", CAST(\'edited\' AS VARCHAR) AS "label"'],
+      excludes: ['CAST(NULL AS VARCHAR) AS "label"'],
+    },
+    {
+      name: 'lets the edit win over the insert value on the same column',
+      ops: [
+        {
+          kind: 'row-insert',
+          rowId: rid('ins:o1#0'),
+          position: { kind: 'start' },
+          values: new Map([
+            ['id', { kind: 'number', value: 1 }],
+            ['label', { kind: 'string', value: 'inserted' }],
+          ]),
+        },
+        {
+          kind: 'cell-set',
+          rowId: rid('ins:o1#0'),
+          column: 'label',
+          value: { kind: 'string', value: 'edited' },
+        },
+      ] as EditOp[],
+      contains: ['CAST(\'edited\' AS VARCHAR) AS "label"'],
+      excludes: ['CAST(\'inserted\' AS VARCHAR) AS "label"'],
+    },
+    {
+      // `cell-revert` deletes the fold entry (`no state.edits` entry left), so
+      // the insert value stands again at this fold position — exactly what
+      // `overlayEdit` returns for the reverted cell.
+      name: 'falls back to the insert value when the edit is reverted',
+      ops: [
+        {
+          kind: 'row-insert',
+          rowId: rid('ins:o1#0'),
+          position: { kind: 'start' },
+          values: new Map([
+            ['id', { kind: 'number', value: 1 }],
+            ['label', { kind: 'string', value: 'inserted' }],
+          ]),
+        },
+        {
+          kind: 'cell-set',
+          rowId: rid('ins:o1#0'),
+          column: 'label',
+          value: { kind: 'string', value: 'edited' },
+        },
+        { kind: 'cell-revert', rowId: rid('ins:o1#0'), column: 'label' },
+      ] as EditOp[],
+      contains: ['CAST(\'inserted\' AS VARCHAR) AS "label"'],
+      excludes: ["CAST('edited' AS VARCHAR)"],
+    },
+    {
+      // `column-rename` re-keys `state.edits` AND `record.values`, so the merge
+      // that reads the effective column name follows the rename.
+      name: 'keeps the edit on the renamed column after a column-rename',
+      ops: [
+        {
+          kind: 'row-insert',
+          rowId: rid('ins:o1#0'),
+          position: { kind: 'start' },
+          values: new Map([
+            ['id', { kind: 'number', value: 1 }],
+            ['label', { kind: 'string', value: 'inserted' }],
+          ]),
+        },
+        {
+          kind: 'cell-set',
+          rowId: rid('ins:o1#0'),
+          column: 'label',
+          value: { kind: 'string', value: 'edited' },
+        },
+        { kind: 'column-rename', from: 'label', to: 'label_v2' },
+      ] as EditOp[],
+      contains: ['CAST(\'edited\' AS VARCHAR) AS "label_v2"'],
+      excludes: ["CAST('inserted' AS VARCHAR)"],
+    },
+    {
+      name: 'applies the CSV guard to the merged edit value',
       sanitizeCsv: true,
+      ops: [
+        {
+          kind: 'row-insert',
+          rowId: rid('ins:o1#0'),
+          position: { kind: 'start' },
+          values: new Map([['id', { kind: 'number', value: 1 }]]),
+        },
+        {
+          kind: 'cell-set',
+          rowId: rid('ins:o1#0'),
+          column: 'label',
+          value: { kind: 'string', value: '=1+1' },
+        },
+      ] as EditOp[],
+      contains: ["contains(CAST('=1+1' AS VARCHAR)"],
+    },
+  ])('$name', ({ ops, contains, excludes = [], sanitizeCsv = false }) => {
+    const sql = composeSourceSql(compositionFor(ops), {
+      withRowIds: false,
+      sanitizeCsv,
       withKey: true,
     })
-    expect(sql).toContain("contains(CAST('=1+1' AS VARCHAR)")
+    for (const expected of contains) expect(sql).toContain(expected)
+    for (const forbidden of excludes) expect(sql).not.toContain(forbidden)
   })
 })
 
@@ -548,48 +544,110 @@ describe('overlay composition — live-insert branch cap (PT-Q q-6)', () => {
     expect(sql.split(' UNION ALL ')).toHaveLength(CAP + 1)
   })
 
-  it('throws a typed, value-free error one branch over the cap (window)', () => {
-    const ops = inserts(CAP + 1)
-    let thrown: unknown
-    try {
-      composeOverlayWindowSql({ ...compositionFor(ops), limit: 10, offset: 0 })
-    } catch (error) {
-      thrown = error
-    }
-    expect(thrown).toBeInstanceOf(OverlayLiveInsertLimitError)
-    // The exact, value-free text: names only the engine's own branch cap and
-    // the remedy — no table name, SQL, cell value, or user row count.
-    expect((thrown as Error).message).toBe(
-      'the edited view has more live inserts than the engine composes in one window (limit 500 live-insert branches); export the edits to a new file and re-open it to continue',
-    )
-    for (const secret of ['SENTINEL_VALUE', 'assay_t1', BASE.baseAnchor]) {
-      expect((thrown as Error).message).not.toContain(secret)
-    }
-  })
-
-  it('enforces the same budget before composing the cast check', () => {
-    expect(() =>
-      composeOverlayCastCheckSql(compositionFor(inserts(CAP + 1)), 'id', 'VARCHAR'),
-    ).toThrowError(OverlayLiveInsertLimitError)
-  })
+  it.each([
+    [
+      'window',
+      (composition: Composition) =>
+        composeOverlayWindowSql({ ...composition, limit: 10, offset: 0 }),
+    ],
+    [
+      'cast check',
+      (composition: Composition) => composeOverlayCastCheckSql(composition, 'id', 'VARCHAR'),
+    ],
+  ] as const)(
+    'throws a typed, value-free error one branch over the cap (%s)',
+    (_label, compose) => {
+      const ops = inserts(CAP + 1)
+      let thrown: unknown
+      try {
+        compose(compositionFor(ops))
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown).toBeInstanceOf(OverlayLiveInsertLimitError)
+      // The exact, value-free text: names only the engine's own branch cap and
+      // the remedy — no table name, SQL, cell value, or user row count.
+      expect((thrown as Error).message).toBe(
+        'the edited view has more live inserts than the engine composes in one window (limit 500 live-insert branches); export the edits to a new file and re-open it to continue',
+      )
+      for (const secret of ['SENTINEL_VALUE', 'assay_t1', BASE.baseAnchor]) {
+        expect((thrown as Error).message).not.toContain(secret)
+      }
+    },
+  )
 })
 
 describe('cellLiteralSql and the formula-injection guard', () => {
-  it('casts every value under the column type and escapes strings', () => {
-    expect(cellLiteralSql({ kind: 'null' }, 'BIGINT')).toBe('CAST(NULL AS BIGINT)')
-    expect(cellLiteralSql({ kind: 'boolean', value: true }, 'BOOLEAN')).toBe(
-      'CAST(TRUE AS BOOLEAN)',
-    )
-    expect(cellLiteralSql({ kind: 'number', value: 1.5 }, 'DOUBLE')).toBe('CAST(1.5 AS DOUBLE)')
-    expect(cellLiteralSql({ kind: 'string', value: "it's" }, 'VARCHAR')).toBe(
-      "CAST('it''s' AS VARCHAR)",
-    )
-    expect(cellLiteralSql({ kind: 'text', text: '2025-06-30' }, 'DATE')).toBe(
-      "CAST('2025-06-30' AS DATE)",
-    )
-    expect(() => cellLiteralSql({ kind: 'number', value: Number.NaN }, 'DOUBLE')).toThrow(
-      /materialized/,
-    )
+  /** The literal table: null/boolean/number/string/text values and the NaN refusal. */
+  const LITERALS: readonly {
+    readonly name: string
+    readonly value: CellValue
+    readonly type: string
+    readonly expected?: string
+    readonly throws?: RegExp
+  }[] = [
+    {
+      name: 'casts NULL under the column type',
+      value: { kind: 'null' },
+      type: 'BIGINT',
+      expected: 'CAST(NULL AS BIGINT)',
+    },
+    {
+      name: 'casts a boolean under the column type',
+      value: { kind: 'boolean', value: true },
+      type: 'BOOLEAN',
+      expected: 'CAST(TRUE AS BOOLEAN)',
+    },
+    {
+      name: 'casts a number under the column type',
+      value: { kind: 'number', value: 1.5 },
+      type: 'DOUBLE',
+      expected: 'CAST(1.5 AS DOUBLE)',
+    },
+    {
+      name: 'escapes a string quote by doubling',
+      value: { kind: 'string', value: "it's" },
+      type: 'VARCHAR',
+      expected: "CAST('it''s' AS VARCHAR)",
+    },
+    {
+      name: 'casts a text date under the column type',
+      value: { kind: 'text', text: '2025-06-30' },
+      type: 'DATE',
+      expected: "CAST('2025-06-30' AS DATE)",
+    },
+    {
+      // `text` becomes CAST('<escaped>' AS <type>); DuckDB string literals use
+      // '' for a quote and treat backslashes literally, so only quotes need
+      // doubling (pinned against the pinned DuckDB CLI 1.5.5).
+      name: 'pins the text-value literal escaping (single quotes and backslashes)',
+      value: { kind: 'text', text: "a\\b'c" },
+      type: 'VARCHAR',
+      expected: "CAST('a\\b''c' AS VARCHAR)",
+    },
+    {
+      name: 'escapes a quote in an injection-shaped text literal',
+      value: { kind: 'text', text: "'); DROP TABLE t; --" },
+      type: 'TEXT',
+      expected: "CAST('''); DROP TABLE t; --' AS TEXT)",
+    },
+    {
+      name: 'keeps a backslash literal in a TEXT string',
+      value: { kind: 'string', value: 'back\\slash' },
+      type: 'TEXT',
+      expected: "CAST('back\\slash' AS TEXT)",
+    },
+    {
+      name: 'refuses a NaN number literal',
+      value: { kind: 'number', value: Number.NaN },
+      type: 'DOUBLE',
+      throws: /materialized/,
+    },
+  ]
+
+  it.each(LITERALS)('$name', ({ value, type, expected, throws }) => {
+    if (throws !== undefined) expect(() => cellLiteralSql(value, type)).toThrow(throws)
+    else expect(cellLiteralSql(value, type)).toBe(expected)
   })
 
   it('normalizes a user-entered -0 to +0 at the single literal boundary (-0 QoL)', () => {
@@ -660,53 +718,58 @@ describe('cellLiteralSql and the formula-injection guard', () => {
     expect(plain).not.toContain('chr(9)')
   })
 
-  it('classifies every textual alias as string-like so the CSV guard covers a TEXT cast (m4-2 fix)', () => {
-    // A `column-cast` to DuckDB's TEXT alias sets the EFFECTIVE type to TEXT
-    // (DESCRIBE canonicalizes it back to VARCHAR). An exact-`'VARCHAR'`
-    // check skipped the guard here — the m4-2 review's finding 2.
-    for (const alias of [
-      'TEXT',
-      'STRING',
-      'CHAR(2)',
-      'BPCHAR',
-      'VARCHAR(20)',
-      'CHARACTER VARYING',
-    ]) {
-      const ops: EditOp[] = [
+  it.each([
+    ...['TEXT', 'STRING', 'CHAR(2)', 'BPCHAR', 'VARCHAR(20)', 'CHARACTER VARYING'].map((alias) => ({
+      // A `column-cast` to DuckDB's TEXT alias sets the EFFECTIVE type to
+      // TEXT (DESCRIBE canonicalizes it back to VARCHAR). An exact-
+      // `'VARCHAR'` check skipped the guard here — the m4-2 review's
+      // finding 2.
+      name: `classifies the textual alias ${alias} as string-like so the CSV guard covers a TEXT cast (m4-2 fix)`,
+      composition: compositionFor([
         {
-          kind: 'cell-set',
+          kind: 'cell-set' as const,
           rowId: rid('base:b1#0'),
           column: 'label',
-          value: { kind: 'string', value: '=1+1' },
+          value: { kind: 'string' as const, value: '=1+1' },
         },
-        { kind: 'column-cast', column: 'label', targetType: alias },
-      ]
-      const csv = composeSourceSql(compositionFor(ops), {
-        withRowIds: false,
-        sanitizeCsv: true,
-        withKey: false,
-      })
-      expect(csv, alias).toContain('chr(39)')
-      expect(csv, alias).toContain(`AS ${alias}`)
+        { kind: 'column-cast' as const, column: 'label', targetType: alias },
+      ]),
+      guarded: true,
+      alias,
+    })),
+    {
+      // A numeric cast is not guarded (the guard would break the rendering).
+      name: 'leaves a numeric cast unguarded (the guard would break the rendering)',
+      composition: (() => {
+        const numericBase: OverlayBase = {
+          baseAnchor: 'b1',
+          overlayAnchor: 'o1',
+          columns: [{ name: 'id', type: 'BIGINT' }],
+          baseRowCount: 3,
+        }
+        return {
+          viewName: 'assay_t1',
+          base: numericBase,
+          state: foldOverlay(numericBase, [
+            { kind: 'column-cast', column: 'id', targetType: 'DOUBLE' },
+          ]).state,
+        }
+      })(),
+      guarded: false,
+      alias: 'DOUBLE',
+    },
+  ])('$name', ({ composition, guarded, alias }) => {
+    const csv = composeSourceSql(composition, {
+      withRowIds: false,
+      sanitizeCsv: true,
+      withKey: false,
+    })
+    if (guarded) {
+      expect(csv).toContain('chr(39)')
+      expect(csv).toContain(`AS ${alias}`)
+    } else {
+      expect(csv).not.toContain('chr(39)')
     }
-    // A numeric cast is not guarded (the guard would break the rendering).
-    const numericBase: OverlayBase = {
-      baseAnchor: 'b1',
-      overlayAnchor: 'o1',
-      columns: [{ name: 'id', type: 'BIGINT' }],
-      baseRowCount: 3,
-    }
-    const numeric = composeSourceSql(
-      {
-        viewName: 'assay_t1',
-        base: numericBase,
-        state: foldOverlay(numericBase, [
-          { kind: 'column-cast', column: 'id', targetType: 'DOUBLE' },
-        ]).state,
-      },
-      { withRowIds: false, sanitizeCsv: true, withKey: false },
-    )
-    expect(numeric).not.toContain('chr(39)')
   })
 
   it('leaves array columns unguarded while still guarding scalar text (m4-2 fix round 2)', () => {
@@ -753,109 +816,108 @@ describe('cellLiteralSql and the formula-injection guard', () => {
     expect(csv).toContain('CAST("aliases" AS VARCHAR[])')
   })
 
-  it('hex-encodes scalar BLOB columns on CSV export (AR-E1)', () => {
-    // The critical bypass: DuckDB's CSV writer emits BLOB bytes raw, so
-    // `COPY (SELECT '=cmd|@SUM(1+1)'::BLOB …) TO … (FORMAT CSV)` writes a
-    // live formula-leading cell, and the string guard's `contains`/`left`
-    // cannot touch a BLOB (Binder Error). Hex is `[0-9A-F]`-only and cannot
-    // be read as a formula. The cast-to-BLOB overlay leg and a BLOB-typed
-    // insert value are both covered.
-    const blobBase: OverlayBase = {
-      baseAnchor: 'b1',
-      overlayAnchor: 'o1',
-      columns: [
-        { name: 'id', type: 'BIGINT' },
-        { name: 'payload', type: 'VARCHAR' },
+  it.each([
+    {
+      // The critical bypass: DuckDB's CSV writer emits BLOB bytes raw, so
+      // `COPY (SELECT '=cmd|@SUM(1+1)'::BLOB …) TO … (FORMAT CSV)` writes a
+      // live formula-leading cell, and the string guard's `contains`/`left`
+      // cannot touch a BLOB (Binder Error). Hex is `[0-9A-F]`-only and cannot
+      // be read as a formula. The cast-to-BLOB overlay leg and a BLOB-typed
+      // insert value are both covered.
+      name: 'hex-encodes scalar BLOB columns on CSV export (AR-E1)',
+      composition: (() => {
+        const blobBase: OverlayBase = {
+          baseAnchor: 'b1',
+          overlayAnchor: 'o1',
+          columns: [
+            { name: 'id', type: 'BIGINT' },
+            { name: 'payload', type: 'VARCHAR' },
+          ],
+          baseRowCount: 2,
+        }
+        const ops: EditOp[] = [
+          { kind: 'column-cast', column: 'payload', targetType: 'BLOB' },
+          {
+            kind: 'row-insert',
+            rowId: rid('ins:o1#0'),
+            position: { kind: 'start' },
+            values: new Map([['payload', { kind: 'string', value: '=cmd|@SUM(1+1)' }]]),
+          },
+        ]
+        return { viewName: 'assay_t1', base: blobBase, state: foldOverlay(blobBase, ops).state }
+      })(),
+      csvContains: [
+        'hex(CAST("payload" AS BLOB)) AS "payload"',
+        "hex(CAST('=cmd|@SUM(1+1)' AS BLOB))",
       ],
-      baseRowCount: 2,
-    }
-    const ops: EditOp[] = [
-      { kind: 'column-cast', column: 'payload', targetType: 'BLOB' },
-      {
-        kind: 'row-insert',
-        rowId: rid('ins:o1#0'),
-        position: { kind: 'start' },
-        values: new Map([['payload', { kind: 'string', value: '=cmd|@SUM(1+1)' }]]),
-      },
-    ]
-    const state = foldOverlay(blobBase, ops).state
-    const composition = { viewName: 'assay_t1', base: blobBase, state }
-    const csv = composeSourceSql(composition, {
+      csvExcludes: ['contains(hex(', "contains(CAST('=cmd|@SUM(1+1)' AS BLOB)"],
+    },
+    {
+      // The overlay-free export takes the DESCRIBE type verbatim; a Parquet
+      // BYTE_ARRAY inferred as BLOB reaches the guard with an empty state and
+      // must be hex-encoded exactly like an overlay column.
+      name: 'hex-encodes an overlay-free base BLOB column on CSV export (AR-E1)',
+      composition: (() => {
+        const blobBase: OverlayBase = {
+          baseAnchor: 'b1',
+          overlayAnchor: 'o1',
+          columns: [{ name: 'payload', type: 'BLOB' }],
+          baseRowCount: 1,
+        }
+        return {
+          viewName: 'assay_t1',
+          base: blobBase,
+          state: foldOverlay(blobBase, []).state,
+        }
+      })(),
+      csvContains: ['hex("payload") AS "payload"'],
+      csvExcludes: [],
+    },
+  ])('$name', ({ composition, csvContains, csvExcludes }) => {
+    const sourceCsv = composeSourceSql(composition, {
       withRowIds: false,
       sanitizeCsv: true,
       withKey: false,
     })
-    // Base branch: the cast-to-BLOB column is hex-encoded…
-    expect(csv).toContain('hex(CAST("payload" AS BLOB)) AS "payload"')
-    // …and the BLOB-typed insert value is hex-encoded on the insert branch.
-    expect(csv).toContain("hex(CAST('=cmd|@SUM(1+1)' AS BLOB))")
-    // BLOB is not treated as text: no string guard is applied to it.
-    expect(csv).not.toContain('contains(hex(')
-    expect(csv).not.toContain("contains(CAST('=cmd|@SUM(1+1)' AS BLOB)")
-    // Non-CSV exports keep the raw BLOB (only CSV is a spreadsheet surface).
-    const parquet = composeSourceSql(composition, {
+    const sourceParquet = composeSourceSql(composition, {
       withRowIds: false,
       sanitizeCsv: false,
       withKey: false,
     })
-    expect(parquet).not.toContain('hex(')
-    // And the composed COPY SELECT is the exported content for CSV.
-    expect(composeOverlayExportSelectSql(composition, 'csv')).toContain(
-      'hex(CAST("payload" AS BLOB))',
-    )
-  })
-
-  it('hex-encodes an overlay-free base BLOB column on CSV export (AR-E1)', () => {
-    // The overlay-free export takes the DESCRIBE type verbatim; a Parquet
-    // BYTE_ARRAY inferred as BLOB reaches the guard with an empty state and
-    // must be hex-encoded exactly like an overlay column.
-    const blobBase: OverlayBase = {
-      baseAnchor: 'b1',
-      overlayAnchor: 'o1',
-      columns: [{ name: 'payload', type: 'BLOB' }],
-      baseRowCount: 1,
-    }
-    const composition = {
-      viewName: 'assay_t1',
-      base: blobBase,
-      state: foldOverlay(blobBase, []).state,
-    }
     const csv = composeOverlayExportSql(composition, 'csv', 'e1')
-    expect(csv).toContain('hex("payload") AS "payload"')
+    for (const expected of csvContains) {
+      expect(sourceCsv).toContain(expected)
+      expect(csv).toContain(expected)
+    }
+    for (const forbidden of csvExcludes) expect(sourceCsv).not.toContain(forbidden)
+    // Non-CSV exports keep the raw BLOB (only CSV is a spreadsheet surface).
+    expect(sourceParquet).not.toContain('hex(')
     const parquet = composeOverlayExportSql(composition, 'parquet', 'e2')
     expect(parquet).not.toContain('hex(')
-  })
-
-  it('pins the text-value literal escaping (single quotes and backslashes)', () => {
-    // `text` becomes CAST('<escaped>' AS <type>); DuckDB string literals use
-    // '' for a quote and treat backslashes literally, so only quotes need
-    // doubling (pinned against the pinned DuckDB CLI 1.5.5).
-    expect(cellLiteralSql({ kind: 'text', text: "a\\b'c" }, 'VARCHAR')).toBe(
-      "CAST('a\\b''c' AS VARCHAR)",
-    )
-    expect(cellLiteralSql({ kind: 'text', text: "'); DROP TABLE t; --" }, 'TEXT')).toBe(
-      "CAST('''); DROP TABLE t; --' AS TEXT)",
-    )
-    expect(cellLiteralSql({ kind: 'string', value: 'back\\slash' }, 'TEXT')).toBe(
-      "CAST('back\\slash' AS TEXT)",
-    )
+    // And the composed COPY SELECT is the exported content for CSV.
+    expect(composeOverlayExportSelectSql(composition, 'csv')).toContain(csvContains[0] as string)
   })
 })
 
 describe('cell text well-formedness guard (au3-13)', () => {
   const LONE_HIGH = '\uD800'
   const LONE_LOW = '\uDC00'
-  const PAIR = '\u{1F600}'
   /** A distinctive marker to detect value-bearing error messages. */
   const SENTINEL = 'AU3SECRET'
 
-  it('rejects an unpaired surrogate in a string cell-set, value-free', () => {
+  it.each([
+    [
+      'rejects an unpaired high surrogate in a string cell-set, value-free',
+      `${SENTINEL}${LONE_HIGH}payload`,
+    ],
+    ['rejects a lone low surrogate at the end', `x${LONE_LOW}`],
+  ] as const)('%s', (_name, value) => {
     const composition = compositionFor([
       {
         kind: 'cell-set',
         rowId: rid('base:b1#0'),
         column: 'label',
-        value: { kind: 'string', value: `${SENTINEL}${LONE_HIGH}payload` },
+        value: { kind: 'string', value },
       },
     ])
     expect(() => composeOverlayWindowSql({ ...composition, limit: 10, offset: 0 })).toThrow(
@@ -875,33 +937,30 @@ describe('cell text well-formedness guard (au3-13)', () => {
       message = error instanceof Error ? error.message : String(error)
     }
     expect(message).not.toContain(LONE_HIGH)
+    expect(message).not.toContain(LONE_LOW)
     expect(message).not.toContain(SENTINEL)
     expect(message).not.toContain('payload')
-  })
 
-  it('rejects a lone low surrogate and an unpaired high surrogate at the end', () => {
+    // The literal builders reject a lone low surrogate, an unpaired high
+    // surrogate at the end, and the raw builder used by the cast check.
     expect(() => cellLiteralSql({ kind: 'string', value: `x${LONE_LOW}` }, 'VARCHAR')).toThrow(
       /unpaired surrogate/,
     )
     expect(() => cellLiteralSql({ kind: 'string', value: `x${LONE_HIGH}` }, 'VARCHAR')).toThrow(
       /unpaired surrogate/,
     )
-    // The raw literal builder used by the cast check is guarded identically.
     expect(() => cellLiteralRawSql({ kind: 'text', text: `x${LONE_LOW}` })).toThrow(
       /unpaired surrogate/,
     )
   })
 
-  it('composes well-formed astral pairs and BMP strings unchanged (byte-stability)', () => {
-    expect(cellLiteralSql({ kind: 'string', value: PAIR }, 'VARCHAR')).toBe(
-      `CAST('${PAIR}' AS VARCHAR)`,
-    )
+  it('passes a BMP string and an astral pair through the literal builders unchanged', () => {
+    // The astral composer + wire-byte pins live in `export-boundary.test.ts`;
+    // these two literal-builder passthroughs are the trimmed remainder.
     expect(cellLiteralSql({ kind: 'string', value: 'plain \u00e9 BMP' }, 'VARCHAR')).toBe(
       "CAST('plain \u00e9 BMP' AS VARCHAR)",
     )
-    expect(cellLiteralRawSql({ kind: 'string', value: `a${PAIR}b` })).toBe(`'a${PAIR}b'`)
-    // The pair survives the root-cause channel byte-for-byte.
-    expect([...new TextEncoder().encode(PAIR)]).toEqual([0xf0, 0x9f, 0x98, 0x80])
+    expect(cellLiteralRawSql({ kind: 'string', value: `a\u{1F600}b` })).toBe(`'a\u{1F600}b'`)
   })
 
   it('leaves base-data passthrough untouched: a composition with no edits composes fine', () => {
@@ -989,17 +1048,37 @@ describe('composeOverlayCastCheckSql — the m4-4b validate-before-commit check'
     expect(sql).toContain('"label" IS NOT NULL AND TRY_CAST("label" AS BIGINT) IS NULL')
   })
 
-  it('renders a prior-cast edit arm as a raw literal under TRY_CAST (m4-4b round 3)', () => {
-    const composition = compositionFor([
-      {
-        kind: 'cell-set',
-        rowId: rid('base:b1#0'),
-        column: 'label',
-        value: { kind: 'text', text: 'true' },
-      },
-      { kind: 'column-cast', column: 'label', targetType: 'BOOLEAN' },
-    ])
-    const sql = composeOverlayCastCheckSql(composition, 'label', 'INTEGER')
+  it.each([
+    {
+      name: 'renders a prior-cast edit arm as a raw literal under TRY_CAST (m4-4b round 3)',
+      ops: [
+        {
+          kind: 'cell-set',
+          rowId: rid('base:b1#0'),
+          column: 'label',
+          value: { kind: 'text', text: 'true' },
+        },
+        { kind: 'column-cast', column: 'label', targetType: 'BOOLEAN' },
+      ] as EditOp[],
+    },
+    {
+      name: 'renders a prior-cast insert literal as a raw literal under TRY_CAST (m4-4b round 3)',
+      alsoContains: [
+        `SELECT 1 WHERE 'true' IS NOT NULL AND TRY_CAST('true' AS INTEGER) IS NULL`,
+        'TRY_CAST("label" AS INTEGER)',
+      ],
+      ops: [
+        { kind: 'column-cast', column: 'label', targetType: 'BOOLEAN' },
+        {
+          kind: 'row-insert',
+          rowId: rid('ins:o1#0'),
+          position: { kind: 'start' },
+          values: new Map([['label', { kind: 'text', text: 'true' }]]),
+        },
+      ] as EditOp[],
+    },
+  ])('$name', ({ ops, alsoContains = [] }) => {
+    const sql = composeOverlayCastCheckSql(compositionFor(ops), 'label', 'INTEGER')
     // The committed cast applies INTEGER directly to the raw 'true' (the
     // prior BOOLEAN cast is collapsed away). The literal must reach the
     // check's TRY_CAST unwrapped: a `CAST('true' AS VARCHAR|BOOLEAN)` wrapper
@@ -1007,26 +1086,8 @@ describe('composeOverlayCastCheckSql — the m4-4b validate-before-commit check'
     expect(sql).toContain(`'true' IS NOT NULL AND TRY_CAST('true' AS INTEGER) IS NULL`)
     expect(sql).not.toContain("CAST('true' AS VARCHAR)")
     expect(sql).not.toContain("CAST('true' AS BOOLEAN)")
-  })
-
-  it('renders a prior-cast insert literal as a raw literal under TRY_CAST (m4-4b round 3)', () => {
-    const composition = compositionFor([
-      { kind: 'column-cast', column: 'label', targetType: 'BOOLEAN' },
-      {
-        kind: 'row-insert',
-        rowId: rid('ins:o1#0'),
-        position: { kind: 'start' },
-        values: new Map([['label', { kind: 'text', text: 'true' }]]),
-      },
-    ])
-    const sql = composeOverlayCastCheckSql(composition, 'label', 'INTEGER')
-    expect(sql).toContain(
-      `SELECT 1 WHERE 'true' IS NOT NULL AND TRY_CAST('true' AS INTEGER) IS NULL`,
-    )
-    expect(sql).not.toContain("CAST('true' AS VARCHAR)")
-    expect(sql).not.toContain("CAST('true' AS BOOLEAN)")
-    // The base arm still tests the raw base column.
-    expect(sql).toContain('TRY_CAST("label" AS INTEGER)')
+    // The insert shape's base arm still tests the raw base column.
+    for (const expected of alsoContains) expect(sql).toContain(expected)
   })
 
   it('keeps a cross-type string edit on a DOUBLE base raw, matching the commit (reviewer repro)', () => {
@@ -1256,25 +1317,7 @@ describe('overlay composition — hostile type expressions produce no SQL (m4-2 
   })
 })
 
-describe('composeOverlayExportSql — deterministic COPY options', () => {
-  it('composes COPY with the pinned per-format options', () => {
-    const composition = compositionFor([])
-    expect(composeOverlayExportSql(composition, 'parquet', 'assay-export-1')).toBe(
-      'COPY (SELECT "id", "label" FROM (SELECT "id" AS "id", "label" AS "label" FROM ' +
-        '(SELECT "id", "label", (row_number() OVER () - 1) AS assay_overlay_ord FROM "assay_t1"))) ' +
-        "TO 'assay-export-1' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880)",
-    )
-    expect(composeOverlayExportSql(composition, 'csv', 'assay-export-2')).toContain(
-      "TO 'assay-export-2' (FORMAT CSV, HEADER true, DELIMITER ',', QUOTE '\"', ESCAPE '\"')",
-    )
-    expect(composeOverlayExportSql(composition, 'jsonl', 'assay-export-3')).toContain(
-      "TO 'assay-export-3' (FORMAT JSON, ARRAY false)",
-    )
-    expect(composeOverlayExportSql(composition, 'json', 'assay-export-4')).toContain(
-      "TO 'assay-export-4' (FORMAT JSON, ARRAY true)",
-    )
-  })
-
+describe('composeOverlayExportSql — export emission with the format guard', () => {
   it('exports in effective order with the sanitization guard for csv only', () => {
     const ops: EditOp[] = [
       {
@@ -1298,22 +1341,9 @@ describe('composeOverlayExportSql — deterministic COPY options', () => {
     expect(parquet).toContain('ORDER BY "assay_key"')
     expect(parquet).not.toContain('chr(39)')
   })
-
-  it('returns null for arrow (streamed path) and the identical SELECT on demand', () => {
-    const composition = compositionFor([])
-    expect(composeOverlayExportSql(composition, 'arrow', 'e3')).toBeNull()
-  })
-
-  it('maps each format to its extension', () => {
-    expect(exportFileExtension('parquet')).toBe('parquet')
-    expect(exportFileExtension('jsonl')).toBe('jsonl')
-    expect(exportFileExtension('arrow')).toBe('arrow')
-  })
 })
 
 describe('CSV export header guard (C1/S1)', () => {
-  /** The documented trigger forms: leading =/+/−/@ and embedded tab/LF/CR. */
-  const HOSTILE_NAMES = ['=SUM(A2:A3)', '+x', '-x', '@x', '\t=x', '\r=x', '\n=x'] as const
   /** The SQL alias a guarded header name must carry (`chr(39) || name`). */
   const guardedAlias = (name: string): string => ` AS ${sqlStringLiteral(`'${name}`)}`
 
@@ -1329,31 +1359,6 @@ describe('CSV export header guard (C1/S1)', () => {
     }
     return { viewName: 'assay_t1', base, state: foldOverlay(base, ops).state }
   }
-
-  it('apostrophe-guards every hostile CSV column name as the exported header alias', () => {
-    const composition = hostileComposition(HOSTILE_NAMES)
-    const csv = composeOverlayExportSelectSql(composition, 'csv')
-    for (const name of HOSTILE_NAMES) {
-      expect(csv, name).toContain(`${quotedIdentifier(name)}${guardedAlias(name)}`)
-    }
-  })
-
-  it('leaves every non-CSV format byte-identical (names are data keys, never aliased)', () => {
-    const composition = hostileComposition(HOSTILE_NAMES)
-    for (const format of ['parquet', 'jsonl', 'json', 'arrow'] as const) {
-      const sql = composeOverlayExportSelectSql(composition, format)
-      expect(sql.startsWith('SELECT "=SUM(A2:A3)", "+x", "-x", "@x",'), format).toBe(true)
-      expect(sql, format).not.toContain(guardedAlias('=SUM(A2:A3)'))
-      expect(sql, format).not.toContain(guardedAlias('\n=x'))
-    }
-    // A benign-named CSV projection still aliases (the guard is a no-op there).
-    const benign = hostileComposition(['id', 'label'])
-    expect(
-      composeOverlayExportSelectSql(benign, 'csv').startsWith(
-        `SELECT "id" AS 'id', "label" AS 'label' FROM (`,
-      ),
-    ).toBe(true)
-  })
 
   it('guards a header renamed in by an overlay op and covers base + insert branches', () => {
     // A live insert makes the source a base UNION ALL insert relation; the
@@ -1530,53 +1535,51 @@ describe.skipIf(!hasDuckDbCli)(
       }
     }
 
-    it('finds a bad edited literal with the base arm elided (the cell-edit shape)', () => {
-      const sql = composeOverlayCastCheckSql(
-        compositionWith([
+    it.each([
+      {
+        name: 'finds a bad edited literal with the base arm elided (the cell-edit shape)',
+        ops: [
           {
             kind: 'cell-set',
             rowId: rid('base:b1#0'),
             column: 'd',
             value: { kind: 'text', text: 'not-a-date' },
           },
-        ]),
-        'd',
-        'DATE',
-      )
-      // The elided statement carries no base-column predicate at all ...
-      expect(sql).not.toContain('TRY_CAST("d"')
-      // ... and the edit literal it does carry is still caught by the engine.
-      expect(probe(sql)).toBe('1')
-    })
-
-    it('answers false for a convertible edit in the same elided shape (non-vacuous)', () => {
-      const sql = composeOverlayCastCheckSql(
-        compositionWith([
+        ] as EditOp[],
+        column: 'd',
+        target: 'DATE',
+        // The elided statement carries no base-column predicate at all ...
+        excludes: ['TRY_CAST("d"'],
+        expected: '1',
+      },
+      {
+        name: 'answers false for a convertible edit in the same elided shape (non-vacuous)',
+        ops: [
           {
             kind: 'cell-set',
             rowId: rid('base:b1#0'),
             column: 'd',
             value: { kind: 'text', text: '2024-05-06' },
           },
-        ]),
-        'd',
-        'DATE',
-      )
-      expect(sql).not.toContain('TRY_CAST("d"')
-      expect(probe(sql)).toBe('')
-    })
-
-    it('finds a bad base value when a cast is pending (base arm retained)', () => {
-      // The cast pre-check shape: no edits, target type ≠ base type, so the
-      // un-edited scan is kept and 'base'/'base2' fail the DATE conversion.
-      const sql = composeOverlayCastCheckSql(compositionWith([]), 'label', 'DATE')
-      expect(sql).toContain('TRY_CAST("label" AS DATE) IS NULL')
-      expect(probe(sql)).toBe('1')
-    })
-
-    it('finds a bad edited literal with the base arm retained (prior-cast shape)', () => {
-      const sql = composeOverlayCastCheckSql(
-        compositionWith([
+        ] as EditOp[],
+        column: 'd',
+        target: 'DATE',
+        excludes: ['TRY_CAST("d"'],
+        expected: '',
+      },
+      {
+        // The cast pre-check shape: no edits, target type ≠ base type, so the
+        // un-edited scan is kept and 'base'/'base2' fail the DATE conversion.
+        name: 'finds a bad base value when a cast is pending (base arm retained)',
+        ops: [] as EditOp[],
+        column: 'label',
+        target: 'DATE',
+        contains: ['TRY_CAST("label" AS DATE) IS NULL'],
+        expected: '1',
+      },
+      {
+        name: 'finds a bad edited literal with the base arm retained (prior-cast shape)',
+        ops: [
           { kind: 'column-cast', column: 'price', targetType: 'VARCHAR' },
           {
             kind: 'cell-set',
@@ -1584,14 +1587,19 @@ describe.skipIf(!hasDuckDbCli)(
             column: 'price',
             value: { kind: 'string', value: 'hello' },
           },
-        ]),
-        'price',
-        'INTEGER',
-      )
-      // Effective (VARCHAR) ≠ base (DOUBLE): the un-edited arm is retained ...
-      expect(sql).toContain('TRY_CAST("price" AS INTEGER) IS NULL')
-      // ... and the failing value is the edited literal.
-      expect(probe(sql)).toBe('1')
+        ] as EditOp[],
+        column: 'price',
+        target: 'INTEGER',
+        // Effective (VARCHAR) ≠ base (DOUBLE): the un-edited arm is retained ...
+        contains: ['TRY_CAST("price" AS INTEGER) IS NULL'],
+        expected: '1',
+      },
+    ])('$name', ({ ops, column, target, contains = [], excludes = [], expected }) => {
+      const sql = composeOverlayCastCheckSql(compositionWith(ops), column, target)
+      for (const present of contains) expect(sql).toContain(present)
+      for (const absent of excludes) expect(sql).not.toContain(absent)
+      // ... and the engine agrees: `'1'` = a value cannot convert.
+      expect(probe(sql)).toBe(expected)
     })
   },
 )

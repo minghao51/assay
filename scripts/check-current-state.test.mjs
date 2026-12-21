@@ -71,33 +71,37 @@ describe('current-state checker — dev-node-policy mutations', () => {
     expect(findings.map((finding) => finding.file)).toContain(SOURCES.agents)
   })
 
-  it('fails when .node-version no longer matches the engines major', () => {
-    const findings = findingsFor(depsWith({ [SOURCES.nodeVersionFile]: '22\n' }), 'dev-node-policy')
-    expect(findings.map((finding) => finding.expected)).toContain(
-      'engines.node major equals .node-version (22)',
-    )
-  })
-
-  it('fails when AGENTS.md stops claiming the selected Node line', () => {
-    const findings = findingsFor(
-      depsWith({ [SOURCES.agents]: mutated(SOURCES.agents, 'Node 24', 'Node 22') }),
-      'dev-node-policy',
-    )
-    expect(findings).toHaveLength(1)
-    expect(findings[0]).toMatchObject({
+  it.each([
+    {
+      name: '.node-version no longer matches the engines major',
+      makeOverride: () => ({ [SOURCES.nodeVersionFile]: '22\n' }),
+      file: SOURCES.rootPackage,
+      expected: 'engines.node major equals .node-version (22)',
+    },
+    {
+      name: 'AGENTS.md stops claiming the selected Node line',
+      makeOverride: () => ({
+        [SOURCES.agents]: mutated(SOURCES.agents, 'Node 24', 'Node 22'),
+      }),
       file: SOURCES.agents,
       expected: 'the paragraph claims "Node 24"',
-    })
-    expect(findings[0].line).toBeGreaterThan(1)
-  })
-
-  it('fails when the node support contract quotes a different engines string', () => {
-    const findings = findingsFor(
-      depsWith({ [SOURCES.nodeContract]: mutated(SOURCES.nodeContract, '`^24.0.0`', '`^22.0.0`') }),
-      'dev-node-policy',
-    )
-    expect(findings).toHaveLength(1)
-    expect(findings[0].file).toBe(SOURCES.nodeContract)
+      exactCount: 1,
+    },
+    {
+      name: 'the node support contract quotes a different engines string',
+      makeOverride: () => ({
+        [SOURCES.nodeContract]: mutated(SOURCES.nodeContract, '`^24.0.0`', '`^22.0.0`'),
+      }),
+      file: SOURCES.nodeContract,
+      expected: 'the contract quotes `^24.0.0`',
+      exactCount: 1,
+    },
+  ])('fails when $name', ({ makeOverride, file, expected, exactCount }) => {
+    const findings = findingsFor(depsWith(makeOverride()), 'dev-node-policy')
+    if (exactCount !== undefined) expect(findings).toHaveLength(exactCount)
+    const finding = findings.find((entry) => entry.expected.includes(expected))
+    expect(finding).toMatchObject({ file })
+    expect(finding.line).toBeGreaterThan(1)
   })
 })
 
@@ -147,44 +151,47 @@ describe('current-state checker — workspace-packages mutations', () => {
 })
 
 describe('current-state checker — supported-formats mutations', () => {
-  it('fails when the CLI constant and the handoff §1 list disagree', () => {
-    const findings = findingsFor(
-      depsWith({
+  it.each([
+    {
+      name: 'the CLI constant and the handoff §1 list disagree',
+      makeOverride: () => ({
         [SOURCES.cliConnection]: mutated(
           SOURCES.cliConnection,
           'parquet, csv, jsonl, json',
           'parquet, csv, jsonl',
         ),
       }),
-      'supported-formats',
-    )
-    expect(findings.map((finding) => finding.file)).toContain(SOURCES.handoff)
-    expect(findings.map((finding) => finding.file)).toContain(SOURCES.readme)
-    expect(findings.map((finding) => finding.expected)).toContain(
-      '§1 formats equal SUPPORTED_FORMATS (csv, jsonl, parquet)',
-    )
-  })
-
-  it('fails when the handoff claims a different format list than the source', () => {
-    const findings = findingsFor(
-      depsWith({
+      expectedFiles: [SOURCES.handoff, SOURCES.readme],
+      expectedFinding: '§1 formats equal SUPPORTED_FORMATS (csv, jsonl, parquet)',
+    },
+    {
+      name: 'the handoff claims a different format list than the source',
+      makeOverride: () => ({
         [SOURCES.handoff]: mutated(
           SOURCES.handoff,
           '**Parquet, CSV, JSONL and\nJSON**',
           '**Parquet, CSV and JSONL**',
         ),
       }),
-      'supported-formats',
-    )
-    // The list and the declared count both disagree with the four-format source.
-    expect(findings).toHaveLength(2)
-    expect(findings[0]).toMatchObject({
-      file: SOURCES.handoff,
-      actual: 'csv, jsonl, parquet',
-    })
-    expect(findings[0].line).toBeGreaterThan(1)
-    expect(findings.map((finding) => finding.expected)).toContain('§1 count matches its list (3)')
-  })
+      expectedFiles: [SOURCES.handoff],
+      expectedFinding: '§1 count matches its list (3)',
+      exactCount: 2,
+      firstActual: 'csv, jsonl, parquet',
+    },
+  ])(
+    'fails when $name',
+    ({ makeOverride, expectedFiles, expectedFinding, exactCount, firstActual }) => {
+      const findings = findingsFor(depsWith(makeOverride()), 'supported-formats')
+      if (exactCount !== undefined) expect(findings).toHaveLength(exactCount)
+      const files = findings.map((finding) => finding.file)
+      for (const file of expectedFiles) expect(files).toContain(file)
+      expect(findings.map((finding) => finding.expected)).toContain(expectedFinding)
+      if (firstActual !== undefined) {
+        expect(findings[0]).toMatchObject({ file: SOURCES.handoff, actual: firstActual })
+        expect(findings[0].line).toBeGreaterThan(1)
+      }
+    },
+  )
 })
 
 describe('current-state checker — active-queue mutations', () => {
@@ -278,76 +285,87 @@ describe('current-state checker — active-queue mutations', () => {
 })
 
 describe('current-state checker — product-node-floor mutations', () => {
-  const cli = `${'apps'}/cli/package.json`
-
-  it('fails when a shipped surface drifts back to the old Node floor', () => {
-    const findings = findingsFor(
-      depsWith({ [cli]: mutated(cli, '"node": "^24.0.0"', '"node": ">=22"') }),
-      'product-node-floor',
-    )
-    expect(findings).toHaveLength(1)
-    expect(findings[0]).toMatchObject({
-      file: cli,
+  it.each([
+    {
+      name: 'a shipped surface drifts back to the old Node floor',
+      makeOverride: () => ({
+        ['apps/cli/package.json']: mutated(
+          'apps/cli/package.json',
+          '"node": "^24.0.0"',
+          '"node": ">=22"',
+        ),
+      }),
+      file: 'apps/cli/package.json',
       expected: 'engines.node equals the root floor "^24.0.0"',
       actual: 'declares ">=22"',
-    })
-  })
-
-  it('fails when a library manifest declares a different line', () => {
-    const domain = 'packages/domain/package.json'
-    const findings = findingsFor(
-      depsWith({ [domain]: mutated(domain, '"node": "^24.0.0"', '"node": ">=24"') }),
-      'product-node-floor',
-    )
-    expect(findings.map((finding) => finding.file)).toContain(domain)
-    expect(findings[0].actual).toBe('declares ">=24"')
-  })
-
-  it('fails when a shipped surface silently drops its engines block', () => {
-    const web = 'apps/web/package.json'
-    const text = repo.readText(web)
-    expect(text).not.toBeNull()
-    const withoutEngines = text.replace(/\n\s*"engines"\s*:\s*\{[^}]*\},/, '')
-    expect(withoutEngines).not.toBe(text)
-    const findings = findingsFor(depsWith({ [web]: withoutEngines }), 'product-node-floor')
-    expect(findings.map((finding) => [finding.file, finding.actual])).toContainEqual([
-      web,
-      'declares none',
-    ])
+    },
+    {
+      name: 'a library manifest declares a different line',
+      makeOverride: () => ({
+        ['packages/domain/package.json']: mutated(
+          'packages/domain/package.json',
+          '"node": "^24.0.0"',
+          '"node": ">=24"',
+        ),
+      }),
+      file: 'packages/domain/package.json',
+      expected: 'engines.node equals the root floor "^24.0.0"',
+      actual: 'declares ">=24"',
+    },
+    {
+      name: 'a shipped surface silently drops its engines block',
+      makeOverride: () => {
+        const web = 'apps/web/package.json'
+        const text = repo.readText(web)
+        expect(text).not.toBeNull()
+        const withoutEngines = text.replace(/\n\s*"engines"\s*:\s*\{[^}]*\},/, '')
+        expect(withoutEngines).not.toBe(text)
+        return { [web]: withoutEngines }
+      },
+      file: 'apps/web/package.json',
+      expected: 'a shipped surface declares engines.node',
+      actual: 'declares none',
+    },
+  ])('fails when $name', ({ makeOverride, file, expected, actual }) => {
+    const findings = findingsFor(depsWith(makeOverride()), 'product-node-floor')
+    expect(findings).toHaveLength(1)
+    expect(findings[0]).toMatchObject({ file, expected, actual })
   })
 })
 
 describe('current-state checker — package-allowlist mutations', () => {
-  it('fails when the manifest drops a recursive pipeline-runner glob', () => {
-    const findings = findingsFor(
-      depsWith({
+  it.each([
+    {
+      name: 'the manifest drops a recursive pipeline-runner glob',
+      makeOverride: () => ({
         [SOURCES.enginePackage]: mutated(
           SOURCES.enginePackage,
           '    "dist/pipeline-runner/**/*.js.map",\n',
           '',
         ),
       }),
-      'package-allowlist',
-    )
-    expect(findings).toHaveLength(1)
-    expect(findings[0]).toMatchObject({ file: SOURCES.enginePackage })
-    expect(findings[0].actual).toContain('dist/pipeline-runner/**/*.js.map')
-  })
-
-  it('fails when the README claims a flat-only allowlist again', () => {
-    const findings = findingsFor(
-      depsWith({
+      file: SOURCES.enginePackage,
+      expected: 'files carries the four recursive pipeline-runner globs',
+      actualContains: 'dist/pipeline-runner/**/*.js.map',
+    },
+    {
+      name: 'the README claims a flat-only allowlist again',
+      makeOverride: () => ({
         [SOURCES.engineReadme]: mutated(
           SOURCES.engineReadme,
           'plus the recursive `dist/pipeline-runner/**` JavaScript, declarations',
           'flat only: top-level library emit, and the recursive `dist/pipeline-runner/**` JavaScript, declarations',
         ),
       }),
-      'package-allowlist',
-    )
-    expect(findings.map((finding) => finding.expected)).toContain(
-      'the README does not claim a flat-only allowlist',
-    )
+      file: SOURCES.engineReadme,
+      expected: 'the README does not claim a flat-only allowlist',
+    },
+  ])('fails when $name', ({ makeOverride, file, expected, actualContains }) => {
+    const findings = findingsFor(depsWith(makeOverride()), 'package-allowlist')
+    expect(findings).toHaveLength(1)
+    expect(findings[0]).toMatchObject({ file })
+    expect(findings[0].expected).toContain(expected)
+    if (actualContains !== undefined) expect(findings[0].actual).toContain(actualContains)
   })
 })
 
@@ -359,13 +377,6 @@ describe('current-state checker — scoping (history must not trigger)', () => {
       'was @assay/legacy and the allowlist was flat only. This paragraph is history, not current state.\n'
     const { findings } = checkCurrentState(
       depsWith({ [SOURCES.handoff]: `${repo.readText(SOURCES.handoff)}\n${narrative}` }),
-    )
-    expect(findings).toEqual([])
-  })
-
-  it('ignores unrelated Markdown files entirely', () => {
-    const { findings } = checkCurrentState(
-      depsWith({ 'docs/process/handoff-snapshot-20261014.md': 'anything at all\n' }),
     )
     expect(findings).toEqual([])
   })

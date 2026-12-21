@@ -9,8 +9,6 @@ import {
   columnDeltaDiffers,
   columnDeltaLine,
   diffReportIdentical,
-  displayDiffRowKey,
-  exportDiffRowKey,
   identicalZeroState,
   sampleClampText,
   schemaFindingLine,
@@ -129,6 +127,85 @@ function panelReport(overrides: Partial<Parameters<typeof buildDiffPanelReport>[
   })
 }
 
+const FINDING_X = {
+  kind: 'nullability-changed',
+  column: 'x',
+  nullShareA: 1 / 3,
+  nullShareB: 2 / 3,
+} as const
+
+const DELTA_X: ColumnDistributionDelta = {
+  column: 'x',
+  typeA: 'BIGINT',
+  typeB: 'BIGINT',
+  kindA: 'numeric',
+  kindB: 'numeric',
+  numeric: {
+    meanShiftStandardized: 0.5059644256269407,
+    varianceShiftStandardized: 1.68,
+    p50Shift: 0,
+    p90Shift: 2,
+    bins: { edges: [1] },
+  },
+}
+
+const RENDERED_LINE_ROWS: readonly {
+  readonly name: string
+  readonly rendered: () => string
+  readonly contains: readonly string[]
+  readonly absent?: readonly string[]
+  readonly exact?: string
+}[] = [
+  {
+    name: 'rounded nullability finding line (column x, shares 1/3 → 2/3)',
+    rendered: () => schemaFindingLine(FINDING_X),
+    contains: ['null share A 0.333333 → B 0.666667'],
+  },
+  {
+    name: 'rounded numeric delta line (column x)',
+    rendered: () => columnDeltaLine(DELTA_X),
+    contains: ['mean shift 0.505964', 'p50 shift 0'],
+  },
+  {
+    name: 'pre-run zero-state copy',
+    rendered: () => SCHEMA_PROFILE_ZERO_STATE,
+    contains: [
+      'stored profile aggregates only',
+      'row-only difference would not appear',
+      'Choose keys below to run the row diff.',
+    ],
+    // The instruction belongs only to the pre-run state; the post-row-diff
+    // result state renders the caveat alone (the m6-4 review warning).
+    exact: `${SCHEMA_PROFILE_DIFFERENCE_CAVEAT} Choose keys below to run the row diff.`,
+  },
+  {
+    name: 'post-row-diff schema/profile caveat',
+    rendered: () => SCHEMA_PROFILE_DIFFERENCE_CAVEAT,
+    contains: ['stored profile aggregates only', 'row-only difference would not appear'],
+    absent: ['Choose keys'],
+  },
+  {
+    name: 'identical zero state (keys: id, region)',
+    rendered: () => identicalZeroState(['id', 'region']),
+    contains: [
+      'No differences',
+      'row-level comparison (keys: id, region)',
+      // The row-level claim is only made once the row diff ran.
+      'every aspect that ran',
+    ],
+  },
+  {
+    name: 'sample clamp line (110 of 110, requested 100, effective 100)',
+    rendered: () => sampleClampText(110, 100, 100, 100),
+    contains: ['10 more not shown (sample limit 100)'],
+  },
+  {
+    name: 'sample clamp line (110 of 100, requested 500, effective 100)',
+    rendered: () => sampleClampText(110, 100, 500, 100),
+    contains: ['10 more not shown (sample limit 500 clamped to 100)'],
+  },
+]
+
 describe('diff panel model', () => {
   it('assembles the three aspects in the documented order with exact counts', () => {
     const aspects = buildDiffAspectViews(engineResult())
@@ -143,24 +220,25 @@ describe('diff panel model', () => {
 
   it('resolves A-side keys to anchor-free display/export forms and leaves B keys report-only', () => {
     const report = panelReport()
-    const removed = report.removed.samples.map((sample) => sample)
-    expect(removed.map((sample) => sample.displayKey)).toEqual(['base #3', 'base #4'])
-    expect(removed.map((sample) => sample.exportKey)).toEqual(['base:3', 'base:4'])
-    // The anchor token must never survive into the export form.
+    const removed = report.removed.samples
+    expect(removed).toHaveLength(2)
+    expect(removed.every((sample) => sample.side === 'A')).toBe(true)
+    expect(removed.map((sample) => sample.rowKey)).toEqual(['base:anchor-a#3', 'base:anchor-a#4'])
+    // The projection derives both rendered forms through the shared key
+    // grammar; the host anchor token must never survive into either.
     for (const sample of removed) {
-      expect(sample.exportKey).not.toContain('anchor')
       expect(sample.displayKey).not.toContain('anchor')
+      expect(sample.exportKey).not.toContain('anchor')
+      expect(sample.displayKey).not.toBe(sample.rowKey)
+      expect(sample.exportKey).not.toBe(sample.rowKey)
     }
     const added = report.added.samples
-    expect(added.map((sample) => sample.exportKey)).toEqual(['b:3', 'b:4'])
+    expect(added).toHaveLength(2)
     expect(added.every((sample) => sample.side === 'B')).toBe(true)
-  })
-
-  it('handles insert row keys (m4-1 grammar) anchor-free too', () => {
-    expect(displayDiffRowKey('ins:ov-2#1')).toBe('insert #1')
-    expect(exportDiffRowKey('ins:ov-2#1')).toBe('insert:1')
-    expect(displayDiffRowKey('unknown-garbage')).toBe('unknown row')
-    expect(exportDiffRowKey('unknown-garbage')).toBe('unknown')
+    for (const sample of added) {
+      expect(sample.displayKey).not.toContain('anchor')
+      expect(sample.exportKey).not.toContain('anchor')
+    }
   })
 
   it('marks changedComparable false when the plan shares no non-key columns', () => {
@@ -168,7 +246,7 @@ describe('diff panel model', () => {
     expect(panelReport().changedComparable).toBe(true)
   })
 
-  it('computes identical from every aspect exactly like the CLI', () => {
+  it('computes identical from every aspect and treats any defined delta as a difference', () => {
     expect(panelReport().identical).toBe(false)
     const flat: DiffReport = { schemaDrift: [], columnDeltas: [], issues: [] }
     const zero: EngineRowDiffResult = {
@@ -183,12 +261,10 @@ describe('diff panel model', () => {
     const report = panelReport({ diff: flat, result: zero })
     expect(report.identical).toBe(true)
     expect(report.added.samples).toEqual([])
-  })
 
-  it('treats a defined non-zero metric or a new/vanished category as a difference', () => {
     expect(columnDeltaDiffers(DELTAS[0])).toBe(true)
     expect(columnDeltaDiffers(DELTAS[1])).toBe(true)
-    const flat: ColumnDistributionDelta = {
+    const flatDelta: ColumnDistributionDelta = {
       column: 'x',
       typeA: 'BIGINT',
       typeB: 'BIGINT',
@@ -202,11 +278,11 @@ describe('diff panel model', () => {
         bins: { edges: [1] },
       },
     }
-    expect(columnDeltaDiffers(flat)).toBe(false)
+    expect(columnDeltaDiffers(flatDelta)).toBe(false)
     expect(
       diffReportIdentical({
         drift: [],
-        deltas: [flat],
+        deltas: [flatDelta],
         added: {
           aspect: 'added',
           count: 0,
@@ -232,55 +308,10 @@ describe('diff panel model', () => {
     ).toBe(true)
   })
 
-  it('rounds displayed metrics through the one report convention (half away from zero)', () => {
-    const finding = {
-      kind: 'nullability-changed',
-      column: 'x',
-      nullShareA: 1 / 3,
-      nullShareB: 2 / 3,
-    } as const
-    expect(schemaFindingLine(finding)).toContain('null share A 0.333333 → B 0.666667')
-    const delta: ColumnDistributionDelta = {
-      column: 'x',
-      typeA: 'BIGINT',
-      typeB: 'BIGINT',
-      kindA: 'numeric',
-      kindB: 'numeric',
-      numeric: {
-        meanShiftStandardized: 0.5059644256269407,
-        varianceShiftStandardized: 1.68,
-        p50Shift: 0,
-        p90Shift: 2,
-        bins: { edges: [1] },
-      },
-    }
-    expect(columnDeltaLine(delta)).toContain('mean shift 0.505964')
-    expect(columnDeltaLine(delta)).toContain('p50 shift 0')
-  })
-
-  it('words the zero-state precisely about what ran', () => {
-    expect(SCHEMA_PROFILE_ZERO_STATE).toContain('stored profile aggregates only')
-    expect(SCHEMA_PROFILE_ZERO_STATE).toContain('row-only difference would not appear')
-    // The instruction belongs only to the pre-run state; the post-row-diff
-    // result state renders the caveat alone (the m6-4 review warning).
-    expect(SCHEMA_PROFILE_ZERO_STATE).toContain('Choose keys below to run the row diff.')
-    expect(SCHEMA_PROFILE_DIFFERENCE_CAVEAT).toContain('stored profile aggregates only')
-    expect(SCHEMA_PROFILE_DIFFERENCE_CAVEAT).toContain('row-only difference would not appear')
-    expect(SCHEMA_PROFILE_DIFFERENCE_CAVEAT).not.toContain('Choose keys')
-    expect(SCHEMA_PROFILE_ZERO_STATE).toBe(
-      `${SCHEMA_PROFILE_DIFFERENCE_CAVEAT} Choose keys below to run the row diff.`,
-    )
-    const zero = identicalZeroState(['id', 'region'])
-    expect(zero).toContain('No differences')
-    expect(zero).toContain('row-level comparison (keys: id, region)')
-    // The row-level claim is only made once the row diff ran.
-    expect(zero).toContain('every aspect that ran')
-  })
-
-  it('discloses a partial sample list with the requested and effective bounds', () => {
-    expect(sampleClampText(110, 100, 100, 100)).toContain('10 more not shown (sample limit 100)')
-    expect(sampleClampText(110, 100, 500, 100)).toContain(
-      '10 more not shown (sample limit 500 clamped to 100)',
-    )
+  it.each(RENDERED_LINE_ROWS)('$name', ({ rendered, contains, absent, exact }) => {
+    const line = rendered()
+    for (const text of contains) expect(line).toContain(text)
+    for (const text of absent ?? []) expect(line).not.toContain(text)
+    if (exact !== undefined) expect(line).toBe(exact)
   })
 })

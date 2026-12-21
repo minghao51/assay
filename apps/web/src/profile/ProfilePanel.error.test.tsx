@@ -4,8 +4,8 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EngineTableHandle } from '@assay/engine-duckdb'
 import { TelemetryProvider } from '../telemetry/TelemetryContext'
-import type { WebTelemetryRuntime } from '../telemetry/runtime'
 import { ProfilePanel } from './ProfilePanel'
+import { fakeRuntime } from '../testing/fake-runtime'
 
 /**
  * UG-30 pin: a failed profile run renders ONE framed, single-line message
@@ -34,22 +34,6 @@ const h = vi.hoisted(() => ({ profile: vi.fn() }))
 vi.mock('../lib/engine', () => ({
   engineClient: { profile: h.profile },
 }))
-
-function fakeRuntime(): WebTelemetryRuntime {
-  return {
-    surface: 'web',
-    hardOff: false,
-    endpointConfigured: true,
-    emit: vi.fn(),
-    flush: vi.fn(async () => undefined),
-    getPreference: () => 'on',
-    setPreference: vi.fn(),
-    isEnabledNow: () => true,
-    shouldShowDisclosure: () => false,
-    markDisclosureShown: vi.fn(),
-    dispose: vi.fn(),
-  }
-}
 
 function renderPanel() {
   return render(

@@ -167,29 +167,43 @@ describe('2026-11-27: the primary action is reachable at the minimum viewport', 
     }
   })
 
-  it('bounds the tool pane by the viewport, with the vh fallback declared first', () => {
-    const bodies = bodiesFor('.workbench-tools').join('\n')
-    const fallback = bodies.indexOf('max-height: calc(100vh - 8rem)')
-    const dynamic = bodies.indexOf('max-height: calc(100dvh - 8rem)')
-    expect(fallback, 'the pane keeps a vh fallback').toBeGreaterThanOrEqual(0)
-    expect(dynamic, 'the pane declares the dvh bound too').toBeGreaterThanOrEqual(0)
-    expect(dynamic, 'vh is declared FIRST so dvh wins where supported').toBeGreaterThan(fallback)
-    // The reserve must cover the shell header above the pane, not just the sticky
-    // offset: at 1024x700 the pane starts ~117px down, so a 1rem reserve (the
-    // pre-fix value) overhangs the fold by 60px and an 8rem reserve does not.
-    expect(bodies, 'the pre-fix 1rem reserve must not return').not.toMatch(
-      /max-height:\s*calc\(100d?vh - 1rem\)/,
-    )
-    // A short-but-supported window must not collapse the pane to a sliver.
-    expect(bodies, 'the pane keeps a usable floor').toMatch(/min-height:\s*18rem;/)
-  })
+  const PANE_RULE_ROWS: readonly {
+    readonly name: string
+    readonly check: (bodies: string) => void
+  }[] = [
+    {
+      name: 'bounds the tool pane by the viewport, with the vh fallback declared first',
+      check: (bodies) => {
+        const fallback = bodies.indexOf('max-height: calc(100vh - 8rem)')
+        const dynamic = bodies.indexOf('max-height: calc(100dvh - 8rem)')
+        expect(fallback, 'the pane keeps a vh fallback').toBeGreaterThanOrEqual(0)
+        expect(dynamic, 'the pane declares the dvh bound too').toBeGreaterThanOrEqual(0)
+        expect(dynamic, 'vh is declared FIRST so dvh wins where supported').toBeGreaterThan(
+          fallback,
+        )
+        // The reserve must cover the shell header above the pane, not just the sticky
+        // offset: at 1024x700 the pane starts ~117px down, so a 1rem reserve (the
+        // pre-fix value) overhangs the fold by 60px and an 8rem reserve does not.
+        expect(bodies, 'the pre-fix 1rem reserve must not return').not.toMatch(
+          /max-height:\s*calc\(100d?vh - 1rem\)/,
+        )
+        // A short-but-supported window must not collapse the pane to a sliver.
+        expect(bodies, 'the pane keeps a usable floor').toMatch(/min-height:\s*18rem;/)
+      },
+    },
+    {
+      name: 'scrolls a focused control clear of the pinned action row',
+      check: (bodies) => {
+        // The pinned row covers the pane's bottom edge by design. `scroll-padding`
+        // is what the browser honours when it brings a focused element into view;
+        // without it a keyboard user tabs into a control hidden behind the row and
+        // "visible focus" becomes untrue.
+        expect(bodies).toMatch(/scroll-padding-bottom:\s*3\.5rem;/)
+      },
+    },
+  ]
 
-  it('scrolls a focused control clear of the pinned action row', () => {
-    // The pinned row covers the pane's bottom edge by design. `scroll-padding`
-    // is what the browser honours when it brings a focused element into view;
-    // without it a keyboard user tabs into a control hidden behind the row and
-    // "visible focus" becomes untrue.
-    const bodies = bodiesFor('.workbench-tools').join('\n')
-    expect(bodies).toMatch(/scroll-padding-bottom:\s*3\.5rem;/)
+  it.each(PANE_RULE_ROWS)('$name', ({ check }) => {
+    check(bodiesFor('.workbench-tools').join('\n'))
   })
 })

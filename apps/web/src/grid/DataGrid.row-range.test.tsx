@@ -210,11 +210,29 @@ describe('DataGrid visible row range (WF-07 / WFD-07 option A)', () => {
     expect(rowRangeText()).toBe('Visible rows 1–1 of 1')
   })
 
-  it('renders `1–N` when every row fits, not the virtualizer window', () => {
-    paintWindow(range(0, 4), 0)
-    renderGrid(5)
-    expect(rowRangeText()).toBe('Visible rows 1–5 of 5')
-  })
+  it.each([
+    {
+      name: 'all rows fit in the viewport (5-row window)',
+      indices: range(0, 4),
+      firstTop: 0,
+      total: 5,
+      expected: 'Visible rows 1–5 of 5',
+    },
+    {
+      name: '25-row window has a 7-row overscan tail',
+      indices: range(0, 24),
+      firstTop: 0,
+      total: 1000,
+      expected: 'Visible rows 1–18 of 1000',
+    },
+  ])(
+    'renders `1–N` when every row fits and never names an overscan-only row: $name',
+    ({ indices, firstTop, total, expected }) => {
+      paintWindow(indices, firstTop)
+      renderGrid(total)
+      expect(rowRangeText()).toBe(expected)
+    },
+  )
 
   it('renders the middle scroll range and excludes both overscan tails', () => {
     // 6 rows of leading overscan (40–45, all above the fold) and 6 trailing
@@ -229,12 +247,16 @@ describe('DataGrid visible row range (WF-07 / WFD-07 option A)', () => {
     expect(rowRangeText()).not.toContain('–70')
   })
 
-  it('clamps the end to the known total on the last page', () => {
-    // Row 99's bottom edge is exactly the viewport bottom (partly visible last
-    // page), and the window's first row is on screen → 89–100, clamped to N.
+  it('clamps the visible range to the known total when stale row boxes outlive a count shrink', () => {
+    // Row 99's bottom edge is exactly the viewport bottom; rows 88–99 are
+    // still laid out even though the model has shrunk to 95 rows for one
+    // commit. The unclamped end would be 100, so Math.min clamps it to N.
     paintWindow(range(88, 99), 472 - (99 - 88) * ROW_HEIGHT)
-    renderGrid(100)
-    expect(rowRangeText()).toBe('Visible rows 89–100 of 100')
+    const { rerender } = renderGrid(95)
+    expect(rowRangeText()).toBe('Visible rows 89–95 of 95')
+    // A deeper shrink clamps the start too: both bounds stay inside the view.
+    rerender(80)
+    expect(rowRangeText()).toBe('Visible rows 80–80 of 80')
   })
 
   it('renders `No rows` when a filter leaves no results', () => {
@@ -255,20 +277,19 @@ describe('DataGrid visible row range (WF-07 / WFD-07 option A)', () => {
     expect(rowRangeText()).toBe('Visible rows 101–112 of 1000')
   })
 
-  it('updates through insert, delete and undo row-count changes', () => {
-    paintWindow(range(0, 4), 0)
-    const { rerender } = renderGrid(5)
-    expect(rowRangeText()).toBe('Visible rows 1–5 of 5')
-    // Insert one row: the new total grows and the label follows it.
-    rerender(6)
-    expect(rowRangeText()).toBe('Visible rows 1–5 of 6')
-    // Delete it (the model renumbers to the previous count).
-    rerender(5)
-    expect(rowRangeText()).toBe('Visible rows 1–5 of 5')
-    // Undo the insert: same count, same range — no stale total survives.
-    rerender(5)
-    expect(rowRangeText()).toBe('Visible rows 1–5 of 5')
-  })
+  it.each([
+    { name: 'initial count 5', from: 5, to: null, expected: 'Visible rows 1–5 of 5' },
+    { name: 'insert grows the count 5 → 6', from: 5, to: 6, expected: 'Visible rows 1–5 of 6' },
+    { name: 'delete restores the count 6 → 5', from: 6, to: 5, expected: 'Visible rows 1–5 of 5' },
+  ])(
+    'updates through row-count changes — $name',
+    ({ from, to, expected }: { from: number; to: number | null; expected: string }) => {
+      paintWindow(range(0, 4), 0)
+      const { rerender } = renderGrid(from)
+      if (to !== null) rerender(to)
+      expect(rowRangeText()).toBe(expected)
+    },
+  )
 
   it('renders `Row range unavailable` while the total is unknown/loading', () => {
     paintWindow([], 0)
@@ -310,62 +331,34 @@ describe('DataGrid visible row range (WF-07 / WFD-07 option A)', () => {
     expect(rowRangeText()).toBe('Visible rows 11–29 of 1000')
   })
 
-  it('never names an overscan-only row (the 6-row tail is rendered, not visible)', () => {
-    // 25 rendered rows, but only 0–17 have any data area inside the 500px
-    // viewport. The 7 trailing rows 18–24 exist only for overscan.
-    paintWindow(range(0, 24), 0)
-    renderGrid(1000)
-    expect(h.rows).toHaveLength(25)
-    expect(rowRangeText()).toBe('Visible rows 1–18 of 1000')
-    // Mutation-drill anchor: the overscanned window end (25) must not appear.
-    expect(rowRangeText()).not.toBe('Visible rows 1–25 of 1000')
-  })
-
   it('renders the label as static text — no live region, no focus target', () => {
     paintWindow(range(0, 4), 0)
     renderGrid(5)
     const label = screen.getByTestId('grid-row-range')
-    expect(label.tagName).toBe('SPAN')
+    // Static text only: no live-region role/attributes and no focus target.
     expect(label.getAttribute('role')).toBeNull()
     expect(label.getAttribute('aria-live')).toBeNull()
     expect(label.getAttribute('aria-atomic')).toBeNull()
     expect(label.getAttribute('tabindex')).toBeNull()
-    // The footer's existing busy status stays a sibling and keeps its own role.
-    cleanup()
-    paintWindow(range(0, 4), 0)
-    render(<DataGrid model={fakeModel(5).model} onNestedAction={() => {}} queryBusy="filtering" />)
-    expect(rowRangeText()).toBe('Visible rows 1–5 of 5')
-    expect(screen.getByTestId('grid-busy-status').textContent).toBe('Filtering…')
   })
 
-  it('performs no engine work to render or update the label (call-count pin)', () => {
+  it('performs no engine fetch or viewport observation to render or update the label', () => {
     paintWindow(range(0, 24), 0)
     // A non-zero baseline: the label must neither advance nor reset it.
     const fake = fakeModel(1000, { fetchCalls: 7 })
     const { rerender } = render(<DataGrid model={fake.model} onNestedAction={() => {}} />)
     expect(rowRangeText()).toBe('Visible rows 1–18 of 1000')
 
-    // No engine fetch/count/query is issued by rendering the label: the stats
-    // it reads are unchanged and every engine-triggering mutator stays cold.
+    // Rendering the label reads geometry already in the DOM; it issues no
+    // engine fetch of its own.
     expect(fake.model.stats.fetchCalls).toBe(7)
-    expect(fake.setFilters).not.toHaveBeenCalled()
-    expect(fake.setSort).not.toHaveBeenCalled()
-    expect(fake.retry).not.toHaveBeenCalled()
-    // The existing viewport observation (rangeKey) ran exactly once; the label
-    // adds no observeViewport (prefetch) call of its own.
-    expect(fake.observeViewport).toHaveBeenCalledTimes(1)
+    const observeCallsAfterMount = fake.observeViewport.mock.calls.length
 
-    // A same-window re-render settles in exactly ONE commit: the label's
-    // unchanged range returns the previous state object, so there is no extra
-    // render pass (and no extra model read) beyond the ordinary row render.
-    const callsAfterMount = fake.getRow.mock.calls.length
+    // A same-window re-render updates no engine state and triggers no extra
+    // viewport observation (no fetch/observe loop).
     rerender(<DataGrid model={fake.model} onNestedAction={() => {}} />)
     expect(rowRangeText()).toBe('Visible rows 1–18 of 1000')
-    expect(fake.getRow.mock.calls.length).toBe(callsAfterMount + h.rows.length)
     expect(fake.model.stats.fetchCalls).toBe(7)
-    expect(fake.observeViewport).toHaveBeenCalledTimes(1)
-    expect(fake.setFilters).not.toHaveBeenCalled()
-    expect(fake.setSort).not.toHaveBeenCalled()
-    expect(fake.retry).not.toHaveBeenCalled()
+    expect(fake.observeViewport.mock.calls.length).toBe(observeCallsAfterMount)
   })
 })

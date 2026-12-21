@@ -55,7 +55,7 @@ function refusal(sql: string): VerbatimSqlRefusal | 'accepted' {
 }
 
 describe('classifyVerbatimSql: accepted read statements', () => {
-  it('accepts the read allowlist', () => {
+  it('accepts the read allowlist and is case-insensitive for leading keywords', () => {
     for (const sql of [
       'SELECT 1',
       'SELECT * FROM t',
@@ -68,6 +68,9 @@ describe('classifyVerbatimSql: accepted read statements', () => {
     ]) {
       expect(accepts(sql), sql).toBe(true)
     }
+    expect(accepts('select 1')).toBe(true)
+    expect(accepts('SeLeCt 1')).toBe(true)
+    expect(accepts('with x as (select 1) select * from x')).toBe(true)
   })
 
   it('accepts a single trailing semicolon and trailing comments', () => {
@@ -76,41 +79,35 @@ describe('classifyVerbatimSql: accepted read statements', () => {
     expect(accepts('SELECT 1; /* done */')).toBe(true)
     expect(accepts('SELECT 1;;')).toBe(true)
   })
-
-  it('is case-insensitive for leading keywords', () => {
-    expect(accepts('select 1')).toBe(true)
-    expect(accepts('SeLeCt 1')).toBe(true)
-    expect(accepts('with x as (select 1) select * from x')).toBe(true)
-  })
 })
 
 describe('classifyVerbatimSql: lexical awareness (injection probes do not flip it)', () => {
-  it('ignores forbidden words inside string literals', () => {
-    expect(accepts(`SELECT '; DROP TABLE t' AS "delete"`)).toBe(true)
-    expect(accepts(`SELECT '-- not a comment'`)).toBe(true)
-    expect(accepts(`SELECT '/* not a comment */'`)).toBe(true)
-  })
+  // One row per lexical construct that must keep a forbidden word, separator,
+  // or comment marker inert; each row names itself in the title.
+  const LEXICAL_AWARE_QUERIES: readonly (readonly [string, string])[] = [
+    ['a string literal carrying a statement separator', `SELECT '; DROP TABLE t' AS "delete"`],
+    ['a string literal carrying a line-comment marker', `SELECT '-- not a comment'`],
+    ['a string literal carrying a block-comment marker', `SELECT '/* not a comment */'`],
+    ['a quoted identifier containing a semicolon', 'SELECT "a;b" FROM t'],
+    ['a quoted identifier spelling a forbidden word', 'SELECT "drop" FROM t'],
+    ['a backtick-quoted identifier containing a semicolon', 'SELECT `a;b` FROM t'],
+    ['a line comment carrying a statement separator', 'SELECT 1 -- ; DROP TABLE t'],
+    ['a block comment carrying a statement separator', 'SELECT /* ; DROP TABLE t */ 1'],
+    [
+      'a nested block comment carrying a statement separator',
+      'SELECT /* outer /* nested ; */ still */ 1',
+    ],
+    ['a dollar-quoted string carrying a separator and keyword', 'SELECT $$; DROP TABLE t$$'],
+    [
+      'a tagged dollar-quoted string carrying a separator and keyword',
+      'SELECT $tag$; DELETE FROM t$tag$',
+    ],
+    ['doubled single quotes inside a string literal', "SELECT 'it''s; fine'"],
+    ['doubled double quotes inside a quoted identifier', 'SELECT "a"";b" FROM t'],
+  ]
 
-  it('ignores quotes and semicolons inside quoted identifiers', () => {
-    expect(accepts('SELECT "a;b" FROM t')).toBe(true)
-    expect(accepts('SELECT "drop" FROM t')).toBe(true)
-    expect(accepts('SELECT `a;b` FROM t')).toBe(true)
-  })
-
-  it('ignores statement separators inside comments', () => {
-    expect(accepts('SELECT 1 -- ; DROP TABLE t')).toBe(true)
-    expect(accepts('SELECT /* ; DROP TABLE t */ 1')).toBe(true)
-    expect(accepts('SELECT /* outer /* nested ; */ still */ 1')).toBe(true)
-  })
-
-  it('ignores separators and keywords inside dollar-quoted strings', () => {
-    expect(accepts('SELECT $$; DROP TABLE t$$')).toBe(true)
-    expect(accepts('SELECT $tag$; DELETE FROM t$tag$')).toBe(true)
-  })
-
-  it('doubled quotes stay inside the lexeme', () => {
-    expect(accepts("SELECT 'it''s; fine'")).toBe(true)
-    expect(accepts('SELECT "a"";b" FROM t')).toBe(true)
+  it.each(LEXICAL_AWARE_QUERIES)('ignores injection inside %s', (_label, sql) => {
+    expect(accepts(sql), `${_label}: ${sql}`).toBe(true)
   })
 })
 
@@ -142,18 +139,20 @@ describe('classifyVerbatimSql: refusals (fail closed)', () => {
     expect(refusal('SELECT 1 CALL f()')).toBe('forbidden-keyword')
   })
 
-  it('retains every reviewed forbidden keyword (removal fails this pin)', () => {
+  it('retains every reviewed forbidden keyword and refuses the live set', () => {
+    // The REVIEWED list is independent of the live set, so removing an entry
+    // from the set fails this pin; each reviewed keyword is also probed.
     for (const keyword of REVIEWED_FORBIDDEN_KEYWORDS) {
       expect(FORBIDDEN_KEYWORDS.has(keyword), keyword).toBe(true)
+      expect(refusal(`WITH x AS (SELECT 1) ${keyword} z`), keyword).toBe('forbidden-keyword')
     }
-  })
-
-  it.each([...FORBIDDEN_KEYWORDS])('refuses the forbidden keyword %s', (keyword) => {
     // The probe is a valid read statement whose only defect is the bare
     // keyword; the leading WITH keeps the read-allowlist branch from
     // shadowing the keyword branch. Iterating the exported set means a new
     // keyword cannot be added without a covering pin.
-    expect(refusal(`WITH x AS (SELECT 1) ${keyword} z`)).toBe('forbidden-keyword')
+    for (const keyword of FORBIDDEN_KEYWORDS) {
+      expect(refusal(`WITH x AS (SELECT 1) ${keyword} z`), keyword).toBe('forbidden-keyword')
+    }
   })
 
   it('refuses unterminated lexemes', () => {

@@ -295,43 +295,62 @@ describe('csv-dispatch preview op (D04a context seam)', () => {
 })
 
 describe('csv-dispatch slot release (D04a context seam)', () => {
-  it('drops the view then the file, and bumps the generation for the supersede contract', async () => {
-    const conn = new RecordingConnection()
-    const harness = makeHarness(conn, new RecordingConnection())
-    const captured = captureCsvPreviewIntent(harness.ctx, previewRequest(1)) as CapturedPreviewState
-    harness.previews.confirm(captured.intent)
+  const RELEASE_CASES: ReadonlyArray<readonly [string, () => Promise<void>]> = [
+    [
+      'drops the view then the file, and bumps the generation for the supersede contract',
+      async () => {
+        const conn = new RecordingConnection()
+        const harness = makeHarness(conn, new RecordingConnection())
+        const captured = captureCsvPreviewIntent(
+          harness.ctx,
+          previewRequest(1),
+        ) as CapturedPreviewState
+        harness.previews.confirm(captured.intent)
 
-    await releasePreviewSlot(harness.ctx, conn)
+        await releasePreviewSlot(harness.ctx, conn)
 
-    // View-then-file, the established ordering (never host-reachable).
-    expect(conn.sqls).toEqual(['DROP VIEW IF EXISTS "assay_preview_p1"'])
-    expect(harness.dropped).toEqual(['preview_p1'])
-    expect(harness.previews.current()).toBeNull()
-    // The supersede invalidated the captured intent, so a queued preview is
-    // stale at its next checkpoint.
-    expect(harness.previews.isCurrent(captured.generation)).toBe(false)
-  })
+        // View-then-file, the established ordering (never host-reachable).
+        expect(conn.sqls).toEqual(['DROP VIEW IF EXISTS "assay_preview_p1"'])
+        expect(harness.dropped).toEqual(['preview_p1'])
+        expect(harness.previews.current()).toBeNull()
+        // The supersede invalidated the captured intent, so a queued preview
+        // is stale at its next checkpoint.
+        expect(harness.previews.isCurrent(captured.generation)).toBe(false)
+      },
+    ],
+    [
+      'swallows a failed view drop but still releases the file',
+      async () => {
+        const conn = new RecordingConnection()
+        const harness = makeHarness(conn, new RecordingConnection())
+        const captured = captureCsvPreviewIntent(
+          harness.ctx,
+          previewRequest(1),
+        ) as CapturedPreviewState
+        harness.previews.confirm(captured.intent)
+        conn.dropError = new Error('engine refused the DROP')
 
-  it('swallows a failed view drop but still releases the file', async () => {
-    const conn = new RecordingConnection()
-    const harness = makeHarness(conn, new RecordingConnection())
-    const captured = captureCsvPreviewIntent(harness.ctx, previewRequest(1)) as CapturedPreviewState
-    harness.previews.confirm(captured.intent)
-    conn.dropError = new Error('engine refused the DROP')
+        await expect(releasePreviewSlot(harness.ctx, conn)).resolves.toBeUndefined()
+        expect(harness.dropped).toEqual(['preview_p1'])
+      },
+    ],
+    [
+      'is a no-op when no slot is live (a queued intent is invalidated by the generation alone)',
+      async () => {
+        const conn = new RecordingConnection()
+        const harness = makeHarness(conn, new RecordingConnection())
+        const captured = captureCsvPreviewIntent(
+          harness.ctx,
+          previewRequest(1),
+        ) as CapturedPreviewState
 
-    await expect(releasePreviewSlot(harness.ctx, conn)).resolves.toBeUndefined()
-    expect(harness.dropped).toEqual(['preview_p1'])
-  })
+        await releasePreviewSlot(harness.ctx, conn)
 
-  it('is a no-op when no slot is live (a queued intent is invalidated by the generation alone)', async () => {
-    const conn = new RecordingConnection()
-    const harness = makeHarness(conn, new RecordingConnection())
-    const captured = captureCsvPreviewIntent(harness.ctx, previewRequest(1)) as CapturedPreviewState
-
-    await releasePreviewSlot(harness.ctx, conn)
-
-    expect(conn.sqls).toEqual([])
-    expect(harness.dropped).toEqual([])
-    expect(harness.previews.isCurrent(captured.generation)).toBe(false)
-  })
+        expect(conn.sqls).toEqual([])
+        expect(harness.dropped).toEqual([])
+        expect(harness.previews.isCurrent(captured.generation)).toBe(false)
+      },
+    ],
+  ]
+  it.each(RELEASE_CASES)('releasePreviewSlot — %s', (_label, release) => release())
 })

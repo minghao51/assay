@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest'
-import {
-  decimalSpecForType,
-  decodeDecimal128,
-  formatDecimalValue,
-  formatUnscaledDecimal,
-} from './decimal'
+import { parseDuckDbType } from '../schema/parseType'
+import { decodeDecimal128, formatDecimalForParsedType, formatUnscaledDecimal } from './decimal'
 
 /**
  * Build a 16-byte little-endian two's-complement Arrow decimal128 payload —
@@ -24,27 +20,128 @@ function decimalBytes(unscaled: bigint): Uint8Array {
   return bytes
 }
 
-describe('decimalSpecForType — recognize the 128-bit decimal-like column types', () => {
-  it('reads precision and scale from DECIMAL/NUMERIC, tolerating whitespace', () => {
-    expect(decimalSpecForType('DECIMAL(10,2)')).toEqual({ precision: 10, scale: 2 })
-    expect(decimalSpecForType('DECIMAL(38, 9)')).toEqual({ precision: 38, scale: 9 })
-    expect(decimalSpecForType('NUMERIC(5,0)')).toEqual({ precision: 5, scale: 0 })
-  })
+describe('formatDecimalForParsedType — the live decimal-like column path', () => {
+  // Rows exercise the parsed type tree the grid and nested preview already hold
+  // (q-1), including DECIMAL/NUMERIC precision+scale, the bare DECIMAL default,
+  // HUGEINT, and every non-decimal or malformed shape.
+  const cases: ReadonlyArray<{
+    readonly name: string
+    readonly value: unknown
+    readonly type: string
+    readonly expected: string | null
+  }> = [
+    {
+      name: 'DECIMAL(10,2) decodes a 16-byte payload',
+      value: decimalBytes(125n),
+      type: 'DECIMAL(10,2)',
+      expected: '1.25',
+    },
+    {
+      name: 'DECIMAL(38, 9) tolerates whitespace and keeps the scale',
+      value: decimalBytes(42n),
+      type: 'DECIMAL(38, 9)',
+      expected: '0.000000042',
+    },
+    {
+      name: 'NUMERIC(5,0) has no fraction',
+      value: decimalBytes(5n),
+      type: 'NUMERIC(5,0)',
+      expected: '5',
+    },
+    {
+      name: 'lowercase decimal(10,2) is recognized',
+      value: decimalBytes(125n),
+      type: 'decimal(10,2)',
+      expected: '1.25',
+    },
+    {
+      name: 'bare DECIMAL uses the (18,3) default',
+      value: decimalBytes(3000n),
+      type: 'DECIMAL',
+      expected: '3.000',
+    },
+    {
+      name: 'bare NUMERIC uses the (18,3) default',
+      value: decimalBytes(3000n),
+      type: 'NUMERIC',
+      expected: '3.000',
+    },
+    {
+      name: 'HUGEINT is a signed scale-0 integer (positive)',
+      value: decimalBytes(1n),
+      type: 'HUGEINT',
+      expected: '1',
+    },
+    {
+      name: 'HUGEINT is a signed scale-0 integer (negative)',
+      value: decimalBytes(-5n),
+      type: 'HUGEINT',
+      expected: '-5',
+    },
+    {
+      name: 'a bigint payload is formatted at the declared scale',
+      value: 12345n,
+      type: 'DECIMAL(10,2)',
+      expected: '123.45',
+    },
+    {
+      name: 'UHUGEINT is unsigned and never sign-extended here',
+      value: new Uint8Array(16),
+      type: 'UHUGEINT',
+      expected: null,
+    },
+    {
+      name: 'BLOB is not decimal-like',
+      value: new Uint8Array([1, 2, 3]),
+      type: 'BLOB',
+      expected: null,
+    },
+    {
+      name: 'UUID is not decimal-like',
+      value: '123e4567',
+      type: 'UUID',
+      expected: null,
+    },
+    {
+      name: 'BIGINT is not decimal-like',
+      value: decimalBytes(125n),
+      type: 'BIGINT',
+      expected: null,
+    },
+    {
+      name: 'VARCHAR is not decimal-like',
+      value: decimalBytes(125n),
+      type: 'VARCHAR',
+      expected: null,
+    },
+    {
+      name: 'STRUCT is not a top-level decimal',
+      value: decimalBytes(125n),
+      type: 'STRUCT("a" DECIMAL(10,2))',
+      expected: null,
+    },
+    {
+      name: 'malformed type text never guesses',
+      value: decimalBytes(125n),
+      type: 'not a type at all',
+      expected: null,
+    },
+    {
+      name: 'a string value is an unrecognized shape',
+      value: '52000.00',
+      type: 'DECIMAL(10,2)',
+      expected: null,
+    },
+    {
+      name: 'null is an unrecognized shape',
+      value: null,
+      type: 'DECIMAL(10,2)',
+      expected: null,
+    },
+  ]
 
-  it('applies the bare DECIMAL default and the HUGEINT mapping', () => {
-    // DuckDB's bare DECIMAL default is (18,3).
-    expect(decimalSpecForType('DECIMAL')).toEqual({ precision: 18, scale: 3 })
-    // HUGEINT is exported as Arrow Decimal(38,0).
-    expect(decimalSpecForType('HUGEINT')).toEqual({ precision: 38, scale: 0 })
-  })
-
-  it('returns null for every other type (never guesses)', () => {
-    expect(decimalSpecForType('BIGINT')).toBeNull()
-    expect(decimalSpecForType('VARCHAR')).toBeNull()
-    expect(decimalSpecForType('BLOB')).toBeNull()
-    expect(decimalSpecForType('UHUGEINT')).toBeNull()
-    expect(decimalSpecForType('STRUCT("a" DECIMAL(10,2))')).toBeNull()
-    expect(decimalSpecForType('not a type at all')).toBeNull()
+  it.each(cases)('$name', ({ value, type, expected }) => {
+    expect(formatDecimalForParsedType(value, parseDuckDbType(type))).toBe(expected)
   })
 })
 
@@ -97,25 +194,5 @@ describe('decodeDecimal128 — exact, signed, offset-aware little-endian decode'
   it('returns null for a non-128-bit payload rather than mis-decoding it', () => {
     expect(decodeDecimal128(new Uint8Array(8), 2)).toBeNull()
     expect(decodeDecimal128(new Uint8Array(0), 2)).toBeNull()
-  })
-})
-
-describe('formatDecimalValue — type-gated, total', () => {
-  it('decodes DECIMAL and HUGEINT payloads and leaves unrelated types alone', () => {
-    expect(formatDecimalValue(decimalBytes(5_200_000n), 'DECIMAL(10,2)')).toBe('52000.00')
-    expect(formatDecimalValue(decimalBytes(1n), 'HUGEINT')).toBe('1')
-    expect(formatDecimalValue(decimalBytes(-5n), 'HUGEINT')).toBe('-5')
-    // BLOB / UHUGEINT / UUID are not decimal-like: fall through untouched.
-    // UHUGEINT is an *unsigned* integer with no scale — `uhugeint.ts` renders
-    // it exactly; the signed decimal decoder must never sign-extend it.
-    expect(formatDecimalValue(new Uint8Array([1, 2, 3]), 'BLOB')).toBeNull()
-    expect(formatDecimalValue(new Uint8Array(16), 'UHUGEINT')).toBeNull()
-    expect(formatDecimalValue('123e4567', 'UUID')).toBeNull()
-  })
-
-  it('accepts a bigint payload and rejects unrecognized shapes', () => {
-    expect(formatDecimalValue(12345n, 'DECIMAL(10,2)')).toBe('123.45')
-    expect(formatDecimalValue('52000.00', 'DECIMAL(10,2)')).toBeNull()
-    expect(formatDecimalValue(null, 'DECIMAL(10,2)')).toBeNull()
   })
 })

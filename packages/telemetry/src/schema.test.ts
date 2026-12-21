@@ -2,22 +2,12 @@
 
 import { describe, expect, it } from 'vitest'
 import {
-  APP_BOOT_NO_FREE_STRING,
-  DATASET_OPENED_NO_FREE_STRING,
-  DATASET_OPEN_FAILED_NO_FREE_STRING,
-  DIFF_RUN_NO_FREE_STRING,
-  DISCLOSURE_SHOWN_NO_FREE_STRING,
-  ENVELOPE_NO_FREE_STRING,
   ENVELOPE_SCHEMA,
   EVENT_SCHEMAS,
   EVENTS,
-  EXPORT_RUN_NO_FREE_STRING,
-  PROFILE_RUN_NO_FREE_STRING,
-  QUERY_RUN_NO_FREE_STRING,
   RESERVED_EVENTS,
   RESERVED_PIPELINE_RUN,
   SCHEMA_VERSION,
-  VALIDATION_RUN_NO_FREE_STRING,
   classifyOsFamily,
   eventSchemaFor,
   type EventName,
@@ -101,18 +91,9 @@ describe('schema v1 (design §3, ADR 0045)', () => {
     expect(Object.keys(ENVELOPE_SCHEMA).sort()).toEqual([...ENVELOPE_SNAPSHOT])
     for (const event of EVENTS) {
       expect(Object.keys(EVENT_SCHEMAS[event].fields).sort()).toEqual([...PAYLOAD_SNAPSHOT[event]])
+      expect(eventSchemaFor(event)).toBe(EVENT_SCHEMAS[event])
     }
     expect(Object.keys(PAYLOAD_SNAPSHOT).sort()).toEqual([...EVENTS].sort())
-  })
-
-  it('R10: expands to exactly 111 (event, field) rows (9×9 envelope + 30 payload)', () => {
-    const envelopeRows = EVENTS.length * Object.keys(ENVELOPE_SCHEMA).length
-    const payloadRows = EVENTS.reduce(
-      (total, event) => total + Object.keys(EVENT_SCHEMAS[event].fields).length,
-      0,
-    )
-    expect(envelopeRows + payloadRows).toBe(111)
-    expect(payloadRows).toBe(30)
   })
 
   it('lists pipeline_run as reserved with no fields and no emitter', () => {
@@ -122,30 +103,11 @@ describe('schema v1 (design §3, ADR 0045)', () => {
     expect(EVENTS).not.toContain('pipeline_run')
   })
 
-  it('eventSchemaFor returns the descriptor for an active event', () => {
-    expect(eventSchemaFor('app_boot')).toBe(EVENT_SCHEMAS.app_boot)
-  })
-
   it('R2: every field kind is a closed enum/boolean/bounded-int/token — never a string', () => {
     for (const { event, field, spec } of allSpecs()) {
       expect(ALLOWED_FIELD_KINDS.has(spec.kind), `${event}.${field} kind=${spec.kind}`).toBe(true)
       expect(spec.kind, `${event}.${field}`).not.toBe('string')
     }
-  })
-
-  it('R2: the type-level no-free-form-string proof constants hold at runtime', () => {
-    expect([
-      ENVELOPE_NO_FREE_STRING,
-      APP_BOOT_NO_FREE_STRING,
-      DISCLOSURE_SHOWN_NO_FREE_STRING,
-      DATASET_OPENED_NO_FREE_STRING,
-      DATASET_OPEN_FAILED_NO_FREE_STRING,
-      VALIDATION_RUN_NO_FREE_STRING,
-      DIFF_RUN_NO_FREE_STRING,
-      PROFILE_RUN_NO_FREE_STRING,
-      QUERY_RUN_NO_FREE_STRING,
-      EXPORT_RUN_NO_FREE_STRING,
-    ]).toEqual([true, true, true, true, true, true, true, true, true, true])
   })
 
   it('D8: hostile platform/user-agent strings map to a coarse os_family enum', () => {

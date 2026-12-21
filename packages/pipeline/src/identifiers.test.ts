@@ -14,6 +14,7 @@ const HOSTILE_NAMES = [
   'a--b',
   'ünï',
   '1',
+  'weird "quoted" key',
   '__proto__',
   'select',
   'a\nb',
@@ -22,13 +23,12 @@ const HOSTILE_NAMES = [
 ]
 
 describe('quotePortIdentifier', () => {
-  for (const name of HOSTILE_NAMES) {
-    it(`renders ${JSON.stringify(name)} exactly like @assay/validation`, () => {
-      expect(quotePortIdentifier(name)).toBe(quoteIdentifier(name))
-    })
-  }
-
-  it('double-quotes and escapes embedded quotes', () => {
-    expect(quotePortIdentifier('weird "quoted" key')).toBe('"weird ""quoted"" key"')
+  it('renders every hostile name exactly like @assay/validation', () => {
+    // The wrapper must delegate to `@assay/validation` rather than hand-rolling
+    // quoting (m4-2 injection lesson). Each assertion names its row so a
+    // failure identifies the offending name.
+    for (const name of HOSTILE_NAMES) {
+      expect(quotePortIdentifier(name), JSON.stringify(name)).toBe(quoteIdentifier(name))
+    }
   })
 })

@@ -31,10 +31,6 @@ import { useReplacementController } from './useReplacementController'
  * precedent), never imported from the modules under test.
  */
 
-/** C10's unsupported-format sentence (independent literal, never imported). */
-const UNSUPPORTED_CAUSE =
-  'The file could not be opened. This file type is not supported — open a .parquet, .csv, .jsonl or .json file.'
-
 const LIVE_BASE: OverlayBase = {
   baseAnchor: 'fv-10-100',
   overlayAnchor: 'ov-live',
@@ -321,7 +317,8 @@ describe('D02b — preparation', () => {
 
     expect(h.api().intent.kind).toBe('none')
     expect(h.api().replacementFailure).toMatchObject({
-      cause: UNSUPPORTED_CAUSE,
+      cause:
+        'The file could not be opened. This file type is not supported — open a .parquet, .csv, .jsonl or .json file.',
       detail: 'unsupported file type',
     })
     // The candidate never got past `engine/open`: no schema/rowCount read, no
@@ -393,50 +390,66 @@ describe('D02b — currency checks after every await', () => {
     expect(h.api().replacementFailure).toBeNull()
   })
 
-  it('drops the chain when the phase moves while the picked file read is pending', async () => {
-    const h = harness()
-    h.mount()
-    let release: () => void = () => undefined
-    h.state.getFileGate = new Promise<void>((resolve) => {
-      release = () => {
-        resolve()
-      }
-    })
-    h.state.picks = [CANDIDATE_FILE]
+  const PENDING_READ_ROWS: readonly {
+    readonly name: string
+    readonly path: 'open' | 'review'
+    readonly file: File
+  }[] = [
+    { name: 'open path', path: 'open', file: CANDIDATE_FILE },
+    { name: 'review path', path: 'review', file: new File(['a,b\n1,2\n'], 'review.csv') },
+  ]
 
-    act(() => {
-      h.api().beginGesture(READY_READINGS, { respectDirtyGuard: true, path: 'open' })
-    })
-    await flush(32)
+  it.each(PENDING_READ_ROWS)(
+    '$name: drops the chain when the phase moves while the picked file read is pending',
+    async ({ path, file }) => {
+      const h = harness()
+      h.mount()
+      let release: () => void = () => undefined
+      h.state.getFileGate = new Promise<void>((resolve) => {
+        release = () => {
+          resolve()
+        }
+      })
+      h.state.picks = [file]
 
-    // The picker has already resolved and its own currency check has passed:
-    // the chain is parked on `picked.source.getFile()` itself, so ONLY the
-    // check that follows that read can drop what comes next.
-    expect(h.state.pickCalls).toBe(1)
-    expect(h.state.getFileCalls).toBe(1)
-    expect(h.state.engineCalls).toEqual([])
-    expect(h.api().intent.kind).toBe('choosing')
+      act(() => {
+        h.api().beginGesture(READY_READINGS, { respectDirtyGuard: true, path })
+      })
+      await flush(32)
 
-    // Supersede the captured phase while the read is in flight, then resolve
-    // it with a perfectly valid File: a missing post-read check would go on to
-    // prepare and adopt a candidate for a session that is no longer live.
-    h.state.phase = livePhase()
-    await act(async () => {
-      release()
-      await Promise.resolve()
-    })
-    await flush(64)
+      // The picker has already resolved and its own currency check has passed:
+      // the chain is parked on `picked.source.getFile()` itself, so ONLY the
+      // check that follows that read can drop what comes next.
+      expect(h.state.pickCalls).toBe(1)
+      expect(h.state.getFileCalls).toBe(1)
+      expect(h.state.engineCalls).toEqual([])
+      expect(h.api().intent.kind).toBe('choosing')
+      expect(h.api().csvReview).toBeNull()
 
-    // No candidate work at all — no open, no schema/rowCount, no candidate
-    // grid or overlay box, no model load, no panel preload — and no adoption.
-    expect(h.state.engineCalls).toEqual([])
-    expect(h.state.candidateOverlaySource).toBeNull()
-    expect(h.state.loadCalls).toBe(0)
-    expect(h.state.preloadCalls).toBe(0)
-    expect(h.state.adoptCalls).toEqual([])
-    // And no notice claims a failure for a silently dropped stale chain.
-    expect(h.api().replacementFailure).toBeNull()
-  })
+      // Supersede the captured phase while the read is in flight, then resolve
+      // it with a perfectly valid File: a missing post-read check would go on to
+      // prepare and adopt a candidate (or mount a review) for a session that is
+      // no longer live.
+      h.state.phase = livePhase()
+      await act(async () => {
+        release()
+        await Promise.resolve()
+      })
+      await flush(64)
+
+      // No candidate work at all — no open, no schema/rowCount, no candidate
+      // grid or overlay box, no model load, no panel preload — and no adoption.
+      expect(h.state.engineCalls).toEqual([])
+      expect(h.state.candidateOverlaySource).toBeNull()
+      expect(h.state.loadCalls).toBe(0)
+      expect(h.state.preloadCalls).toBe(0)
+      expect(h.state.adoptCalls).toEqual([])
+      // The stale read mounts no review either.
+      expect(h.api().csvReview).toBeNull()
+      // And no notice claims a failure for a silently dropped stale chain.
+      expect(h.api().replacementFailure).toBeNull()
+    },
+  )
 
   it('refuses adoption when the phase moves while the panels resolve', async () => {
     const h = harness()
@@ -548,73 +561,42 @@ describe('D02b — the gesture gate and the dirty guard', () => {
 })
 
 describe('D02b — the CSV review path', () => {
-  it('mounts the review for a CSV pick without opening or previewing anything', async () => {
-    const h = harness()
-    h.mount()
-    h.state.picks = [new File(['a,b\n1,2\n'], 'review.csv')]
+  const REVIEW_PICK_ROWS: readonly {
+    readonly name: string
+    readonly file: File
+    readonly csv: boolean
+  }[] = [
+    { name: 'CSV pick', file: new File(['a,b\n1,2\n'], 'review.csv'), csv: true },
+    { name: 'non-CSV pick', file: new File(['x'], 'other.parquet'), csv: false },
+  ]
 
-    act(() => {
-      h.api().beginGesture(READY_READINGS, { respectDirtyGuard: true, path: 'review' })
-    })
-    await flush(32)
+  it.each(REVIEW_PICK_ROWS)(
+    'review control: $name mounts the review or falls through to candidate preparation',
+    async ({ file, csv }) => {
+      const h = harness()
+      h.mount()
+      h.state.picks = [file]
 
-    const review = h.api().csvReview
-    expect(review).not.toBeNull()
-    expect(review?.mode).toBe('replace')
-    expect(review?.file.name).toBe('review.csv')
-    // Acquisition is not adoption: the preview is the dialog's own call.
-    expect(h.state.engineCalls).toEqual([])
-    expect(h.state.adoptCalls).toEqual([])
-  })
+      act(() => {
+        h.api().beginGesture(READY_READINGS, { respectDirtyGuard: true, path: 'review' })
+      })
+      await flush(64)
 
-  it('falls through to candidate preparation for a non-CSV pick from the review control', async () => {
-    const h = harness()
-    h.mount()
-    h.state.picks = [new File(['x'], 'other.parquet')]
-
-    act(() => {
-      h.api().beginGesture(READY_READINGS, { respectDirtyGuard: true, path: 'review' })
-    })
-    await flush(64)
-
-    expect(h.api().csvReview).toBeNull()
-    expect(h.state.engineCalls).toEqual(['open', 'schema', 'rowCount'])
-    expect(h.state.adoptCalls).toHaveLength(1)
-  })
-
-  it('drops the review when the phase moves while the picked file read is pending', async () => {
-    const h = harness()
-    h.mount()
-    let release: () => void = () => undefined
-    h.state.getFileGate = new Promise<void>((resolve) => {
-      release = () => {
-        resolve()
+      if (csv) {
+        const review = h.api().csvReview
+        expect(review).not.toBeNull()
+        expect(review?.mode).toBe('replace')
+        expect(review?.file.name).toBe('review.csv')
+        // Acquisition is not adoption: the preview is the dialog's own call.
+        expect(h.state.engineCalls).toEqual([])
+        expect(h.state.adoptCalls).toEqual([])
+      } else {
+        expect(h.api().csvReview).toBeNull()
+        expect(h.state.engineCalls).toEqual(['open', 'schema', 'rowCount'])
+        expect(h.state.adoptCalls).toHaveLength(1)
       }
-    })
-    h.state.picks = [new File(['a,b\n1,2\n'], 'review.csv')]
-
-    act(() => {
-      h.api().beginGesture(READY_READINGS, { respectDirtyGuard: true, path: 'review' })
-    })
-    await flush(32)
-
-    // Parked on the file read, after the picker's own currency check passed.
-    expect(h.state.getFileCalls).toBe(1)
-    expect(h.api().csvReview).toBeNull()
-
-    h.state.phase = livePhase()
-    await act(async () => {
-      release()
-      await Promise.resolve()
-    })
-    await flush(32)
-
-    // The stale read mounts no review, opens nothing and adopts nothing.
-    expect(h.api().csvReview).toBeNull()
-    expect(h.state.engineCalls).toEqual([])
-    expect(h.state.adoptCalls).toEqual([])
-    expect(h.api().replacementFailure).toBeNull()
-  })
+    },
+  )
 
   it('previews through the engine port without adopting, and Stop says "stopped"', async () => {
     const h = harness()

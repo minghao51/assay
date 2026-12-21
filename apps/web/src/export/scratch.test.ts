@@ -32,27 +32,50 @@ function directory(entries: Record<string, ScratchDirectoryHandle | ScratchFileH
   }
 }
 
+/** A fresh scratch tree for each row: one nested directory with two files. */
+function scratchScope(): ScratchScope {
+  const exports = directory({
+    'assay-export-1.csv': fakeFile([1, 2, 3]),
+    'x.jsonl': fakeFile([9]),
+  })
+  return fakeScope({ '': directory({ 'assay-exports': exports }) })
+}
+
+const READ_ROWS: readonly {
+  readonly name: string
+  readonly path: string
+  readonly bytes?: readonly number[]
+  readonly error?: string
+}[] = [
+  {
+    name: 'reads the bytes at a nested relative path',
+    path: 'assay-exports/assay-export-1.csv',
+    bytes: [1, 2, 3],
+  },
+  {
+    name: 'tolerates leading/trailing slashes',
+    path: '/assay-exports/x.jsonl/',
+    bytes: [9],
+  },
+  {
+    name: 'resolves nothing it cannot see',
+    path: 'assay-exports/missing.jsonl',
+    error: 'no file missing.jsonl',
+  },
+  {
+    name: 'rejects an empty path instead of fabricating bytes',
+    path: '///',
+    error: 'the export path was empty',
+  },
+]
+
 describe('readOpfsBytes — navigates the engine scratch path', () => {
-  it('reads the bytes at a nested relative path', async () => {
-    const exports = directory({
-      'assay-export-1.csv': fakeFile([1, 2, 3]),
-    })
-    const scope = fakeScope({ '': directory({ 'assay-exports': exports }) })
-    const bytes = await readOpfsBytes('assay-exports/assay-export-1.csv', scope)
-    expect(Array.from(bytes)).toEqual([1, 2, 3])
-  })
-
-  it('tolerates leading/trailing slashes but resolves nothing it cannot see', async () => {
-    const exports = directory({ 'x.jsonl': fakeFile([9]) })
-    const scope = fakeScope({ '': directory({ 'assay-exports': exports }) })
-    expect(Array.from(await readOpfsBytes('/assay-exports/x.jsonl/', scope))).toEqual([9])
-    await expect(readOpfsBytes('assay-exports/missing.jsonl', scope)).rejects.toThrow(
-      'no file missing.jsonl',
-    )
-  })
-
-  it('rejects an empty path instead of fabricating bytes', async () => {
-    const scope = fakeScope({ '': directory({}) })
-    await expect(readOpfsBytes('///', scope)).rejects.toThrow('the export path was empty')
+  it.each(READ_ROWS)('$name', async (row) => {
+    if (row.error !== undefined) {
+      await expect(readOpfsBytes(row.path, scratchScope())).rejects.toThrow(row.error)
+      return
+    }
+    const bytes = await readOpfsBytes(row.path, scratchScope())
+    expect(Array.from(bytes)).toEqual(row.bytes)
   })
 })

@@ -108,71 +108,75 @@ describe('parseCsvOptions — accepted vocabulary', () => {
 })
 
 describe('parseCsvOptions — refusals before dispatch (EW-03D §2.3, ADR 0049 item 3)', () => {
-  it('refuses unknown keys with the key named, never the value', () => {
-    expect(parseCsvOptions({ totally_made_up: 'x' }, 'preview')).toEqual({
-      ok: false,
-      reason: 'unsupported CSV option: totally_made_up',
-    })
-  })
-
-  it('refuses the whole deferred list (ADR 0049 item 2)', () => {
-    const deferred = [
-      'strict_mode',
-      'null_padding',
-      'parallel',
-      'encoding',
-      'compression',
-      'max_line_size',
-      'buffer_size',
-      'decimal_separator',
-      'thousands',
-    ]
-    for (const key of deferred) {
-      const parsed = parseCsvOptions({ [key]: true }, 'preview')
-      expect(parsed.ok).toBe(false)
-      if (parsed.ok) continue
-      expect(parsed.reason).toContain(key)
-    }
-  })
-
-  it('refuses the refused-always list — no silent row-skip, no rejects tables, no sniff control', () => {
-    const refused = [
-      'ignore_errors',
-      'store_rejects',
-      'rejects_scan',
-      'rejects_table',
-      'rejects_limit',
-      'delimiter', // the installed build has no such parameter (B4/L7)
-      'separator',
-      'filename',
-      'union_by_name',
-      'hive_partitioning',
-      'hive_types',
-      'hive_types_autocast',
-      'files_to_sniff',
-      'column_names',
-      'names',
-      'normalize_names',
-      'force_match',
-      'auto_detect',
-      'auto_type_candidates',
-    ]
-    for (const key of refused) {
-      const parsed = parseCsvOptions({ [key]: true }, 'preview')
-      expect(parsed.ok, key).toBe(false)
-      if (parsed.ok) continue
-      expect(parsed.reason.startsWith('refused CSV option:'), key).toBe(true)
-    }
-  })
-
-  it('refuses both alias spellings at once as ambiguous', () => {
-    expect(parseCsvOptions({ delim: ',', sep: ';' }, 'preview')).toMatchObject({ ok: false })
-    expect(
-      parseCsvOptions({ columns: { v: 'VARCHAR' }, types: { v: 'BIGINT' } }, 'preview'),
-    ).toMatchObject({
-      ok: false,
-    })
-  })
+  const DEFERRED = [
+    'strict_mode',
+    'null_padding',
+    'parallel',
+    'encoding',
+    'compression',
+    'max_line_size',
+    'buffer_size',
+    'decimal_separator',
+    'thousands',
+  ]
+  const REFUSED = [
+    'ignore_errors',
+    'store_rejects',
+    'rejects_scan',
+    'rejects_table',
+    'rejects_limit',
+    'delimiter', // the installed build has no such parameter (B4/L7)
+    'separator',
+    'filename',
+    'union_by_name',
+    'hive_partitioning',
+    'hive_types',
+    'hive_types_autocast',
+    'files_to_sniff',
+    'column_names',
+    'names',
+    'normalize_names',
+    'force_match',
+    'auto_detect',
+    'auto_type_candidates',
+  ]
+  type RefusalRow = readonly [string, Record<string, unknown>, string]
+  const REFUSAL_ROWS: readonly RefusalRow[] = [
+    // Unknown keys name the key, never the value.
+    ['unknown key', { totally_made_up: 'x' }, 'unsupported CSV option: totally_made_up'],
+    // The whole DEFERRED list (ADR 0049 item 2) keeps its own deferred
+    // classification — never collapsed into "unsupported" — and names the key.
+    ...DEFERRED.map((key): RefusalRow => [
+      `deferred ${key}`,
+      { [key]: true },
+      `CSV option ${key} is deferred and cannot be set yet (ADR 0049)`,
+    ]),
+    // The REFUSED-ALWAYS list: no silent row-skip, no rejects tables, no sniff
+    // control; the reason carries the refused-always prefix.
+    ...REFUSED.map((key): RefusalRow => [
+      `refused-always ${key}`,
+      { [key]: true },
+      `refused CSV option: ${key}`,
+    ]),
+    // Both alias spellings at once are ambiguous (never a silent pick), and the
+    // refusal names both spellings.
+    [
+      'ambiguous delim + sep alias',
+      { delim: ',', sep: ';' },
+      'CSV options sep and delim cannot both be set',
+    ],
+    [
+      'ambiguous columns + types alias',
+      { columns: { v: 'VARCHAR' }, types: { v: 'BIGINT' } },
+      'CSV options types and columns cannot both be set',
+    ],
+  ]
+  it.each(REFUSAL_ROWS)(
+    'refuses %s with the key named, never the value',
+    (_label, input, reason) => {
+      expect(parseCsvOptions(input, 'preview')).toEqual({ ok: false, reason })
+    },
+  )
 
   it('refuses non-object option payloads and non-object column maps', () => {
     expect(parseCsvOptions(null, 'preview').ok).toBe(false)
@@ -181,41 +185,58 @@ describe('parseCsvOptions — refusals before dispatch (EW-03D §2.3, ADR 0049 i
     expect(parseCsvOptions({ columns: 'VARCHAR' }, 'preview').ok).toBe(false)
   })
 
-  it('refuses bad scalar values with the key named (values never echoed)', () => {
-    expect(parseCsvOptions({ header: 'yes' }, 'preview')).toEqual({
-      ok: false,
-      reason: 'CSV option header must be a boolean',
-    })
-    expect(parseCsvOptions({ skip: -1 }, 'preview')).toMatchObject({ ok: false })
-    expect(parseCsvOptions({ skip: 1.5 }, 'preview')).toMatchObject({ ok: false })
-    expect(parseCsvOptions({ sample_size: -2 }, 'preview')).toMatchObject({ ok: false })
-    expect(parseCsvOptions({ sample_size: Number.MAX_SAFE_INTEGER + 1 }, 'preview')).toMatchObject({
-      ok: false,
-    })
-    const tooLong = 'd'.repeat(MAX_CSV_OPTION_VALUE_CODE_POINTS + 1)
-    expect(parseCsvOptions({ delim: tooLong }, 'preview').ok).toBe(false)
-  })
-
-  it('bounds the declared-columns map and validates every type expression', () => {
-    expect(parseCsvOptions({ columns: {} }, 'preview')).toMatchObject({ ok: false })
-    const tooMany: Record<string, string> = {}
-    for (let i = 0; i <= MAX_CSV_TYPE_COLUMNS; i += 1) tooMany[`c${i}`] = 'VARCHAR'
-    expect(parseCsvOptions({ columns: tooMany }, 'preview').ok).toBe(false)
-    // The injection-shaped type value of the m4-2 review must not pass here either.
-    expect(
-      parseCsvOptions(
-        {
-          columns: {
-            v: 'VARCHAR) AS "c" FROM (...) ); CREATE TABLE assay_injected AS SELECT 31337; --',
-          },
+  const tooLongValue = 'd'.repeat(MAX_CSV_OPTION_VALUE_CODE_POINTS + 1)
+  const tooManyColumns: Record<string, string> = {}
+  for (let i = 0; i <= MAX_CSV_TYPE_COLUMNS; i += 1) tooManyColumns[`c${i}`] = 'VARCHAR'
+  it.each([
+    ['header non-boolean', { header: 'yes' }, 'CSV option header must be a boolean'],
+    ['negative skip', { skip: -1 }, 'CSV option skip must be a non-negative safe integer'],
+    ['fractional skip', { skip: 1.5 }, 'CSV option skip must be a non-negative safe integer'],
+    [
+      'sample_size below -1',
+      { sample_size: -2 },
+      'CSV option sample_size must be a non-negative safe integer',
+    ],
+    [
+      'sample_size above the safe range',
+      { sample_size: Number.MAX_SAFE_INTEGER + 1 },
+      'CSV option sample_size must be a non-negative safe integer',
+    ],
+    [
+      'over-long string option value',
+      { delim: tooLongValue },
+      `CSV option delim must be a string of at most ${MAX_CSV_OPTION_VALUE_CODE_POINTS} code points`,
+    ],
+    [
+      'empty declared-columns map',
+      { columns: {} },
+      'CSV option columns must declare at least one column',
+    ],
+    [
+      'too many declared columns',
+      { columns: tooManyColumns },
+      `CSV option columns declares too many columns (limit ${MAX_CSV_TYPE_COLUMNS})`,
+    ],
+    [
+      'injection-shaped type value',
+      {
+        columns: {
+          v: 'VARCHAR) AS "c" FROM (...) ); CREATE TABLE assay_injected AS SELECT 31337; --',
         },
-        'preview',
-      ),
-    ).toMatchObject({ ok: false })
-    expect(parseCsvOptions({ columns: { v: 'DECIMAL(1,2,3)' } }, 'preview')).toMatchObject({
-      ok: false,
-    })
-  })
+      },
+      'CSV option columns.v is not a valid engine type expression',
+    ],
+    [
+      'malformed DECIMAL arity',
+      { columns: { v: 'DECIMAL(1,2,3)' } },
+      'CSV option columns.v is not a valid engine type expression',
+    ],
+  ] as ReadonlyArray<readonly [string, Record<string, unknown>, string]>)(
+    'refuses a bad scalar or declared-columns value (%s) with the key named',
+    (_label, input, reason) => {
+      expect(parseCsvOptions(input, 'preview')).toEqual({ ok: false, reason })
+    },
+  )
 })
 
 // ---- composition: SQL only from engine names + quoted literals + the closed vocabulary ----
@@ -275,13 +296,6 @@ describe('csvSniffSql — the sniff receives inference options, not declarations
     )
     expect(csvSniffSql('preview_p1', {})).toBe("SELECT * FROM sniff_csv('preview_p1')")
   })
-
-  it('the sniffer Prompt is never composed into SQL by this module', () => {
-    // The module has no API that takes or returns executable SQL from sniff
-    // output: sniffSql's arguments are the option set only. Pinned behaviourally:
-    // whatever the sniffer might report, the composed sniff stays name-only.
-    expect(csvSniffSql('p1', {})).toBe("SELECT * FROM sniff_csv('p1')")
-  })
 })
 
 describe('csvCreateViewSql — the options-aware adoption view', () => {
@@ -293,22 +307,18 @@ describe('csvCreateViewSql — the options-aware adoption view', () => {
 })
 
 describe('effectiveCsvOptions — disclosure of what was actually composed', () => {
-  it('echoes exactly the set options, canonically, JSON-able', () => {
+  it('echoes exactly the set options, canonically, deep-copied, and empty for the bare scan', () => {
     expect(effectiveCsvOptions({ delim: ';', header: true })).toEqual({ header: true, delim: ';' })
     expect(effectiveCsvOptions({ sample_size: -1, all_varchar: true })).toEqual({
       all_varchar: true,
       sample_size: -1,
     })
-  })
-
-  it('deep-copies the declared-columns map (the response must not alias the caller)', () => {
+    // The response must not alias the caller's declared-columns map.
     const columns = { v: 'VARCHAR' }
     const effective = effectiveCsvOptions({ columns })
     expect(effective.columns).toEqual(columns)
     expect(effective.columns).not.toBe(columns)
-  })
-
-  it('an empty option set discloses an empty effective set (the bare scan)', () => {
+    // An empty option set discloses an empty effective set (the bare scan).
     expect(effectiveCsvOptions({})).toEqual({})
   })
 })
@@ -401,10 +411,12 @@ describe('csvScanRelationSql against real DuckDB (CLI control; D15: comparison o
   it.skipIf(!hasDuckDbCli)('the composed semicolon scan reads the ; dialect via delim', () => {
     const options = parseCsvOptions({ delim: ';', header: true }, 'preview')
     if (!options.ok) throw new Error('fixture options must parse')
+    // Selecting the `name`/`score` columns only resolves when the `;` dialect
+    // actually took effect (a row count alone would pass without `delim`).
     const out = runCli(
-      `SELECT count(*) AS n FROM ${csvScanRelationSql(tmpFixturePath('semicolon.csv'), options.options)}`,
+      `SELECT name FROM ${csvScanRelationSql(tmpFixturePath('semicolon.csv'), options.options)} WHERE score = 22`,
     )
-    expect(out).toContain('2')
+    expect(out).toContain('braedon')
   })
 
   it.skipIf(!hasDuckDbCli)(
@@ -422,8 +434,9 @@ describe('csvScanRelationSql against real DuckDB (CLI control; D15: comparison o
   it.skipIf(!hasDuckDbCli)('the sample SQL is bounded by its LIMIT (a sample, not a scan)', () => {
     const options = parseCsvOptions({}, 'preview')
     if (!options.ok) throw new Error('fixture options must parse')
-    const out = runCli(csvSampleSql(tmpFixturePath('late-bad-row.csv'), options.options, 5))
+    const sample = csvSampleSql(tmpFixturePath('late-bad-row.csv'), options.options, 5)
+    const out = runCli(`SELECT 'rows:' || count(*) AS counted FROM (${sample})`)
     // 5 data rows past the header; the late bad token (last line) is not read.
-    expect(out).toContain('5')
+    expect(out).toContain('rows:5')
   })
 })

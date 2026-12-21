@@ -249,60 +249,95 @@ describe('filter-to-failures honesty (bounded sets + expressibility)', () => {
   const report = buildValidationReport(planA(), resultA(), CONTRACT_A)
   const byId = new Map(report.rows.map((row) => [row.ruleId, row]))
 
-  it('offers a ready predicate for the five single-column rule kinds', () => {
-    expect(byId.get('columns[0].required')?.filter).toEqual({ kind: 'ready', predicate: 'IS NULL' })
-    expect(byId.get('columns[2].max')?.filter).toEqual({ kind: 'ready', predicate: '> 500' })
-    expect(byId.get('columns[1].allowed-values')?.filter).toEqual({
-      kind: 'ready',
-      predicate: `IS NOT NULL AND "region" NOT IN ('EMEA', 'APAC', 'US')`,
-    })
+  const parsedRules = parseContract(`format: v1
+name: r
+version: 1
+columns:
+  - name: region
+    type: VARCHAR
+    allowed-values: []
+    regex: '^[A-Z]{2}$'
+  - name: amount
+    type: BIGINT
+    min: 1
+    max: 500
+`)
+  if (!parsedRules.ok) throw new Error('rules fixture failed to parse')
+  const RULE_CONTRACT = parsedRules.contract
+  const contractPredicate = (ruleId: string, column: string): string | null =>
+    failureFilterPredicate(contractRuleFor(ruleId, RULE_CONTRACT)!, column)
+
+  it.each<[string, () => unknown, unknown]>([
+    [
+      'required (report row)',
+      () => byId.get('columns[0].required')?.filter,
+      { kind: 'ready', predicate: 'IS NULL' },
+    ],
+    ['min (contract helper)', () => contractPredicate('columns[1].min', 'amount'), '< 1'],
+    [
+      'max (report row)',
+      () => byId.get('columns[2].max')?.filter,
+      { kind: 'ready', predicate: '> 500' },
+    ],
+    [
+      'allowed-values (report row)',
+      () => byId.get('columns[1].allowed-values')?.filter,
+      {
+        kind: 'ready',
+        predicate: `IS NOT NULL AND "region" NOT IN ('EMEA', 'APAC', 'US')`,
+      },
+    ],
+    [
+      'allowed-values empty list (contract helper)',
+      () => contractPredicate('columns[0].allowed-values', 'region'),
+      'IS NOT NULL',
+    ],
+    [
+      'regex (contract helper)',
+      () => contractPredicate('columns[0].regex', 'region'),
+      `IS NOT NULL AND NOT regexp_full_match("region", '^[A-Z]{2}$')`,
+    ],
+  ])('offers the ready predicate — %s', (_label, actual, expected) => {
+    expect(actual()).toEqual(expected)
+    expect(contractRuleFor('columns[1].allowed-values', CONTRACT_A)?.key).toBe('allowed-values')
+    expect(contractRuleFor('dataset.min-rows', CONTRACT_A)).toBeNull()
   })
 
   it('refuses unique honestly even when the sample set is complete', () => {
     expect(byId.get('columns[0].unique')?.filter).toEqual({ kind: 'not-expressible' })
   })
 
-  it('marks passing rules clean (no control)', () => {
-    expect(byId.get('columns[1].required')?.filter).toEqual({ kind: 'clean' })
-    expect(byId.get('dataset.min-rows')?.filter).toEqual({ kind: 'clean' })
+  it.each<[string, string]>([
+    ['passing row rule', 'columns[1].required'],
+    ['dataset fact', 'dataset.min-rows'],
+  ])('marks %s clean (no control)', (_label, ruleId) => {
+    expect(byId.get(ruleId)?.filter).toEqual({ kind: 'clean' })
   })
 
-  it('marks a partial sample set partial and renders the honest copy', () => {
-    const result = resultA()
-    const partial = result.rules.map((rule) =>
-      rule.ruleId === 'columns[1].allowed-values'
-        ? {
-            ...rule,
-            failCount: 110,
-            failPercent: 92,
-            sampleFailures: Array.from({ length: 100 }, (_, index) => ({
-              rowKey: `base:anchor#${String(index)}`,
-              value: 'XX',
-            })),
-          }
-        : rule,
-    )
-    const report = buildValidationReport(planA(), { ...result, rules: partial }, CONTRACT_A)
-    const row = report.rows.find((candidate) => candidate.ruleId === 'columns[1].allowed-values')
-    expect(row?.samplesComplete).toBe(false)
-    expect(row?.filter).toEqual({ kind: 'partial', samplesReturned: 100, failCount: 110 })
-    expect(partialFilterCopy(100, 110)).toBe(
+  it.each<[string, number, string]>([
+    [
+      'marks a partial sample set partial and renders the honest copy at 110/100',
+      110,
       'Sample is partial — 100 of 110 violations were returned, ' +
         'so filtering could hide unfound ones. Export the failure report instead.',
-    )
-  })
-
-  it('pins the completeness bound exclusively: failCount = returned + 1 is already partial', () => {
-    // The minimal realistic partial case (the engine clamps samples at 100,
-    // so 101 failures is the first count a clamp would truncate). An
-    // off-by-one like `failCount <= samples.length + 1` must fail here, not
-    // only at distance-10 shapes.
+    ],
+    [
+      // The completeness bound is exclusive: failCount = returned + 1 is already
+      // partial (the engine clamps samples at 100, so 101 is the first count a
+      // clamp would truncate). An off-by-one like `failCount <= samples.length
+      // + 1` must fail here, not only at distance-10 shapes.
+      'pins the completeness bound exclusively: failCount = returned + 1 is already partial',
+      101,
+      'Sample is partial — 100 of 101 violations were returned, ' +
+        'so filtering could hide unfound ones. Export the failure report instead.',
+    ],
+  ])('%s', (_label, failCount, expectedCopy) => {
     const result = resultA()
-    const boundary = result.rules.map((rule) =>
+    const rules = result.rules.map((rule) =>
       rule.ruleId === 'columns[1].allowed-values'
         ? {
             ...rule,
-            failCount: 101,
+            failCount,
             failPercent: 92,
             sampleFailures: Array.from({ length: 100 }, (_, index) => ({
               rowKey: `base:anchor#${String(index)}`,
@@ -311,44 +346,11 @@ describe('filter-to-failures honesty (bounded sets + expressibility)', () => {
           }
         : rule,
     )
-    const report = buildValidationReport(planA(), { ...result, rules: boundary }, CONTRACT_A)
+    const report = buildValidationReport(planA(), { ...result, rules }, CONTRACT_A)
     const row = report.rows.find((candidate) => candidate.ruleId === 'columns[1].allowed-values')
     expect(row?.samplesComplete).toBe(false)
-    expect(row?.filter).toEqual({ kind: 'partial', samplesReturned: 100, failCount: 101 })
-  })
-
-  it('mirrors the compiler violation predicates through the same literal helpers', () => {
-    const ref = contractRuleFor('columns[1].allowed-values', CONTRACT_A)
-    expect(ref?.key).toBe('allowed-values')
-    expect(failureFilterPredicate(ref!, 'region')).toBe(
-      `IS NOT NULL AND "region" NOT IN ('EMEA', 'APAC', 'US')`,
-    )
-    // An empty allowed-values list fails every non-NULL value.
-    const emptyList = contractRuleFor('columns[1].allowed-values', {
-      ...CONTRACT_A,
-      columns: CONTRACT_A.columns.map((entry) =>
-        entry.name === 'region' ? { ...entry, allowedValues: [] } : entry,
-      ),
-    })
-    expect(failureFilterPredicate(emptyList!, 'region')).toBe('IS NOT NULL')
-    // Regex mirrors regexp_full_match; dataset rules have no contract entry.
-    const regexContract = `format: v1
-name: r
-version: 1
-columns:
-  - name: region
-    type: VARCHAR
-    regex: '^[A-Z]{2}$'
-`
-    const parsed = parseContract(regexContract)
-    expect(parsed.ok).toBe(true)
-    if (parsed.ok) {
-      const ref = contractRuleFor('columns[0].regex', parsed.contract)
-      expect(failureFilterPredicate(ref!, 'region')).toBe(
-        `IS NOT NULL AND NOT regexp_full_match("region", '^[A-Z]{2}$')`,
-      )
-    }
-    expect(contractRuleFor('dataset.min-rows', CONTRACT_A)).toBeNull()
+    expect(row?.filter).toEqual({ kind: 'partial', samplesReturned: 100, failCount })
+    expect(partialFilterCopy(100, failCount)).toBe(expectedCopy)
   })
 
   it('disables for aggregate semantics with pointed copy, not an approximation', () => {
@@ -385,44 +387,50 @@ describe('resolveRowKeyIndex (jump-to-row targeting)', () => {
     baseRowCount: 7,
   }
 
-  it('fast path: an untouched base view resolves a base key to its ordinal', () => {
-    const folded = foldOverlay(base, [])
-    const resolution = resolveRowKeyIndex(base, folded.state, 'base:b-anchor#2')
-    expect(resolution).toEqual({ kind: 'resolved', rowIndex: 2 })
-  })
-
-  it('resolves through tombstones and live inserts via the effective order', () => {
-    const ops: EditOp[] = [
-      { kind: 'row-delete', rowId: 'base:b-anchor#1' as RowId },
-      {
-        kind: 'row-insert',
-        rowId: 'ins:o-anchor#0' as RowId,
-        position: { kind: 'end' },
-        values: new Map(),
-      },
+  it.each<
+    [
+      string,
+      EditOp[],
+      Array<[string, { kind: 'resolved'; rowIndex: number } | { kind: 'missing' }]>,
     ]
+  >([
+    [
+      'fast path: an untouched base view resolves a base key to its ordinal',
+      [],
+      [['base:b-anchor#2', { kind: 'resolved', rowIndex: 2 }]],
+    ],
+    [
+      'resolves through tombstones and live inserts via the effective order',
+      [
+        { kind: 'row-delete', rowId: 'base:b-anchor#1' as RowId },
+        {
+          kind: 'row-insert',
+          rowId: 'ins:o-anchor#0' as RowId,
+          position: { kind: 'end' },
+          values: new Map(),
+        },
+      ],
+      // After deleting base #1: rows 0, 2..6 remain (inserts come after).
+      [
+        ['base:b-anchor#0', { kind: 'resolved', rowIndex: 0 }],
+        ['base:b-anchor#2', { kind: 'resolved', rowIndex: 1 }],
+        ['ins:o-anchor#0', { kind: 'resolved', rowIndex: 6 }],
+      ],
+    ],
+    [
+      'reports a deleted (tombstoned) or foreign key as missing — honestly',
+      [{ kind: 'row-delete', rowId: 'base:b-anchor#1' as RowId }],
+      [
+        ['base:b-anchor#1', { kind: 'missing' }],
+        ['not-a-key', { kind: 'missing' }],
+        ['base:b-anchor#99', { kind: 'missing' }],
+      ],
+    ],
+  ])('resolveRowKeyIndex — %s', (_label, ops, cases) => {
     const folded = foldOverlay(base, ops)
-    // After deleting base #1: rows 0, 2..6 remain (inserts come after).
-    expect(resolveRowKeyIndex(base, folded.state, 'base:b-anchor#0')).toEqual({
-      kind: 'resolved',
-      rowIndex: 0,
-    })
-    expect(resolveRowKeyIndex(base, folded.state, 'base:b-anchor#2')).toEqual({
-      kind: 'resolved',
-      rowIndex: 1,
-    })
-    expect(resolveRowKeyIndex(base, folded.state, 'ins:o-anchor#0')).toEqual({
-      kind: 'resolved',
-      rowIndex: 6,
-    })
-  })
-
-  it('reports a deleted (tombstoned) or foreign key as missing — honestly', () => {
-    const ops: EditOp[] = [{ kind: 'row-delete', rowId: 'base:b-anchor#1' as RowId }]
-    const folded = foldOverlay(base, ops)
-    expect(resolveRowKeyIndex(base, folded.state, 'base:b-anchor#1')).toEqual({ kind: 'missing' })
-    expect(resolveRowKeyIndex(base, folded.state, 'not-a-key')).toEqual({ kind: 'missing' })
-    expect(resolveRowKeyIndex(base, folded.state, 'base:b-anchor#99')).toEqual({ kind: 'missing' })
+    for (const [key, expected] of cases) {
+      expect(resolveRowKeyIndex(base, folded.state, key)).toEqual(expected)
+    }
   })
 })
 
@@ -458,23 +466,36 @@ describe('compareReportRules is a total order (mutation-resistant tiebreaks)', (
     ...overdides,
   })
 
-  it('ranks failing over passing regardless of share', () => {
-    expect(compareReportRules(row({ failCount: 1 }), row({ failCount: 0, failPercent: 99 }))).toBe(
+  it.each<
+    [
+      string,
+      Parameters<typeof compareReportRules>[0],
+      Parameters<typeof compareReportRules>[0],
+      number,
+    ]
+  >([
+    [
+      'ranks failing over passing regardless of share',
+      row({ failCount: 1 }),
+      row({ failCount: 0, failPercent: 99 }),
       -1,
-    )
-  })
-  it('ranks dataset facts over row rules within a group', () => {
-    expect(compareReportRules(row({ outcome: 'dataset-fact' }), row({}))).toBe(-1)
-  })
-  it('breaks percent ties by ruleId ascending', () => {
-    expect(
-      compareReportRules(row({ ruleId: 'columns[1].a' }), row({ ruleId: 'columns[1].b' })),
-    ).toBe(-1)
-    expect(
-      compareReportRules(row({ ruleId: 'columns[1].b' }), row({ ruleId: 'columns[1].a' })),
-    ).toBe(1)
-  })
-  it('is reflexive', () => {
-    expect(compareReportRules(row({}), row({}))).toBe(0)
+    ],
+    [
+      'ranks dataset facts over row rules within a group',
+      row({ outcome: 'dataset-fact' }),
+      row({}),
+      -1,
+    ],
+    [
+      'breaks percent ties by ruleId ascending',
+      row({ ruleId: 'columns[1].a' }),
+      row({ ruleId: 'columns[1].b' }),
+      -1,
+    ],
+    ['is reflexive', row({}), row({}), 0],
+  ])('%s', (_label, a, b, expected) => {
+    expect(compareReportRules(a, b)).toBe(expected)
+    // Antisymmetry: the reverse comparison is the negation (reflexive stays 0).
+    expect(compareReportRules(b, a)).toBe(expected === 0 ? 0 : -expected)
   })
 })

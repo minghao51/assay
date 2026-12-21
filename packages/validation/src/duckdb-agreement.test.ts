@@ -17,7 +17,7 @@ import type { PlannedRule, ValidationPlan } from './plan'
  * name — which is why the m5-1 review demanded execution evidence, not
  * checker opinion. These pins run every compiled query against the pinned
  * CLI (v1.5.5) and assert violation counts, including the review's two
- * probes:
+ * probes (rows in the collision matrix below):
  *
  * - `unique` over a column named `assay_occurrences` with data [1,1,2] →
  *   **TWO** violations (the old plan's alias collided with the source
@@ -69,22 +69,32 @@ function contractOf(columns: readonly ColumnRuleSet[]): ContractV1 {
  * Compile one rule over one column and execute BOTH the per-rule query and
  * the summary arm against the same table; asserts both report the expected
  * violation count and agree with each other (the m5-2 pin, exercised now).
+ * Returns the last rule's rows and the summary rows for the review probes'
+ * richer evidence assertions.
  */
 function assertCounts(
   table: string,
   column: ColumnRuleSet,
   schemaType: string,
   expected: number,
-): void {
+): {
+  readonly lastRule: PlannedRule | undefined
+  readonly lastRows: readonly Row[]
+  readonly summaryRows: readonly Row[]
+} {
   const result = compileContract(contractOf([column]), [{ name: column.name, type: schemaType }], {
     relation: table,
   })
   expect(result.ok, JSON.stringify(result).slice(0, 300)).toBe(true)
-  if (!result.ok) return
+  if (!result.ok) return { lastRule: undefined, lastRows: [], summaryRows: [] }
   const plan: ValidationPlan = result.plan
   expect(plan.rules.length).toBeGreaterThanOrEqual(1)
+  let lastRule: PlannedRule | undefined
+  let lastRows: readonly Row[] = []
   for (const rule of plan.rules as readonly PlannedRule[]) {
     const rows = query(rule.sql)
+    lastRule = rule
+    lastRows = rows
     const got = failCountOf(rows)
     expect(got, `${rule.ruleId} per-rule count (sql below)\n${rule.sql}`).toBe(expected)
   }
@@ -95,10 +105,11 @@ function assertCounts(
     expect(got, `summary count for ${ruleId}`).toBe(expected)
   }
   expect(summaryRows).toHaveLength(plan.rules.length)
+  return { lastRule, lastRows, summaryRows }
 }
 
 describe.skipIf(!hasDuckDbCli)(
-  'plan execution vs DuckDB 1.5.5 — the review probes (pinned CLI)',
+  'plan execution vs DuckDB 1.5.5 — version and the alias-collision matrix (pinned CLI)',
   () => {
     afterAll(() => {
       rmSync(DB_PATH, { force: true })
@@ -109,222 +120,205 @@ describe.skipIf(!hasDuckDbCli)(
       expect(version).toMatch(/v1\.5\./)
     })
 
-    it('review probe 1 — unique over assay_occurrences [1,1,2] reports TWO violations', () => {
-      exec('CREATE TABLE probe1 (assay_occurrences INTEGER);')
-      exec('INSERT INTO probe1 VALUES (1), (1), (2);')
-      // per-rule and summary, asserted separately for exact evidence
-      const result = compileContract(
-        contractOf([{ name: 'assay_occurrences', unique: true }]),
-        [{ name: 'assay_occurrences', type: 'INTEGER' }],
-        { relation: 'probe1' },
+    interface MatrixCase {
+      readonly label: string
+      readonly table: string
+      readonly ddl: string
+      readonly dml: string
+      readonly column: ColumnRuleSet
+      readonly schemaType: string
+      readonly expected: number
+      /** The review probes additionally pin the sample rows and rule kind. */
+      readonly probe?: 'unique' | 'required-upper'
+    }
+
+    // Each case: a table whose column collides with a plan alias, data
+    // engineered so the rule is violated exactly `expected` times.
+    const cases: readonly MatrixCase[] = [
+      // result-shape names of the per-rule queries
+      {
+        label: 'required over assay_row_ordinal (exact alias)',
+        table: 't_required_assay_row_ordinal',
+        ddl: 'CREATE TABLE t_required_assay_row_ordinal (assay_row_ordinal INTEGER);',
+        dml: 'INSERT INTO t_required_assay_row_ordinal VALUES (NULL), (9);',
+        column: { name: 'assay_row_ordinal', required: true },
+        schemaType: 'INTEGER',
+        expected: 1,
+      },
+      {
+        label: 'required over ASSAY_ROW_ORDINAL (case-variant alias) — review probe 2',
+        table: 't_required_upper',
+        ddl: 'CREATE TABLE t_required_upper ("ASSAY_ROW_ORDINAL" INTEGER);',
+        dml: 'INSERT INTO t_required_upper VALUES (NULL), (9);',
+        column: { name: 'ASSAY_ROW_ORDINAL', required: true },
+        schemaType: 'INTEGER',
+        expected: 1,
+        probe: 'required-upper',
+      },
+      {
+        label: 'required over assay_value',
+        table: 't_required_assay_value',
+        ddl: 'CREATE TABLE t_required_assay_value (assay_value VARCHAR);',
+        dml: "INSERT INTO t_required_assay_value VALUES (NULL), ('x');",
+        column: { name: 'assay_value', required: true },
+        schemaType: 'VARCHAR',
+        expected: 1,
+      },
+      {
+        label: 'required over total_rows',
+        table: 't_required_total_rows',
+        ddl: 'CREATE TABLE t_required_total_rows (total_rows INTEGER);',
+        dml: 'INSERT INTO t_required_total_rows VALUES (NULL), (3);',
+        column: { name: 'total_rows', required: true },
+        schemaType: 'INTEGER',
+        expected: 1,
+      },
+      {
+        label: 'required over fail_count',
+        table: 't_required_fail_count',
+        ddl: 'CREATE TABLE t_required_fail_count (fail_count INTEGER);',
+        dml: 'INSERT INTO t_required_fail_count VALUES (1), (NULL);',
+        column: { name: 'fail_count', required: true },
+        schemaType: 'INTEGER',
+        expected: 1,
+      },
+      {
+        label: 'required over sample_index',
+        table: 't_required_sample_index',
+        ddl: 'CREATE TABLE t_required_sample_index (sample_index INTEGER);',
+        dml: 'INSERT INTO t_required_sample_index VALUES (NULL), (2);',
+        column: { name: 'sample_index', required: true },
+        schemaType: 'INTEGER',
+        expected: 1,
+      },
+      {
+        label: 'required over rule_id',
+        table: 't_required_rule_id',
+        ddl: 'CREATE TABLE t_required_rule_id (rule_id VARCHAR);',
+        dml: "INSERT INTO t_required_rule_id VALUES (NULL), ('x');",
+        column: { name: 'rule_id', required: true },
+        schemaType: 'VARCHAR',
+        expected: 1,
+      },
+      // the unique rule's internal alias, exact and case-variant
+      {
+        label: 'unique over assay_occurrences — review probe 1',
+        table: 't_unique_occurrences',
+        ddl: 'CREATE TABLE t_unique_occurrences (assay_occurrences INTEGER);',
+        dml: 'INSERT INTO t_unique_occurrences VALUES (1), (1), (2);',
+        column: { name: 'assay_occurrences', unique: true },
+        schemaType: 'INTEGER',
+        expected: 2,
+        probe: 'unique',
+      },
+      {
+        label: 'unique over ASSAY_OCCURRENCES (case-variant alias)',
+        table: 't_unique_occurrences_upper',
+        ddl: 'CREATE TABLE t_unique_occurrences_upper ("ASSAY_OCCURRENCES" INTEGER);',
+        dml: 'INSERT INTO t_unique_occurrences_upper VALUES (7), (7), (8), (8);',
+        column: { name: 'ASSAY_OCCURRENCES', unique: true },
+        schemaType: 'INTEGER',
+        expected: 4,
+      },
+      // dataset-fact stats aliases
+      {
+        label: 'max-null-share over assay_null_share',
+        table: 't_null_share',
+        ddl: 'CREATE TABLE t_null_share (assay_null_share INTEGER);',
+        dml: 'INSERT INTO t_null_share VALUES (NULL), (1), (1);',
+        column: { name: 'assay_null_share', maxNullShare: 0.25 },
+        schemaType: 'INTEGER',
+        expected: 1, // NULL share 1/3 > 0.25 → violated
+      },
+      {
+        label: 'min-distinct-share over assay_non_null',
+        table: 't_non_null',
+        ddl: 'CREATE TABLE t_non_null (assay_non_null INTEGER);',
+        dml: 'INSERT INTO t_non_null VALUES (1), (1);',
+        column: { name: 'assay_non_null', minDistinctShare: 1 },
+        schemaType: 'INTEGER',
+        expected: 1, // distinct 1 / non-null 2 < 1
+      },
+      {
+        label: 'min-distinct-share over assay_distinct',
+        table: 't_distinct',
+        ddl: 'CREATE TABLE t_distinct (assay_distinct INTEGER);',
+        dml: 'INSERT INTO t_distinct VALUES (5), (5), (NULL);',
+        column: { name: 'assay_distinct', minDistinctShare: 1 },
+        schemaType: 'INTEGER',
+        expected: 1,
+      },
+      {
+        label: 'min over assay_n',
+        table: 't_min_assay_n',
+        ddl: 'CREATE TABLE t_min_assay_n (assay_n INTEGER);',
+        dml: 'INSERT INTO t_min_assay_n VALUES (-1), (2);',
+        column: { name: 'assay_n', min: 0 },
+        schemaType: 'INTEGER',
+        expected: 1,
+      },
+      // the range alias itself and the derived-table aliases as column names
+      {
+        label: 'required over src (the range alias)',
+        table: 't_required_src',
+        ddl: 'CREATE TABLE t_required_src (src INTEGER);',
+        dml: 'INSERT INTO t_required_src VALUES (NULL), (4);',
+        column: { name: 'src', required: true },
+        schemaType: 'INTEGER',
+        expected: 1,
+      },
+      {
+        label: 'required over assay_rule_source',
+        table: 't_required_rule_source',
+        ddl: 'CREATE TABLE t_required_rule_source (assay_rule_source INTEGER);',
+        dml: 'INSERT INTO t_required_rule_source VALUES (NULL);',
+        column: { name: 'assay_rule_source', required: true },
+        schemaType: 'INTEGER',
+        expected: 1,
+      },
+      {
+        label: 'required over assay_rule_stats',
+        table: 't_required_rule_stats',
+        ddl: 'CREATE TABLE t_required_rule_stats (assay_rule_stats INTEGER);',
+        dml: 'INSERT INTO t_required_rule_stats VALUES (5), (NULL);',
+        column: { name: 'assay_rule_stats', required: true },
+        schemaType: 'INTEGER',
+        expected: 1,
+      },
+      // dataset-fact over colliding column names on all-NULL data
+      // (2/2 NULLs > 0.25 → violated)
+      {
+        label: 'max-null-share over assay_null_share on all-NULL data (dataset-fact case)',
+        table: 't_fact',
+        ddl: 'CREATE TABLE t_fact (assay_null_share INTEGER, assay_distinct INTEGER);',
+        dml: 'INSERT INTO t_fact VALUES (NULL, 1), (NULL, 1);',
+        column: { name: 'assay_null_share', maxNullShare: 0.25 },
+        schemaType: 'INTEGER',
+        expected: 1,
+      },
+    ]
+
+    it.each(cases)('$label', (c) => {
+      exec(c.ddl)
+      exec(c.dml)
+      const { lastRule, lastRows, summaryRows } = assertCounts(
+        c.table,
+        c.column,
+        c.schemaType,
+        c.expected,
       )
-      expect(result.ok).toBe(true)
-      if (!result.ok) return
-      const [rule] = result.plan.rules
-      expect(rule?.kind).toBe('unique')
-      const rows = query(rule?.sql ?? '')
-      expect(failCountOf(rows)).toBe(2)
-      expect(rows).toHaveLength(2) // both offending rows sampled
-      const summary = query(result.plan.summarySql)
-      expect(summary.map((r) => Number(r['fail_count']))).toEqual([2])
-    })
-
-    it('review probe 2 — required over ASSAY_ROW_ORDINAL [NULL,9] reports ONE violation', () => {
-      exec('CREATE TABLE probe2 ("ASSAY_ROW_ORDINAL" INTEGER);')
-      exec('INSERT INTO probe2 VALUES (NULL), (9);')
-      const result = compileContract(
-        contractOf([{ name: 'ASSAY_ROW_ORDINAL', required: true }]),
-        [{ name: 'ASSAY_ROW_ORDINAL', type: 'INTEGER' }],
-        { relation: 'probe2' },
-      )
-      expect(result.ok).toBe(true)
-      if (!result.ok) return
-      const [rule] = result.plan.rules
-      expect(rule?.kind).toBe('required')
-      const rows = query(rule?.sql ?? '')
-      expect(failCountOf(rows)).toBe(1)
-      expect(rows).toHaveLength(1)
-      expect(rows[0]?.['assay_row_ordinal']).toBe(0) // the NULL is the first row
-      expect(rows[0]?.['assay_value']).toBe(null)
-      const summary = query(result.plan.summarySql)
-      expect(summary.map((r) => Number(r['fail_count']))).toEqual([1])
-    })
-  },
-)
-
-describe.skipIf(!hasDuckDbCli)(
-  'plan execution vs DuckDB 1.5.5 — every plan alias name binds and executes (collision matrix)',
-  () => {
-    afterAll(() => {
-      rmSync(DB_PATH, { force: true })
-    })
-
-    it('required/unique/min over columns named like plan aliases (exact and case-variant)', () => {
-      // Each case: a table whose column collides with a plan alias, data
-      // engineered so the rule is violated exactly `expected` times.
-      const cases: readonly {
-        readonly table: string
-        readonly ddl: string
-        readonly dml: string
-        readonly column: ColumnRuleSet
-        readonly schemaType: string
-        readonly expected: number
-      }[] = [
-        // result-shape names of the per-rule queries
-        {
-          table: 't_required_assay_row_ordinal',
-          ddl: 'CREATE TABLE t_required_assay_row_ordinal (assay_row_ordinal INTEGER);',
-          dml: 'INSERT INTO t_required_assay_row_ordinal VALUES (NULL), (9);',
-          column: { name: 'assay_row_ordinal', required: true },
-          schemaType: 'INTEGER',
-          expected: 1,
-        },
-        {
-          table: 't_required_upper',
-          ddl: 'CREATE TABLE t_required_upper ("ASSAY_ROW_ORDINAL" INTEGER);',
-          dml: 'INSERT INTO t_required_upper VALUES (NULL), (9);',
-          column: { name: 'ASSAY_ROW_ORDINAL', required: true },
-          schemaType: 'INTEGER',
-          expected: 1,
-        },
-        {
-          table: 't_required_assay_value',
-          ddl: 'CREATE TABLE t_required_assay_value (assay_value VARCHAR);',
-          dml: "INSERT INTO t_required_assay_value VALUES (NULL), ('x');",
-          column: { name: 'assay_value', required: true },
-          schemaType: 'VARCHAR',
-          expected: 1,
-        },
-        {
-          table: 't_required_total_rows',
-          ddl: 'CREATE TABLE t_required_total_rows (total_rows INTEGER);',
-          dml: 'INSERT INTO t_required_total_rows VALUES (NULL), (3);',
-          column: { name: 'total_rows', required: true },
-          schemaType: 'INTEGER',
-          expected: 1,
-        },
-        {
-          table: 't_required_fail_count',
-          ddl: 'CREATE TABLE t_required_fail_count (fail_count INTEGER);',
-          dml: 'INSERT INTO t_required_fail_count VALUES (1), (NULL);',
-          column: { name: 'fail_count', required: true },
-          schemaType: 'INTEGER',
-          expected: 1,
-        },
-        {
-          table: 't_required_sample_index',
-          ddl: 'CREATE TABLE t_required_sample_index (sample_index INTEGER);',
-          dml: 'INSERT INTO t_required_sample_index VALUES (NULL), (2);',
-          column: { name: 'sample_index', required: true },
-          schemaType: 'INTEGER',
-          expected: 1,
-        },
-        {
-          table: 't_required_rule_id',
-          ddl: 'CREATE TABLE t_required_rule_id (rule_id VARCHAR);',
-          dml: "INSERT INTO t_required_rule_id VALUES (NULL), ('x');",
-          column: { name: 'rule_id', required: true },
-          schemaType: 'VARCHAR',
-          expected: 1,
-        },
-        // the unique rule's internal alias, exact and case-variant
-        {
-          table: 't_unique_occurrences',
-          ddl: 'CREATE TABLE t_unique_occurrences (assay_occurrences INTEGER);',
-          dml: 'INSERT INTO t_unique_occurrences VALUES (1), (1), (2);',
-          column: { name: 'assay_occurrences', unique: true },
-          schemaType: 'INTEGER',
-          expected: 2,
-        },
-        {
-          table: 't_unique_occurrences_upper',
-          ddl: 'CREATE TABLE t_unique_occurrences_upper ("ASSAY_OCCURRENCES" INTEGER);',
-          dml: 'INSERT INTO t_unique_occurrences_upper VALUES (7), (7), (8), (8);',
-          column: { name: 'ASSAY_OCCURRENCES', unique: true },
-          schemaType: 'INTEGER',
-          expected: 4,
-        },
-        // dataset-fact stats aliases
-        {
-          table: 't_null_share',
-          ddl: 'CREATE TABLE t_null_share (assay_null_share INTEGER);',
-          dml: 'INSERT INTO t_null_share VALUES (NULL), (1), (1);',
-          column: { name: 'assay_null_share', maxNullShare: 0.25 },
-          schemaType: 'INTEGER',
-          expected: 1, // NULL share 1/3 > 0.25 → violated
-        },
-        {
-          table: 't_non_null',
-          ddl: 'CREATE TABLE t_non_null (assay_non_null INTEGER);',
-          dml: 'INSERT INTO t_non_null VALUES (1), (1);',
-          column: { name: 'assay_non_null', minDistinctShare: 1 },
-          schemaType: 'INTEGER',
-          expected: 1, // distinct 1 / non-null 2 < 1
-        },
-        {
-          table: 't_distinct',
-          ddl: 'CREATE TABLE t_distinct (assay_distinct INTEGER);',
-          dml: 'INSERT INTO t_distinct VALUES (5), (5), (NULL);',
-          column: { name: 'assay_distinct', minDistinctShare: 1 },
-          schemaType: 'INTEGER',
-          expected: 1,
-        },
-        {
-          table: 't_min_assay_n',
-          ddl: 'CREATE TABLE t_min_assay_n (assay_n INTEGER);',
-          dml: 'INSERT INTO t_min_assay_n VALUES (-1), (2);',
-          column: { name: 'assay_n', min: 0 },
-          schemaType: 'INTEGER',
-          expected: 1,
-        },
-        // the range alias itself and the derived-table aliases as column names
-        {
-          table: 't_required_src',
-          ddl: 'CREATE TABLE t_required_src (src INTEGER);',
-          dml: 'INSERT INTO t_required_src VALUES (NULL), (4);',
-          column: { name: 'src', required: true },
-          schemaType: 'INTEGER',
-          expected: 1,
-        },
-        {
-          table: 't_required_rule_source',
-          ddl: 'CREATE TABLE t_required_rule_source (assay_rule_source INTEGER);',
-          dml: 'INSERT INTO t_required_rule_source VALUES (NULL);',
-          column: { name: 'assay_rule_source', required: true },
-          schemaType: 'INTEGER',
-          expected: 1,
-        },
-        {
-          table: 't_required_rule_stats',
-          ddl: 'CREATE TABLE t_required_rule_stats (assay_rule_stats INTEGER);',
-          dml: 'INSERT INTO t_required_rule_stats VALUES (5), (NULL);',
-          column: { name: 'assay_rule_stats', required: true },
-          schemaType: 'INTEGER',
-          expected: 1,
-        },
-      ]
-      for (const c of cases) {
-        exec(c.ddl)
-        exec(c.dml)
-        assertCounts(c.table, c.column, c.schemaType, c.expected)
+      if (c.probe === 'unique') {
+        // per-rule and summary, asserted separately for exact evidence
+        expect(lastRule?.kind).toBe('unique')
+        expect(lastRows).toHaveLength(2) // both offending rows sampled
+        expect(summaryRows.map((r) => Number(r['fail_count']))).toEqual([2])
       }
-    })
-
-    it('dataset-fact rules stay correct over colliding column names', () => {
-      exec('CREATE TABLE t_fact (assay_null_share INTEGER, assay_distinct INTEGER);')
-      exec('INSERT INTO t_fact VALUES (NULL, 1), (NULL, 1);')
-      // max-null-share over assay_null_share: 2/2 NULLs > 0.25 → violated
-      const shareResult = compileContract(
-        contractOf([{ name: 'assay_null_share', maxNullShare: 0.25 }]),
-        [{ name: 'assay_null_share', type: 'INTEGER' }],
-        { relation: 't_fact' },
-      )
-      expect(shareResult.ok).toBe(true)
-      if (shareResult.ok) {
-        const rows = query(shareResult.plan.rules[0]?.sql ?? '')
-        expect(failCountOf(rows)).toBe(1)
-        const summary = query(shareResult.plan.summarySql)
-        expect(summary.map((r) => Number(r['fail_count']))).toEqual([1])
+      if (c.probe === 'required-upper') {
+        expect(lastRule?.kind).toBe('required')
+        expect(lastRows).toHaveLength(1)
+        expect(lastRows[0]?.['assay_row_ordinal']).toBe(0) // the NULL is the first row
+        expect(lastRows[0]?.['assay_value']).toBe(null)
+        expect(summaryRows.map((r) => Number(r['fail_count']))).toEqual([1])
       }
     })
   },

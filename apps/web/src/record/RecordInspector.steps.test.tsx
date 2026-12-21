@@ -148,25 +148,30 @@ function leafValue(key: string): string | null {
 afterEach(cleanup)
 
 describe('RecordInspector Prev/Next stepping (ug-11)', () => {
-  it('is disabled at the dataset bounds: no row before the first row', () => {
+  it.each([
+    {
+      name: 'no row before the first row (row 1 of 3): Prev is disabled, Next enabled',
+      startRow: 0,
+      prevDisabled: true,
+      nextDisabled: false,
+    },
+    {
+      name: 'on the last row (row 3 of 3): Next is disabled, Prev enabled',
+      startRow: 2,
+      prevDisabled: false,
+      nextDisabled: true,
+    },
+  ])('is disabled at the dataset bounds — $name', ({ startRow, prevDisabled, nextDisabled }) => {
     const { model } = controllableModel(3, {})
-    render(<Harness model={model} startRow={0} onStep={() => {}} />)
+    render(<Harness model={model} startRow={startRow} onStep={() => {}} />)
 
-    expect(screen.getByTestId('record-prev')).toHaveProperty('disabled', true)
-    expect(screen.getByTestId('record-next')).toHaveProperty('disabled', false)
+    expect(screen.getByTestId('record-prev')).toHaveProperty('disabled', prevDisabled)
+    expect(screen.getByTestId('record-next')).toHaveProperty('disabled', nextDisabled)
     // Agreed accessible names (the visible ◀/▶ glyphs are decoration).
     expect(screen.getByRole('button', { name: 'Previous row' })).toBe(
       screen.getByTestId('record-prev'),
     )
     expect(screen.getByRole('button', { name: 'Next row' })).toBe(screen.getByTestId('record-next'))
-  })
-
-  it('is disabled on the last row', () => {
-    const { model } = controllableModel(3, {})
-    render(<Harness model={model} startRow={2} onStep={() => {}} />)
-
-    expect(screen.getByTestId('record-next')).toHaveProperty('disabled', true)
-    expect(screen.getByTestId('record-prev')).toHaveProperty('disabled', false)
   })
 
   it('disables an ERROR neighbour but keeps a LOADING neighbour enabled', () => {

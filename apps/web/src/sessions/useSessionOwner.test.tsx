@@ -224,52 +224,78 @@ describe('D02c — adoption is one ordered, exactly-once step', () => {
 })
 
 describe('D02c — exactly-once telemetry on both ready paths', () => {
-  it('publishes one dataset_opened for a completed legacy open chain', () => {
+  // Live vs superseded legacy chain: each row names itself and pins the
+  // publication result, phase, order and dataset_opened count.
+  const READY_PATH_ROWS: readonly {
+    readonly name: string
+    readonly superseded: boolean
+    readonly expectedPublished: boolean
+    readonly expectedPhase: 'ready' | 'idle'
+    readonly expectedOrder: readonly string[]
+    readonly expectedEmits: number
+  }[] = [
+    {
+      name: 'publishes one dataset_opened for a completed legacy open chain',
+      superseded: false,
+      expectedPublished: true,
+      expectedPhase: 'ready',
+      expectedOrder: [
+        'retire-requests',
+        'publish-empty-base',
+        'retire-requests',
+        'emit:dataset_opened',
+      ],
+      expectedEmits: 1,
+    },
+    {
+      name: 'drops a superseded chain: no publication, no telemetry, phase unchanged',
+      superseded: true,
+      expectedPublished: false,
+      expectedPhase: 'idle',
+      expectedOrder: [],
+      expectedEmits: 0,
+    },
+  ]
+
+  it.each(READY_PATH_ROWS)('$name', (row) => {
     const h = harness()
     const start = started(() => h.owner.current.beginOpen())
     expect(h.owner.current.phase.kind).toBe('opening')
+    if (row.superseded) {
+      // A newer session supersedes the in-flight chain (ug-21 cancel).
+      act(() => {
+        h.owner.current.cancelOpen()
+      })
+      expect(h.owner.current.phase.kind).toBe('idle')
+      h.order.length = 0
+    }
 
-    let published = false
+    let published = !row.expectedPublished
     act(() => {
-      published = h.owner.current.publishReady(h.candidate('opened'), start.token, h.grid)
+      published = h.owner.current.publishReady(
+        h.candidate(row.superseded ? 'stale' : 'opened'),
+        start.token,
+        h.grid,
+      )
     })
 
-    expect(published).toBe(true)
-    expect(h.emits.filter((event) => event.name === 'dataset_opened')).toHaveLength(1)
+    expect(published).toBe(row.expectedPublished)
+    expect(h.owner.current.phase.kind).toBe(row.expectedPhase)
+    expect(h.emits.filter((event) => event.name === 'dataset_opened')).toHaveLength(
+      row.expectedEmits,
+    )
     // Publication then ready then telemetry; the requests were already retired
     // when the session started, and the ready frame retires them again for the
     // adopted session's boundary.
-    expect(h.order).toEqual([
-      'retire-requests',
-      'publish-empty-base',
-      'retire-requests',
-      'emit:dataset_opened',
-    ])
-    // No rebind on the legacy path: the provider was built against this base.
-    expect(h.rebinds).toHaveLength(0)
-  })
-
-  it('drops a superseded chain: no publication, no telemetry, phase unchanged', () => {
-    const h = harness()
-    const start = started(() => h.owner.current.beginOpen())
-    // A newer session supersedes the in-flight chain (ug-21 cancel).
-    act(() => {
-      h.owner.current.cancelOpen()
-    })
-    expect(h.owner.current.phase.kind).toBe('idle')
-    h.order.length = 0
-
-    let published = true
-    act(() => {
-      published = h.owner.current.publishReady(h.candidate('stale'), start.token, h.grid)
-    })
-
-    expect(published).toBe(false)
-    expect(h.owner.current.phase.kind).toBe('idle')
-    expect(h.order).toEqual([])
-    expect(h.emits).toEqual([])
-    expect(h.owner.current.openSourceRef.current).toBeNull()
-    expect(h.owner.current.panelModules).toBeNull()
+    expect(h.order).toEqual(row.expectedOrder)
+    if (row.superseded) {
+      expect(h.emits).toEqual([])
+      expect(h.owner.current.openSourceRef.current).toBeNull()
+      expect(h.owner.current.panelModules).toBeNull()
+    } else {
+      // No rebind on the legacy path: the provider was built against this base.
+      expect(h.rebinds).toHaveLength(0)
+    }
   })
 
   it('emits dataset_open_failed once for a live failure and never for a stale one', () => {

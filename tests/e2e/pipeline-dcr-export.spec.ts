@@ -171,7 +171,7 @@ test('the golden gated run exports the committed golden bytes (web ≡ CLI)', as
   expect(resultText).not.toContain('customers.csv')
 })
 
-test('a completed run exports a stable, value-free artifact too (the other exportable class)', async ({
+test('a completed run exports a value-free artifact too (the other exportable class)', async ({
   page,
 }) => {
   test.setTimeout(240_000)
@@ -184,13 +184,11 @@ test('a completed run exports a stable, value-free artifact too (the other expor
   const downloads: Download[] = []
   await stateSides(page, 'renamed', 'customers_base', 'by_country', 'customers_by_country')
   const first = await exportArtifact(page, downloads)
-  const bytes = readFileSync(first)
-  const text = bytes.toString('utf8')
-  // The canonical stamp (one shared builder; no web-side re-serialization).
-  expect(text.startsWith('format: assay-dcr\nversion: 1\n')).toBe(true)
+  const text = readFileSync(first, 'utf8')
+  // The value-free content pin (ADR 0025): no dataset cell value anywhere in
+  // the delivered bytes. Stability/canonical bytes are pinned by the gated
+  // golden export above and `web:pipeline/dcr-export.test.ts`.
   for (const value of CELL_VALUES) {
     expect(text).not.toContain(value)
   }
-  const second = await exportArtifact(page, downloads)
-  expect(readFileSync(second).equals(bytes)).toBe(true)
 })

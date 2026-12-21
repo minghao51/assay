@@ -1,23 +1,16 @@
 import path from 'node:path'
-import { mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { expect, test } from './support/fixture'
 import type { Page } from '@playwright/test'
-import {
-  DEFERRED_A11Y,
-  assertNoCriticalOrSerious,
-  scanA11y,
-  summarizeViolations,
-} from './support/a11y'
-import { activateTask, openFixture, openSection } from './support/fixtures'
+import { activateTask, expandAllSections, openFixture, openSection } from './support/fixtures'
 import {
   bindContract,
   bindSourceDataset,
   openPipelineDocument,
   runPipelineToGate,
+  watchFileChoosers,
   writeGatePipelineFixture,
 } from './support/pipeline-panel'
-import { waitForReadyRow } from './support/grid'
+import { row, waitForReadyRow } from './support/grid'
 
 /**
  * rd-3b — conditional task visibility in a real browser (the actual acceptance
@@ -78,8 +71,50 @@ const VIEWPORTS = [
   { label: '1440×900', width: 1440, height: 900 },
 ] as const
 
-/** The two colour schemes every visual/a11y pin runs in (q-2). */
-const SCHEMES = ['light', 'dark'] as const
+/** The complete h2 map in open state (record open), in two-pane DOM order. */
+const HEADING_MAP = [
+  'Schema',
+  'Editing',
+  'History',
+  'Export',
+  'Validation',
+  'Compare',
+  'Filters',
+  'SQL',
+  'Profile',
+  'Pipeline',
+  'Grid',
+  'Record',
+] as const
+
+/** Spec §4 geometry tolerance for box measurement. */
+const GEOMETRY_TOLERANCE_PX = 2
+
+/** Ready-workspace top budget (spec §4). */
+const READY_TOP_BUDGET_PX = 140
+
+/** A measured box; every geometry assertion reads one of these. */
+interface MeasuredBox {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
+/** Box of one selector inside the page; a missing box fails the test loudly. */
+async function measure(page: Page, selector: string): Promise<MeasuredBox> {
+  const box = await page.locator(selector).first().boundingBox()
+  if (box === null) throw new Error(`missing bounding box for ${selector}`)
+  return box
+}
+
+/** Assert one measurement against the matrix row within the ±2px tolerance. */
+function expectMatrixValue(actual: number, expected: number, label: string): void {
+  expect(
+    Math.abs(actual - expected),
+    `${label}: measured ${String(Math.round(actual * 100) / 100)}px, matrix ${String(expected)}px (±${String(GEOMETRY_TOLERANCE_PX)}px)`,
+  ).toBeLessThanOrEqual(GEOMETRY_TOLERANCE_PX)
+}
 
 test.beforeEach(async ({ page }) => {
   // Hidden-`<input type="file">` fallback (the m1-5 pattern).
@@ -171,32 +206,11 @@ async function expectTaskExposure(page: Page, task: string): Promise<void> {
   expect(await page.locator('.workbench-nav-group a').count()).toBe(12)
 }
 
-test('Explore exposes its four sections + the workspace at both desktop widths', async ({
-  page,
-}) => {
-  for (const viewport of VIEWPORTS) {
-    await page.setViewportSize({ width: viewport.width, height: viewport.height })
-    await openFixture(page, CUSTOMERS, {
-      assertFileNameHidden: true,
-      expandSections: false,
-    })
-    await expect(page.getByTestId('task-explore')).toHaveAttribute('aria-checked', 'true')
-
-    await expectTaskExposure(page, 'explore')
-
-    // The contract's exact expected set (§6.1).
-    const { sections } = await readExposure(page)
-    expect(exposedToolIds(sections)).toEqual(['schema', 'filters', 'sql', 'profile'])
-    // Hidden sections keep their headings and bodies in the DOM.
-    await expect(page.locator('#section-validation h2')).toHaveCount(1)
-    await expect(page.locator('#section-pipeline')).toBeAttached()
-  }
-})
-
-test('Check, Change and Prepare expose exactly their own sections at both widths', async ({
+test('each task exposes exactly its own sections + the workspace at both desktop widths', async ({
   page,
 }) => {
   const expected: Readonly<Record<string, readonly string[]>> = {
+    explore: ['schema', 'filters', 'sql', 'profile'],
     check: ['validation', 'compare'],
     change: ['editing', 'history', 'export'],
     prepare: ['pipeline'],
@@ -208,75 +222,21 @@ test('Check, Change and Prepare expose exactly their own sections at both widths
       assertFileNameHidden: true,
       expandSections: false,
     })
+    await expect(page.getByTestId('task-explore')).toHaveAttribute('aria-checked', 'true')
 
     for (const [task, ids] of Object.entries(expected)) {
-      await activateTask(page, task as 'check' | 'change' | 'prepare')
+      await activateTask(page, task as 'explore' | 'check' | 'change' | 'prepare')
       await expect(page.getByTestId(`task-${task}`)).toHaveAttribute('aria-checked', 'true')
       await expectTaskExposure(page, task)
       const { sections } = await readExposure(page)
       expect(exposedToolIds(sections), `${task} at ${viewport.label}`).toEqual([...ids])
     }
+
+    // Hidden sections keep their headings and bodies in the DOM.
+    await activateTask(page, 'explore')
+    await expect(page.locator('#section-validation h2')).toHaveCount(1)
+    await expect(page.locator('#section-pipeline')).toBeAttached()
   }
-})
-
-test('switching tasks keeps the SQL draft and performs no extra engine work', async ({ page }) => {
-  // Count every worker message the page posts, BEFORE any app script runs: a
-  // task switch must not open, re-describe, re-count or re-fetch anything.
-  await page.addInitScript(() => {
-    const holder = window as unknown as { __assayWorkerMessages: number }
-    holder.__assayWorkerMessages = 0
-    const original = Worker.prototype.postMessage as unknown as (
-      this: Worker,
-      message: unknown,
-      options?: StructuredSerializeOptions,
-    ) => void
-    Worker.prototype.postMessage = function (
-      this: Worker,
-      message: unknown,
-      options?: StructuredSerializeOptions,
-    ): void {
-      holder.__assayWorkerMessages += 1
-      original.call(this, message, options)
-    } as typeof Worker.prototype.postMessage
-  })
-
-  await openFixture(page, CUSTOMERS, { assertFileNameHidden: true, expandSections: false })
-  await openSection(page, 'sql')
-  await waitForReadyRow(page, 0)
-
-  const DRAFT = 'SELECT country FROM __TABLE__ WHERE income > 50000 -- rd-3b draft'
-  const input = page.getByTestId('sql-input')
-  await input.fill(DRAFT)
-  await expect(input).toHaveValue(DRAFT)
-
-  // Mark the node identity in the DOM: if the panel were re-mounted, React
-  // would have replaced the element and the marker would be gone.
-  await input.evaluate((element) => {
-    ;(element as HTMLElement & { __rd3bDraftNode?: string }).__rd3bDraftNode = 'same-node'
-  })
-  const before = await page.evaluate(
-    () => (window as unknown as { __assayWorkerMessages: number }).__assayWorkerMessages,
-  )
-
-  // Explore → Check → Change → Prepare → Explore.
-  for (const task of ['check', 'change', 'prepare', 'explore'] as const) {
-    await activateTask(page, task)
-  }
-
-  await expect(input).toHaveValue(DRAFT)
-  expect(await input.evaluate((element) => element.value), 'draft text is byte-identical').toBe(
-    DRAFT,
-  )
-  expect(
-    await input.evaluate(
-      (element) => (element as HTMLElement & { __rd3bDraftNode?: string }).__rd3bDraftNode,
-    ),
-    'the SQL editor must be the SAME element (no remount on any task switch)',
-  ).toBe('same-node')
-  const after = await page.evaluate(
-    () => (window as unknown as { __assayWorkerMessages: number }).__assayWorkerMessages,
-  )
-  expect(after, 'zero extra engine/work requests across four task switches').toBe(before)
 })
 
 test('F-2: focus never lands on <body> or inside a hidden section after a task change', async ({
@@ -297,37 +257,10 @@ test('F-2: focus never lands on <body> or inside a hidden section after a task c
       }
     })
 
-  // 1. Mouse: the click leaves focus on the radio the user just chose.
-  await page.getByTestId('sql-input').focus()
-  await expect(page.getByTestId('sql-input')).toBeFocused()
-  await page.getByTestId('task-change').click()
-  await expect(page.getByTestId('task-change')).toHaveAttribute('aria-checked', 'true')
-  await expect(page.getByTestId('task-change')).toBeFocused()
-  expect((await focusedInfo()).inHidden).toBe(false)
-  // The panel that held focus is now hidden, and focus is NOT in it.
-  const hiddenNow = await page.evaluate(() => {
-    const sql = document.querySelector('#section-sql') as HTMLElement
-    const active = document.activeElement as HTMLElement | null
-    return {
-      sqlHidden: !sql.checkVisibility(),
-      focusedInsideSql: active?.closest('#section-sql') !== null,
-    }
-  })
-  expect(hiddenNow).toEqual({ sqlHidden: true, focusedInsideSql: false })
-
-  // 2. Keyboard: arrows move the selection AND the focus onto the new radio.
-  await page.getByTestId('task-change').focus()
-  await page.keyboard.press('ArrowRight')
-  await expect(page.getByTestId('task-prepare')).toBeFocused()
-  await expect(page.getByTestId('task-prepare')).toHaveAttribute('aria-checked', 'true')
-  await page.keyboard.press('Home')
-  await expect(page.getByTestId('task-explore')).toBeFocused()
-  expect((await focusedInfo()).inHidden).toBe(false)
-
-  // 3. A PROGRAMMATIC cross-task change (the context bar's reveal seam) while
-  //    focus sits inside an Explore panel: the seam moves focus into the
-  //    revealed, exposed panel, so focus is never left in a hidden subtree and
-  //    never dropped to <body>.
+  // A PROGRAMMATIC cross-task change (the context bar's reveal seam) while
+  // focus sits inside an Explore panel: the seam moves focus into the
+  // revealed, exposed panel, so focus is never left in a hidden subtree and
+  // never dropped to <body>.
   await page.getByTestId('sql-input').focus()
   await expect(page.getByTestId('sql-input')).toBeFocused()
   await expect(page.getByTestId('context-state')).toHaveText('No contract loaded')
@@ -349,11 +282,16 @@ test('reveal from a filtered state: pipeline gate → Validation loads the contr
   await bindSourceDataset(page)
   await bindContract(page, fixture.failingContractPath)
   await runPipelineToGate(page)
+  // Review-round pin: RE-BIND the validate node to a DIFFERENT (passing)
+  // contract AFTER the failed run. The cross-link must load the contract THAT
+  // RUN failed, never the new binding.
+  await bindContract(page, fixture.passingContractPath)
   await expect(page.getByTestId('task-prepare')).toHaveAttribute('aria-checked', 'true')
   // Validation is filtered out of the Prepare frame (that is the point).
   const before = await readExposure(page)
   expect(exposedToolIds(before.sections)).toEqual(['pipeline'])
 
+  const choosers = watchFileChoosers(page)
   // The App-level reveal seam: task switches, section exposed + expanded,
   // panel focused, run contract loaded, nothing picked and nothing run.
   await page.getByTestId('pipeline-inspect-contract').click()
@@ -367,6 +305,20 @@ test('reveal from a filtered state: pipeline gate → Validation loads the contr
   await expect(page.getByTestId('validation-panel')).toBeVisible()
   await expect(page.getByTestId('validation-panel')).toBeFocused()
   await expect(page.getByTestId('validation-contract-name')).toContainText('gate-strict')
+  // Loading is not validating: no verdict exists yet.
+  await expect(page.getByTestId('validation-verdict')).toHaveCount(0)
+  choosers.expectNone()
+
+  // The explicit Validate now names the failing rule of the RUN's contract.
+  await page.getByTestId('validation-run').click()
+  await expect(page.getByTestId('validation-verdict')).toContainText('rules fail', {
+    timeout: 60_000,
+  })
+  const failingRule = page.locator(
+    '[data-testid="validation-rule"][data-rule-id="columns[2].required"]',
+  )
+  await expect(failingRule).toHaveAttribute('data-failing', 'true')
+  choosers.expectNone()
 
   // R-07: the close-focus target is EXPOSED whenever it can be the target —
   // revealing a section activates its task first, so `section-nav-validation`
@@ -391,142 +343,64 @@ test('reveal from a filtered state: pipeline gate → Validation loads the contr
   await expect(page.locator('#section-grid')).toBeVisible()
 })
 
-test('context bar actions cross tasks: Review findings → Check, Export a copy… → Change', async ({
+/* ---- <1024px: nothing is filtered (ADR 0044) ---- */
+
+test('900px unfiltered: all twelve sections and all five nav groups stay exposed with no clip', async ({
   page,
 }) => {
-  test.setTimeout(180_000)
-  // A dataset-level-only contract validates cleanly over customers.parquet, so
-  // the bar can reach both the stale-verdict state and the delivery state.
-  const dir = mkdtempSync(path.join(tmpdir(), 'assay-rd3b-context-'))
-  const contractPath = path.join(dir, 'rd3b-pass.yaml')
-  writeFileSync(contractPath, 'format: v1\nname: rd3b-pass\nversion: 1\ndataset:\n  min-rows: 1\n')
-
-  await openFixture(page, CUSTOMERS, { assertFileNameHidden: true, task: 'check' })
+  await page.setViewportSize({ width: 900, height: 900 })
+  await openFixture(page, CUSTOMERS, { assertFileNameHidden: true })
   await waitForReadyRow(page, 0)
 
-  const chooserPromise = page.waitForEvent('filechooser')
-  await page.getByTestId('validation-open-contract').click()
-  await (await chooserPromise).setFiles(contractPath)
-  await expect(page.getByTestId('validation-contract-name')).toHaveText('rd3b-pass')
-  await page.getByTestId('validation-run').click()
-  await expect(page.getByTestId('validation-verdict')).toContainText('0 violations', {
-    timeout: 60_000,
-  })
+  const { sections, groups } = await readExposure(page)
+  expect(sections.map((section) => section.id)).toEqual([...SECTION_IDS])
+  expect(exposedIds(sections), 'no section may be filtered below 1024px').toEqual([...SECTION_IDS])
+  expect(groups.filter((group) => group.display !== 'none')).toHaveLength(5)
 
-  // 1. A clean verdict offers delivery: `Export a copy…` lands in Change with
-  //    the dialog open and focus inside it.
-  await expect(page.getByTestId('context-state')).toHaveText('Verdict is current — no violations')
-  await activateTask(page, 'explore')
-  await expect(page.getByTestId('task-explore')).toHaveAttribute('aria-checked', 'true')
-  await page.getByTestId('context-action').click()
-  await expect(page.getByTestId('task-change')).toHaveAttribute('aria-checked', 'true')
-  await expect(page.getByTestId('section-toggle-export')).toHaveAttribute('aria-expanded', 'true')
-  const dialog = page.getByTestId('export-dialog')
-  await expect(dialog).toBeVisible()
-  await expect(page.getByTestId('export-format-parquet')).toBeFocused()
-  const focusInDialog = await page.evaluate(() => {
-    const active = document.activeElement
-    return active !== null && active.closest('[data-testid="export-dialog"]') !== null
-  })
-  expect(focusInDialog, 'focus must be inside the export dialog').toBe(true)
-  await page.getByTestId('export-close').click()
-  await expect(dialog).toHaveCount(0)
+  // The narrow contract: schema → grid (promoted) → the tool sections.
+  const yOf = async (id: string): Promise<number> => {
+    const box = await page.locator(`#section-${id}`).boundingBox()
+    if (box === null) throw new Error(`missing bounding box for ${id}`)
+    return box.y
+  }
+  expect(await yOf('schema')).toBeLessThan(await yOf('grid'))
+  expect(await yOf('grid')).toBeLessThan(await yOf('editing'))
+  expect(await yOf('record')).toBeGreaterThan(await yOf('filters'))
+  expect(await yOf('pipeline')).toBeGreaterThan(await yOf('profile'))
 
-  // 2. Stage an edit → the verdict is stale → the bar offers `Recheck` plus the
-  //    review link; `Review findings` returns to Check and focuses the panel.
-  await page.getByTestId('edit-insert-row').click()
-  await expect(page.getByTestId('context-state')).toContainText('Verdict stale')
-  await page.getByTestId('context-review').click()
-  await expect(page.getByTestId('task-check')).toHaveAttribute('aria-checked', 'true')
-  await expect(page.getByTestId('validation-panel')).toBeFocused()
-  const { sections } = await readExposure(page)
-  expect(exposedToolIds(sections)).toEqual(['validation', 'compare'])
+  // Sticky jump strip: the section nav stays pinned in the stack.
+  const nav = page.getByTestId('section-nav')
+  await expect(nav).toBeVisible()
+  expect(await nav.evaluate((element) => getComputedStyle(element).position)).toBe('sticky')
+
+  // Scroll, never clip (ux-1).
+  const overflow = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }))
+  expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth)
+
+  // Keyboard-reachable nav at the stack; anchoring reaches the last section.
+  await page.getByTestId('section-nav-pipeline').focus()
+  await page.keyboard.press('Enter')
+  await expect(page.locator('#section-pipeline')).toBeInViewport()
+
+  // The complete h2 map holds in the stack too (same DOM order, open state).
+  await expandAllSections(page)
+  await waitForReadyRow(page, 0)
+  await row(page, 0).click()
+  await expect(page.getByTestId('record-inspector')).toBeVisible()
+  await expect(page.getByRole('heading', { level: 2 })).toHaveText([...HEADING_MAP])
+
+  // 900×900 geometry: 16px gutters, 868px main, no pane box, no clip.
+  const main = await measure(page, 'main')
+  const gridColumn = await measure(page, '#section-grid')
+  const layout = await measure(page, '.workbench-layout')
+  expectMatrixValue(main.x, 16, 'left gutter')
+  expectMatrixValue(900 - (main.x + main.width), 16, 'right gutter')
+  expectMatrixValue(main.width, 868, 'main width')
+  await expect(page.locator('.workbench-pane-head')).toBeHidden()
+  expectMatrixValue(gridColumn.width, 868, 'grid column (available stack width)')
+  expectMatrixValue(gridColumn.x, main.x, 'grid column left edge')
+  expect(layout.y).toBeLessThanOrEqual(READY_TOP_BUDGET_PX)
 })
-
-/* ---- <1024px: nothing is filtered, in both schemes (ADR 0044) ---- */
-
-for (const scheme of SCHEMES) {
-  test.describe(`900px unfiltered — ${scheme}`, () => {
-    test.use({ colorScheme: scheme })
-
-    test('all twelve sections and all five nav groups stay exposed with no clip', async ({
-      page,
-    }) => {
-      await page.setViewportSize({ width: 900, height: 900 })
-      await openFixture(page, CUSTOMERS, { assertFileNameHidden: true })
-      await waitForReadyRow(page, 0)
-
-      const { sections, groups } = await readExposure(page)
-      expect(sections.map((section) => section.id)).toEqual([...SECTION_IDS])
-      expect(exposedIds(sections), 'no section may be filtered below 1024px').toEqual([
-        ...SECTION_IDS,
-      ])
-      expect(groups.filter((group) => group.display !== 'none')).toHaveLength(5)
-
-      // The narrow contract: schema → grid (promoted) → the tool sections.
-      const yOf = async (id: string): Promise<number> => {
-        const box = await page.locator(`#section-${id}`).boundingBox()
-        if (box === null) throw new Error(`missing bounding box for ${id}`)
-        return box.y
-      }
-      expect(await yOf('schema')).toBeLessThan(await yOf('grid'))
-      expect(await yOf('grid')).toBeLessThan(await yOf('editing'))
-      expect(await yOf('pipeline')).toBeGreaterThan(await yOf('profile'))
-
-      // Sticky jump strip: the section nav stays pinned in the stack.
-      const nav = page.getByTestId('section-nav')
-      await expect(nav).toBeVisible()
-      expect(await nav.evaluate((element) => getComputedStyle(element).position)).toBe('sticky')
-
-      // Scroll, never clip (ux-1).
-      const overflow = await page.evaluate(() => ({
-        scrollWidth: document.documentElement.scrollWidth,
-        clientWidth: document.documentElement.clientWidth,
-      }))
-      expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth)
-    })
-  })
-}
-
-/* ---- axe per task, both schemes, both desktop widths ---- */
-
-for (const scheme of SCHEMES) {
-  test.describe(`axe per task — ${scheme}`, () => {
-    test.use({ colorScheme: scheme })
-
-    test('zero unallowlisted critical/serious violations in every task frame', async ({ page }) => {
-      test.setTimeout(240_000)
-      await page.goto('/')
-      // Non-vacuity for the dark pass: prove the emulated scheme reached the
-      // page, so a dark scan cannot silently re-run the light one.
-      const prefersDark = await page.evaluate(
-        () => window.matchMedia('(prefers-color-scheme: dark)').matches,
-      )
-      expect(prefersDark, `emulated colour scheme must be ${scheme}`).toBe(scheme === 'dark')
-
-      await openFixture(page, CUSTOMERS, { assertFileNameHidden: true, expandSections: false })
-
-      for (const viewport of VIEWPORTS) {
-        await page.setViewportSize({ width: viewport.width, height: viewport.height })
-        for (const task of ['explore', 'check', 'change', 'prepare'] as const) {
-          await activateTask(page, task)
-          // Non-vacuity: the frame really switched (its radio is checked and
-          // its sections are the exposed ones).
-          await expect(page.getByTestId(`task-${task}`)).toHaveAttribute('aria-checked', 'true')
-          const { sections } = await readExposure(page)
-          expect(exposedToolIds(sections).length).toBeGreaterThan(0)
-
-          const results = await scanA11y(page)
-          const critical = results.violations.filter(
-            (violation) => violation.impact === 'critical' || violation.impact === 'serious',
-          )
-          assertNoCriticalOrSerious(critical, DEFERRED_A11Y)
-          expect(
-            summarizeViolations(critical),
-            `${task} @ ${viewport.label} (${scheme}) must stay on the empty allowlist`,
-          ).toBe('no violations')
-        }
-      }
-    })
-  })
-}

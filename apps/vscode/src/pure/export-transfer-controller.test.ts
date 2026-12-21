@@ -447,61 +447,45 @@ describe('export transfer controller: frame bounds', () => {
 })
 
 describe('export transfer controller: cancel racing an in-flight close', () => {
-  it('answers one export-cancelled and never a completion when cancel wins the close', async () => {
-    const h = harness()
-    const writer = await begun(h)
-    h.controller.chunk(chunkFrame(0, 0, [1, 2, 3]))
-    await flush()
-    const closeGate = deferred<void>()
-    writer.closeGate = { promise: closeGate.promise }
-    // `close()` is now in flight; the controller still owns the transfer.
-    h.controller.finish(finishFrame)
-    await flush()
-    expect(writer.closed).toBe(false)
+  it.each(['resolve', 'reject'] as const)(
+    'answers only one export-cancelled when cancel wins the close (late close %s)',
+    async (lateClose) => {
+      const h = harness()
+      const writer = await begun(h)
+      h.controller.chunk(chunkFrame(0, 0, [1, 2, 3]))
+      await flush()
+      const closeGate = deferred<void>()
+      writer.closeGate = { promise: closeGate.promise }
+      // `close()` is now in flight; the controller still owns the transfer.
+      h.controller.finish(finishFrame)
+      await flush()
+      expect(writer.closed).toBe(false)
 
-    // The matching cancel lands while `close()` is pending: it owns the
-    // terminal response and cleans the writer up exactly once.
-    h.controller.cancel(cancelFrame)
-    await flush()
-    expect(writer.cleaned).toBe(true)
-    expect(writer.cleanupCalls).toBe(1)
+      // The matching cancel lands while `close()` is pending: it owns the
+      // terminal response and cleans the writer up exactly once.
+      h.controller.cancel(cancelFrame)
+      await flush()
+      expect(writer.cleaned).toBe(true)
+      expect(writer.cleanupCalls).toBe(1)
 
-    // A late close completion must not post a second terminal response.
-    closeGate.resolve()
-    await flush()
-    const terminals = h.posted.filter(
-      (message) =>
-        message.kind === 'export-complete' ||
-        message.kind === 'export-cancelled' ||
-        message.kind === 'export-error',
-    )
-    expect(terminals).toEqual([
-      { kind: 'export-cancelled', id: REQUEST_ID, generation: GENERATION },
-    ])
-    expect(writer.cleanupCalls).toBe(1)
-  })
-
-  it('a late close rejection after cancel posts no export-failed', async () => {
-    const h = harness()
-    const writer = await begun(h)
-    h.controller.chunk(chunkFrame(0, 0, [1, 2, 3]))
-    await flush()
-    const closeGate = deferred<void>()
-    writer.closeGate = { promise: closeGate.promise }
-    h.controller.finish(finishFrame)
-    await flush()
-    h.controller.cancel(cancelFrame)
-    await flush()
-    closeGate.reject(new Error('destination-raced'))
-    await flush()
-    expect(errorKinds(h.posted)).toEqual([])
-    expect(
-      h.posted.filter(
-        (message) => message.kind === 'export-complete' || message.kind === 'export-cancelled',
-      ),
-    ).toEqual([{ kind: 'export-cancelled', id: REQUEST_ID, generation: GENERATION }])
-    expect(writer.cleanupCalls).toBe(1)
-  })
+      // A late close completion or rejection must not post a second terminal
+      // response nor an export-failed.
+      if (lateClose === 'resolve') closeGate.resolve()
+      else closeGate.reject(new Error('destination-raced'))
+      await flush()
+      expect(errorKinds(h.posted)).toEqual([])
+      const terminals = h.posted.filter(
+        (message) =>
+          message.kind === 'export-complete' ||
+          message.kind === 'export-cancelled' ||
+          message.kind === 'export-error',
+      )
+      expect(terminals).toEqual([
+        { kind: 'export-cancelled', id: REQUEST_ID, generation: GENERATION },
+      ])
+      expect(writer.cleanupCalls).toBe(1)
+    },
+  )
 
   it('a late close cannot resurrect a cancelled transfer or clean a new one up', async () => {
     const h = harness()

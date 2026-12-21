@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { parseContract } from '@assay/contracts'
-import { buildStarterContract, STARTER_CONTRACT_FILE_NAME } from './starter-contract'
+import { buildStarterContract } from './starter-contract'
 
 /**
  * ug-20 / UG-28 unit pins: the starter contract is canonical, deterministic,
@@ -27,8 +27,9 @@ const SCHEMA = [
 
 /**
  * A deliberately filename-like fixture: the same shape as the e2e
- * `customers.parquet` dataset. The document may carry these column names, but
- * never the file's identity.
+ * `customers.parquet` dataset. The builder's only inputs are these projected
+ * column names/types — there is no channel for a dataset file name or values —
+ * so the complete output is a fixed literal.
  */
 const FILENAME_LIKE_SCHEMA = [
   { name: 'customer_id', type: 'BIGINT' },
@@ -36,7 +37,22 @@ const FILENAME_LIKE_SCHEMA = [
   { name: 'income', type: 'BIGINT' },
   { name: 'signup_date', type: 'DATE' },
 ] as const
-const DATASET_FILE_NAME = 'customers.parquet'
+
+const FILENAME_LIKE_EXPECTED = `format: v1
+name: starter-contract
+version: 1
+columns:
+  - name: customer_id
+    type: BIGINT
+  - name: country
+    type: VARCHAR
+  - name: income
+    type: BIGINT
+  - name: signup_date
+    type: DATE
+dataset:
+  min-rows: 1
+`
 
 const EXPECTED_TEXT = `format: v1
 name: starter-contract
@@ -67,7 +83,6 @@ describe('buildStarterContract', () => {
     const first = buildStarterContract(SCHEMA)
     const second = buildStarterContract(SCHEMA)
     expect(first).not.toBeNull()
-    expect(first?.fileName).toBe(STARTER_CONTRACT_FILE_NAME)
     expect(first?.fileName).toBe('assay-starter-contract.yaml')
     expect(first?.text).toBe(EXPECTED_TEXT)
     expect(second?.text).toBe(first?.text)
@@ -106,19 +121,13 @@ describe('buildStarterContract', () => {
     expect(parsed.contract.dataset).toEqual({ minRows: 1 })
   })
 
-  it('carries no dataset file name or values (ADR 0025)', () => {
+  it('carries the fixed metadata identity and file name (ADR 0025)', () => {
     const starter = buildStarterContract(FILENAME_LIKE_SCHEMA)
     if (starter === null) throw new Error('starter contract was not built')
-    // Fixed identity on BOTH the bytes and the suggested file name — never
-    // the opened dataset's name (a deliberately filename-like fixture).
-    expect(starter.fileName).toBe(STARTER_CONTRACT_FILE_NAME)
-    expect(starter.text).toContain('name: starter-contract')
-    expect(starter.text).not.toContain(DATASET_FILE_NAME)
-    expect(starter.fileName).not.toContain(DATASET_FILE_NAME)
-    expect(starter.text).not.toContain('customers')
-    expect(starter.fileName).not.toContain('customers')
-    // Defense in depth: row values never enter the builder.
-    expect(starter.text).not.toContain('1001')
-    expect(starter.text).not.toContain('EMEA')
+    // Fixed identity on BOTH the bytes and the suggested file name, and the
+    // complete document is the projected literal — the builder's inputs are
+    // schema names/types only (no filename or row-value channel exists).
+    expect(starter.fileName).toBe('assay-starter-contract.yaml')
+    expect(starter.text).toBe(FILENAME_LIKE_EXPECTED)
   })
 })

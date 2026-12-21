@@ -1,12 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DURATION_BUCKETS } from '@assay/telemetry'
+import type { QueryKind, TelemetryPayload } from '@assay/telemetry'
 import { TelemetryProvider } from '../telemetry/TelemetryContext'
 import type { WebTelemetryRuntime } from '../telemetry/runtime'
 import { SqlPanel } from './SqlPanel'
 import type { SqlRunRequest } from './SqlPanel'
 import { SQL_PAGE_SIZE } from './paged-query'
+import { fakeRuntime } from '../testing/fake-runtime'
+
+/**
+ * design §2/Appendix C — `query_run` telemetry from the SQL pane.
+ *
+ * Every entry point that can issue a query (a manual Run `user_sql`, a
+ * composed external request `nested_action`, and paging `paging`) emits ONE
+ * `query_run` carrying the entry-point class plus coarse buckets — never SQL
+ * text and never result cells. The buckets are asserted by membership in the
+ * closed enums `@assay/telemetry` declares, not by value: `duration_bucket` is
+ * wall-clock dependent, so pinning `'lt_50ms'` was a CI flake, not a contract.
+ *
+ * Cancel is UI-level abandonment (the engine has no client-facing interrupt):
+ * the abandoned run's late result must never render, and `query_run` records
+ * the abandonment as `outcome: 'cancelled'`.
+ */
 
 const h = vi.hoisted(() => ({ query: vi.fn(), cancelQuery: vi.fn() }))
 
@@ -14,20 +32,21 @@ vi.mock('../lib/engine', () => ({
   engineClient: { query: h.query, cancelQuery: h.cancelQuery },
 }))
 
-function fakeRuntime(): WebTelemetryRuntime {
-  return {
-    surface: 'web',
-    hardOff: false,
-    endpointConfigured: true,
-    emit: vi.fn(),
-    flush: vi.fn(async () => undefined),
-    getPreference: () => 'on',
-    setPreference: vi.fn(),
-    isEnabledNow: () => true,
-    shouldShowDisclosure: () => false,
-    markDisclosureShown: vi.fn(),
-    dispose: vi.fn(),
+/** The `query_run` payload as the schema declares it (enums included). */
+type QueryRunPayload = TelemetryPayload['query_run']
+
+/** A runtime whose `query_run` payloads are captured verbatim for assertions. */
+function captureRuntime(): { runtime: WebTelemetryRuntime; runs: QueryRunPayload[] } {
+  const runs: QueryRunPayload[] = []
+  const runtime: WebTelemetryRuntime = {
+    ...fakeRuntime(),
+    // The pane emits only `query_run`; capture the payload the schema would
+    // have validated (the bucket enum assertions below read it back).
+    emit: (_event, payload) => {
+      runs.push(payload as unknown as QueryRunPayload)
+    },
   }
+  return { runtime, runs }
 }
 
 function result(rows: number) {
@@ -53,6 +72,41 @@ function renderPanel(runtime: WebTelemetryRuntime, runRequest: SqlRunRequest | n
   )
 }
 
+/** The `query_run` payloads captured so far, by entry point. */
+function kinds(runs: readonly QueryRunPayload[]): QueryKind[] {
+  return runs.map((run) => run.query_kind)
+}
+
+/**
+ * Drive the UI through one entry point and wait until THAT entry point's
+ * `query_run` has been captured (the emitted payload is the thing asserted,
+ * so it is also the only synchronisation device used here).
+ */
+async function exerciseEntryPoint(
+  entry: QueryKind,
+  runtime: WebTelemetryRuntime,
+  runs: readonly QueryRunPayload[],
+): Promise<void> {
+  if (entry === 'nested_action') {
+    renderPanel(runtime, { sql: 'SELECT 1', seq: 1, session: 1 })
+    await waitFor(() => {
+      expect(kinds(runs)).toContain('nested_action')
+    })
+    return
+  }
+  renderPanel(runtime)
+  fireEvent.change(screen.getByTestId('sql-input'), { target: { value: 'SELECT 1' } })
+  fireEvent.click(screen.getByTestId('sql-run'))
+  await waitFor(() => {
+    expect(kinds(runs)).toContain('user_sql')
+  })
+  if (entry !== 'paging') return
+  fireEvent.click(screen.getByTestId('sql-page-next'))
+  await waitFor(() => {
+    expect(kinds(runs)).toContain('paging')
+  })
+}
+
 afterEach(cleanup)
 beforeEach(() => {
   h.query.mockReset()
@@ -65,50 +119,26 @@ beforeEach(() => {
 })
 
 describe('SqlPanel telemetry — query_run (design §2/Appendix C)', () => {
-  it('emits user_sql with a coarse row bucket on a successful run', async () => {
-    const runtime = fakeRuntime()
-    renderPanel(runtime)
-    fireEvent.change(screen.getByTestId('sql-input'), { target: { value: 'SELECT 1' } })
-    fireEvent.click(screen.getByTestId('sql-run'))
-    await waitFor(() => {
-      expect(runtime.emit).toHaveBeenCalledWith('query_run', {
-        query_kind: 'user_sql',
-        row_count_bucket: '1_1k',
-        duration_bucket: 'lt_50ms',
-        outcome: 'success',
-      })
-    })
-  })
+  it.each(['user_sql', 'nested_action', 'paging'] as const)(
+    'emits query_run with a coarse row bucket for a successful %s run',
+    async (entry) => {
+      const { runtime, runs } = captureRuntime()
+      await exerciseEntryPoint(entry, runtime, runs)
 
-  it('emits nested_action for a composed external request', async () => {
-    const runtime = fakeRuntime()
-    renderPanel(runtime, { sql: 'SELECT 1', seq: 1, session: 1 })
-    await waitFor(() => {
-      expect(runtime.emit).toHaveBeenCalledWith(
-        'query_run',
-        expect.objectContaining({ query_kind: 'nested_action' }),
-      )
-    })
-  })
+      const run = runs.find((candidate) => candidate.query_kind === entry)
+      if (run === undefined) throw new Error(`no query_run emitted for ${entry}`)
 
-  it('emits paging when moving to the next page', async () => {
-    const runtime = fakeRuntime()
-    renderPanel(runtime)
-    fireEvent.change(screen.getByTestId('sql-input'), { target: { value: 'SELECT 1' } })
-    fireEvent.click(screen.getByTestId('sql-run'))
-    await waitFor(() => {
-      expect(screen.getByTestId('sql-page-next')).toBeTruthy()
-    })
-    fireEvent.click(screen.getByTestId('sql-page-next'))
-    await waitFor(() => {
-      expect(runtime.emit).toHaveBeenCalledWith(
-        'query_run',
-        expect.objectContaining({ query_kind: 'paging' }),
-      )
-    })
-  })
+      expect(run.query_kind).toBe(entry)
+      expect(run.outcome).toBe('success')
+      // `bucketRowCount` wiring: a full page of rows is one coarse bucket.
+      expect(run.row_count_bucket).toBe('1_1k')
+      // A closed enum, so only membership is asserted — never a wall-clock
+      // value (that was the flake).
+      expect(DURATION_BUCKETS).toContain(run.duration_bucket)
+    },
+  )
 
-  it('emits cancelled when a running query is abandoned', async () => {
+  it('emits cancelled when a running query is abandoned, and the late result is discarded', async () => {
     let resolveQuery: ((value: unknown) => void) | undefined
     h.query.mockImplementation(
       () =>
@@ -116,15 +146,25 @@ describe('SqlPanel telemetry — query_run (design §2/Appendix C)', () => {
           resolveQuery = resolve
         }),
     )
-    const runtime = fakeRuntime()
+    const { runtime, runs } = captureRuntime()
     renderPanel(runtime)
     fireEvent.change(screen.getByTestId('sql-input'), { target: { value: 'SELECT 1' } })
     fireEvent.click(screen.getByTestId('sql-run'))
     fireEvent.click(screen.getByTestId('sql-cancel'))
-    expect(runtime.emit).toHaveBeenCalledWith(
-      'query_run',
-      expect.objectContaining({ query_kind: 'user_sql', outcome: 'cancelled' }),
-    )
-    resolveQuery?.(result(1))
+
+    const cancelled = runs.find((run) => run.outcome === 'cancelled')
+    if (cancelled === undefined) throw new Error('no cancelled query_run emitted')
+    expect(cancelled.query_kind).toBe('user_sql')
+    expect(kinds(runs)).toContain('user_sql')
+
+    // The abandoned run stays abandoned: resolve the in-flight query with a
+    // non-empty page and let the promise tail run. Nothing may render and no
+    // success may be reported for a run the user has already cancelled.
+    await act(async () => {
+      resolveQuery?.(result(3))
+    })
+    expect(screen.queryByTestId('sql-result')).toBeNull()
+    expect(screen.getByTestId('sql-status').textContent).toBe('Cancelled')
+    expect(runs.map((run) => run.outcome)).not.toContain('success')
   })
 })

@@ -16,6 +16,9 @@ import type { RecordContext, RecordInspectorEvent, RecordInspectorState } from '
  * CLOSES the open record — never re-resolves the position, never keeps a
  * stale snapshot; an overlay value-only change RELOADS the same logical row
  * (never paints the old snapshot as current while the refetch is pending).
+ *
+ * The transition tables below name every leg (`$name`) so a failure says which
+ * shift/event regressed, not merely that some shift did.
  */
 
 function context(overrides: Partial<RecordContext> = {}): RecordContext {
@@ -54,7 +57,7 @@ function expectOpen(state: RecordInspectorState): Extract<RecordInspectorState, 
   return state
 }
 
-describe('reduceRecordInspector', () => {
+describe('reduceRecordInspector — open lifecycle', () => {
   it('opens: the state carries the row index, guard token, tree, and open context', () => {
     const state = reduceRecordInspector({ kind: 'closed' }, openEvent({ rowIndex: 3, token: 7 }))
     const open = expectOpen(state)
@@ -76,114 +79,151 @@ describe('reduceRecordInspector', () => {
     expect(open.tree.children[0]?.summary).toBe('3')
   })
 
-  it('user close → closed', () => {
-    const state = reduceRecordInspector(reduceRecordInspector({ kind: 'closed' }, openEvent()), {
-      type: 'closed',
-    })
-    expect(state).toEqual({ kind: 'closed' })
-  })
-
-  it('epoch shift → closed: the stale record never survives as if current (pinned policy)', () => {
-    const state = reduceRecordInspector(reduceRecordInspector({ kind: 'closed' }, openEvent()), {
-      type: 'epoch-shifted',
-    })
-    expect(state).toEqual({ kind: 'closed' })
-  })
-
-  it('an epoch shift on a closed inspector stays closed (inert, not an error)', () => {
-    expect(reduceRecordInspector({ kind: 'closed' }, { type: 'epoch-shifted' })).toEqual({
-      kind: 'closed',
-    })
+  it.each<{
+    name: string
+    start: RecordInspectorState
+    event: RecordInspectorEvent
+  }>([
+    {
+      // The stale record never survives as if current (pinned policy).
+      name: 'user close → closed',
+      start: reduceRecordInspector({ kind: 'closed' }, openEvent()),
+      event: { type: 'closed' },
+    },
+    {
+      // The stale record never survives as if current (pinned policy).
+      name: 'epoch shift → closed',
+      start: reduceRecordInspector({ kind: 'closed' }, openEvent()),
+      event: { type: 'epoch-shifted' },
+    },
+    {
+      // Inert, not an error: a shift with no record open has nothing to close.
+      name: 'epoch shift on a closed inspector stays closed',
+      start: { kind: 'closed' },
+      event: { type: 'epoch-shifted' },
+    },
+  ])('closes to the closed state: $name', ({ start, event }) => {
+    expect(reduceRecordInspector(start, event)).toEqual({ kind: 'closed' })
   })
 })
 
 describe('recordContextShifted — the freshness predicate', () => {
-  it('is false when nothing changed (even with fresh array/object identities)', () => {
-    const opened = context({
-      sort: { column: 'id', direction: 'asc' },
-      filters: [
-        { column: 'kind', predicate: "= 'alpha'" },
-        { column: 'score', predicate: '> 5' },
-      ],
-    })
-    const current = context({
-      sort: { column: 'id', direction: 'asc' },
-      filters: [
-        { column: 'kind', predicate: "= 'alpha'" },
-        { column: 'score', predicate: '> 5' },
-      ],
-    })
-    expect(recordContextShifted(opened, current)).toBe(false)
-  })
+  const SORT_ASC = { column: 'id', direction: 'asc' } as const
+  const FILTERS = [
+    { column: 'kind', predicate: "= 'alpha'" },
+    { column: 'score', predicate: '> 5' },
+  ]
+  const REORDERED_FILTERS = [
+    { column: 'score', predicate: '> 5' },
+    { column: 'kind', predicate: "= 'alpha'" },
+  ]
 
-  it('is true when the sort appears, disappears, flips direction, or changes column', () => {
-    const opened = context({ sort: { column: 'id', direction: 'asc' } })
-    expect(
-      recordContextShifted(opened, context({ sort: { column: 'id', direction: 'desc' } })),
-    ).toBe(true)
-    expect(
-      recordContextShifted(opened, context({ sort: { column: 'kind', direction: 'asc' } })),
-    ).toBe(true)
-    expect(recordContextShifted(opened, context())).toBe(true)
-    expect(
-      recordContextShifted(context(), context({ sort: { column: 'id', direction: 'asc' } })),
-    ).toBe(true)
-  })
-
-  it('is true when filters appear, disappear, reorder, or change predicate text', () => {
-    const filters = [{ column: 'kind', predicate: "= 'alpha'" }]
-    expect(recordContextShifted(context(), context({ filters }))).toBe(true)
-    expect(recordContextShifted(context({ filters }), context())).toBe(true)
-    const changed = [{ column: 'kind', predicate: "= 'beta'" }]
-    expect(recordContextShifted(context({ filters }), context({ filters: changed }))).toBe(true)
-    // AND-composition is order-sensitive: a reordered list is a different query.
-    const reordered = [
-      { column: 'score', predicate: '> 5' },
-      { column: 'kind', predicate: "= 'alpha'" },
-    ]
-    const both = [
-      { column: 'kind', predicate: "= 'alpha'" },
-      { column: 'score', predicate: '> 5' },
-    ]
-    expect(recordContextShifted(context({ filters: both }), context({ filters: reordered }))).toBe(
-      true,
-    )
-  })
-
-  it('is true when the total row count changed under the same query state', () => {
-    expect(recordContextShifted(context(), context({ totalRows: 11 }))).toBe(true)
-  })
-
-  it('is true when the effective schema signature changed (rename/cast, m4-3)', () => {
-    expect(
-      recordContextShifted(context(), context({ schemaSignature: 'id\tBIGINT\nname\tVARCHAR' })),
-    ).toBe(true)
-  })
-
-  it('ignores overlay-revision-only changes (that is a reload, not a shift)', () => {
-    expect(recordContextShifted(context(), context({ overlayRevision: 3 }))).toBe(false)
+  it.each<{
+    name: string
+    opened: RecordContext
+    current: RecordContext
+    shifted: boolean
+  }>([
+    {
+      // Fresh array/object identities for the same query are NOT a shift.
+      name: 'false when nothing changed (even with fresh array/object identities)',
+      opened: context({ sort: SORT_ASC, filters: FILTERS }),
+      current: context({ sort: SORT_ASC, filters: FILTERS }),
+      shifted: false,
+    },
+    {
+      name: 'true when the sort flips direction (asc → desc)',
+      opened: context({ sort: SORT_ASC }),
+      current: context({ sort: { column: 'id', direction: 'desc' } }),
+      shifted: true,
+    },
+    {
+      name: 'true when the sort changes column',
+      opened: context({ sort: SORT_ASC }),
+      current: context({ sort: { column: 'kind', direction: 'asc' } }),
+      shifted: true,
+    },
+    {
+      name: 'true when the sort disappears',
+      opened: context({ sort: SORT_ASC }),
+      current: context(),
+      shifted: true,
+    },
+    {
+      name: 'true when a sort appears',
+      opened: context(),
+      current: context({ sort: SORT_ASC }),
+      shifted: true,
+    },
+    {
+      name: 'true when a filter appears',
+      opened: context(),
+      current: context({ filters: [{ column: 'kind', predicate: "= 'alpha'" }] }),
+      shifted: true,
+    },
+    {
+      name: 'true when a filter disappears',
+      opened: context({ filters: [{ column: 'kind', predicate: "= 'alpha'" }] }),
+      current: context(),
+      shifted: true,
+    },
+    {
+      name: 'true when a filter predicate text changes',
+      opened: context({ filters: [{ column: 'kind', predicate: "= 'alpha'" }] }),
+      current: context({ filters: [{ column: 'kind', predicate: "= 'beta'" }] }),
+      shifted: true,
+    },
+    {
+      // AND-composition is order-sensitive: a reordered list is a different query.
+      name: 'true when filters reorder',
+      opened: context({ filters: FILTERS }),
+      current: context({ filters: REORDERED_FILTERS }),
+      shifted: true,
+    },
+    {
+      name: 'true when the total row count changed under the same query state',
+      opened: context(),
+      current: context({ totalRows: 11 }),
+      shifted: true,
+    },
+    {
+      name: 'true when the effective schema signature changed (rename/cast, m4-3)',
+      opened: context(),
+      current: context({ schemaSignature: 'id\tBIGINT\nname\tVARCHAR' }),
+      shifted: true,
+    },
+    {
+      name: 'false for an overlay-revision-only change (that is a reload, not a shift)',
+      opened: context(),
+      current: context({ overlayRevision: 3 }),
+      shifted: false,
+    },
+  ])('is $name', ({ opened, current, shifted }) => {
+    expect(recordContextShifted(opened, current)).toBe(shifted)
   })
 })
 
 describe('recordContextNeedsReload — the value-only freshness predicate (m4-3)', () => {
-  it('is true for an overlay-revision change with the same query state and schema', () => {
-    expect(recordContextNeedsReload(context(), context({ overlayRevision: 2 }))).toBe(true)
-  })
-
-  it('is false when nothing changed', () => {
-    expect(recordContextNeedsReload(context(), context())).toBe(false)
-  })
-
-  it('is false when the change is a structural shift (close wins over reload)', () => {
-    expect(
-      recordContextNeedsReload(
-        context(),
-        context({ overlayRevision: 2, schemaSignature: 'id\tVARCHAR' }),
-      ),
-    ).toBe(false)
-    expect(
-      recordContextNeedsReload(context(), context({ overlayRevision: 2, totalRows: 99 })),
-    ).toBe(false)
+  it.each<{ name: string; current: RecordContext; needsReload: boolean }>([
+    {
+      name: 'is true for an overlay-revision change with the same query state and schema',
+      current: context({ overlayRevision: 2 }),
+      needsReload: true,
+    },
+    { name: 'is false when nothing changed', current: context(), needsReload: false },
+    {
+      // Close wins over reload: a structural shift is never a value-only reload.
+      name: 'is false when the change is a structural shift (schema signature)',
+      current: context({ overlayRevision: 2, schemaSignature: 'id\tVARCHAR' }),
+      needsReload: false,
+    },
+    {
+      name: 'is false when the change is a structural shift (total row count)',
+      current: context({ overlayRevision: 2, totalRows: 99 }),
+      needsReload: false,
+    },
+  ])('$name', ({ current, needsReload }) => {
+    expect(recordContextNeedsReload(context(), current)).toBe(needsReload)
   })
 })
 

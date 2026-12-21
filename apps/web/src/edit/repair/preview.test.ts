@@ -103,35 +103,69 @@ describe('previewExampleCapSentence — the cap is stated, never implied', () =>
     )
   }
 
-  it('states both numbers when the plan changes more rows than are shown', () => {
-    expect(previewExampleCapSentence(preview(137, 10))).toBe(
-      'Showing the first 10 of 137 changed rows.',
-    )
-  })
+  const rows: readonly {
+    readonly name: string
+    readonly affected: number
+    readonly shown: number
+    readonly expected: string
+  }[] = [
+    {
+      name: 'states both numbers when the plan changes more rows than are shown',
+      affected: 137,
+      shown: 10,
+      expected: 'Showing the first 10 of 137 changed rows.',
+    },
+    {
+      name: 'says "all" when every changed row is shown',
+      affected: 4,
+      shown: 4,
+      expected: 'All 4 changed rows are shown.',
+    },
+    {
+      name: 'says "all" for a zero-affected plan',
+      affected: 0,
+      shown: 0,
+      expected: 'All 0 changed rows are shown.',
+    },
+  ]
 
-  it('says "all" when every changed row is shown', () => {
-    expect(previewExampleCapSentence(preview(4, 4))).toBe('All 4 changed rows are shown.')
-    expect(previewExampleCapSentence(preview(0, 0))).toBe('All 0 changed rows are shown.')
+  it.each(rows)('$name', (row) => {
+    expect(previewExampleCapSentence(preview(row.affected, row.shown)), row.name).toBe(row.expected)
   })
 })
 
 describe('example text — exact, not prettified', () => {
-  it('renders the stored text including edge and interior whitespace', () => {
-    expect(repairValueText('  SG  ')).toBe('  SG  ')
-    expect(repairValueText('a\tb')).toBe('a\tb')
-    expect(repairValueText('')).toBe('')
-  })
+  const rows: readonly {
+    readonly name: string
+    readonly value: unknown
+    readonly expected: string
+    readonly example?: { readonly rowId: string; readonly before: string; readonly after: string }
+  }[] = [
+    {
+      name: 'renders the stored text including edge whitespace',
+      value: '  SG  ',
+      expected: '  SG  ',
+    },
+    {
+      name: 'renders the stored text including interior whitespace',
+      value: 'a\tb',
+      expected: 'a\tb',
+    },
+    { name: 'renders the empty string as empty', value: '', expected: '' },
+    { name: 'renders NULL as NULL, never as an empty cell', value: null, expected: 'NULL' },
+    { name: 'renders undefined as NULL', value: undefined, expected: 'NULL' },
+    {
+      name: 'a non-string value is shown unchanged rather than repaired from a guess',
+      value: 42,
+      expected: '42',
+      example: { rowId: 'base:fv-5-1000#1', before: '42', after: '42' },
+    },
+  ]
 
-  it('renders NULL as NULL, never as an empty cell', () => {
-    expect(repairValueText(null)).toBe('NULL')
-    expect(repairValueText(undefined)).toBe('NULL')
-  })
-
-  it('a non-string value is shown unchanged rather than repaired from a guess', () => {
-    expect(repairExampleFrom('base:fv-5-1000#1', 42, PLAN)).toEqual({
-      rowId: 'base:fv-5-1000#1',
-      before: '42',
-      after: '42',
-    })
+  it.each(rows)('$name', (row) => {
+    expect(repairValueText(row.value), row.name).toBe(row.expected)
+    if (row.example !== undefined) {
+      expect(repairExampleFrom(row.example.rowId, row.value, PLAN), row.name).toEqual(row.example)
+    }
   })
 })

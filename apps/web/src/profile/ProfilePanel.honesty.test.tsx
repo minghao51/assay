@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EngineTableHandle } from '@assay/engine-duckdb'
@@ -99,91 +97,90 @@ beforeEach(() => {
 describe('R-7 — the label names the view in every expanded state', () => {
   // With no staged operations the current view IS the file, so a run through
   // the base op still describes the current dataset view — the default the
-  // decision asks for, stated without a second sentence to read.
-  it('idle: names the view the next run will describe', async () => {
-    await renderState('idle', 0)
+  // decision asks for, stated without a second sentence to read. With staged
+  // ops and no overlay snapshot the current-view run falls back (disclosed);
+  // idle/running/error have no numbers yet, so they name the next run's view.
+  it.each<[string, Mode, number, string, string | null]>([
+    ['idle at 0: names the view the next run will describe', 'idle', 0, NEXT_CURRENT, null],
+    [
+      'idle at 3: names the view the next run will describe',
+      'idle',
+      3,
+      NEXT_CURRENT,
+      PENDING_THREE,
+    ],
+    ['running at 0: still names the view the run will describe', 'running', 0, NEXT_CURRENT, null],
+    [
+      'running at 3: still names the view the run will describe',
+      'running',
+      3,
+      NEXT_CURRENT,
+      PENDING_THREE,
+    ],
+    ['error at 0: still names the view the run will describe', 'error', 0, NEXT_CURRENT, null],
+    [
+      'error at 3: still names the view the run will describe',
+      'error',
+      3,
+      NEXT_CURRENT,
+      PENDING_THREE,
+    ],
+    ['done at 0: the numbers name the current dataset view', 'done', 0, LABEL_CURRENT, null],
+    [
+      'done at 3: the fail-soft numbers name the file as opened and disclose it',
+      'done',
+      3,
+      LABEL_OPENED,
+      FALLBACK_THREE,
+    ],
+  ])('R-7 %s', async (_label, mode, stagedCount, expectedHint, expectedNote) => {
+    await renderState(mode, stagedCount)
 
-    expect(screen.getByTestId('profile-section').getAttribute('data-state')).toBe('idle')
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(NEXT_CURRENT)
-    expect(screen.queryByTestId('profile-staged-note')).toBeNull()
-  })
+    expect(screen.getByTestId('profile-section').getAttribute('data-state')).toBe(mode)
+    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(expectedHint)
+    const note = screen.queryByTestId('profile-staged-note')
+    if (expectedNote === null) {
+      expect(note).toBeNull()
+    } else {
+      expect(note?.textContent).toBe(expectedNote)
+      expect(screen.getByTestId('profile-panel').contains(note)).toBe(true)
+    }
 
-  for (const mode of ['running', 'error'] as const) {
-    it(`R-7 ${mode}: still names the view the run will describe (no numbers yet)`, async () => {
-      await renderState(mode, 0)
-
-      expect(screen.getByTestId('profile-section').getAttribute('data-state')).toBe(mode)
-      expect(screen.getByTestId('profile-standing-hint').textContent).toBe(NEXT_CURRENT)
-      expect(screen.queryByTestId('profile-staged-note')).toBeNull()
-    })
-  }
-
-  it('done at zero staged changes: the numbers name the current dataset view', async () => {
-    await renderState('done', 0)
-
-    expect(screen.getByTestId('profile-section').getAttribute('data-state')).toBe('done')
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(LABEL_CURRENT)
-    expect(screen.queryByTestId('profile-staged-note')).toBeNull()
-  })
-
-  it('keeps the idle explanatory paragraph and its profile-table-id element', async () => {
-    await renderState('idle', 0)
-
-    expect(screen.getByTestId('profile-hint').textContent).toContain(
-      'Compute per-column statistics',
-    )
-    expect(screen.getByTestId('profile-table-id').textContent).toBe(HANDLE.id)
-    // The label is additive: it does not replace the existing idle copy.
-    expect(screen.getByTestId('profile-run')).toBeTruthy()
-  })
-})
-
-describe('R-7 — fail soft is disclosed, never silent', () => {
-  it('a current-view run without an overlay says so and names the file as opened', async () => {
-    await renderState('done', 3)
-
-    // The numbers are base numbers, and BOTH sentences say so.
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(LABEL_OPENED)
-    expect(screen.getByTestId('profile-staged-note').textContent).toBe(FALLBACK_THREE)
-    // Never nothing: the payload rendered.
-    expect(screen.getByTestId('profile-rowcount-value').textContent).toBe('5')
-  })
-
-  it('names the view the numbers describe in every state while ops are staged', async () => {
-    for (const mode of ['idle', 'running', 'error', 'done'] as const) {
-      h.profile.mockReset()
-      await renderState(mode, 3)
-      const label = screen.getByTestId('profile-standing-hint').textContent
-      // idle/running/error: no numbers yet, so the label names the next run;
-      // done: the fail-soft run describes the file, and says so.
-      expect(label).toBe(mode === 'done' ? LABEL_OPENED : NEXT_CURRENT)
-      cleanup()
+    if (mode === 'done' && stagedCount === 3) {
+      // Never nothing: the payload rendered.
+      expect(screen.getByTestId('profile-rowcount-value').textContent).toBe('5')
+    }
+    if (mode === 'idle') {
+      // The label is additive: it keeps the idle explanatory paragraph and the
+      // `profile-table-id` element that the e2e spec reads.
+      expect(screen.getByTestId('profile-hint').textContent).toContain(
+        'Compute per-column statistics',
+      )
+      expect(screen.getByTestId('profile-table-id').textContent).toBe(HANDLE.id)
+      expect(screen.getByTestId('profile-run')).toBeTruthy()
     }
   })
 })
 
 describe('R-16 — staged-changes note at 0/1/N (retargeted copy)', () => {
-  it('omits the note at N=0 while the label remains', async () => {
-    await renderState('idle', 0)
+  it.each<[string, number, string]>([
+    ['uses singular grammar at N=1', 1, PENDING_ONE],
+    [
+      'keeps the note for a net-zero history (cast-then-revert) at N=2',
+      2,
+      '2 staged changes will be included in these statistics.',
+    ],
+    ['uses plural grammar at N=3', 3, PENDING_THREE],
+  ])('R-16 %s', async (_label, stagedCount, expectedNote) => {
+    // N is the active-entry count, not a difference measure: a net-zero
+    // history still has entries to disclose, and the copy stays true.
+    await renderState('idle', stagedCount)
 
-    expect(screen.queryByTestId('profile-staged-note')).toBeNull()
-    expect(screen.getByTestId('profile-standing-hint').textContent).toBe(NEXT_CURRENT)
-  })
-
-  it('uses singular grammar at N=1', async () => {
-    await renderState('idle', 1)
-
-    expect(screen.getByTestId('profile-staged-note').textContent).toBe(PENDING_ONE)
-  })
-
-  it('uses plural grammar at N=3', async () => {
-    await renderState('idle', 3)
-
-    expect(screen.getByTestId('profile-staged-note').textContent).toBe(PENDING_THREE)
+    const note = screen.getByTestId('profile-staged-note')
+    expect(note.textContent).toBe(expectedNote)
+    expect(note.textContent ?? '').not.toMatch(/differ|diverg|stale/i)
     // The note sits inside the panel, not anywhere else in the document.
-    expect(
-      screen.getByTestId('profile-panel').contains(screen.getByTestId('profile-staged-note')),
-    ).toBe(true)
+    expect(screen.getByTestId('profile-panel').contains(note)).toBe(true)
   })
 
   it('removes the note when undo/redo returns the active history to 0', async () => {
@@ -202,50 +199,25 @@ describe('R-16 — staged-changes note at 0/1/N (retargeted copy)', () => {
     expect(screen.queryByTestId('profile-staged-note')).toBeNull()
     expect(screen.getByTestId('profile-standing-hint').textContent).toBe(NEXT_CURRENT)
   })
-
-  it('keeps the note for a net-zero history (cast-then-revert) and never claims divergence', async () => {
-    // Two active entries whose net effect equals base: N is the active-entry
-    // count, not a difference measure — the copy stays true.
-    await renderState('idle', 2)
-
-    const note = screen.getByTestId('profile-staged-note').textContent ?? ''
-    expect(note).toBe('2 staged changes will be included in these statistics.')
-    expect(note).not.toMatch(/differ|diverg|stale/i)
-  })
 })
 
 describe('R-16 — no stale/re-run contract (unchanged by R-7)', () => {
-  it('never renders stale/re-run copy in any state', async () => {
-    for (const mode of ['idle', 'running', 'error', 'done'] as const) {
+  it.each(['idle', 'running', 'error', 'done'] as const)(
+    'never renders stale/re-run copy or the retired base-only sentences in %s',
+    async (mode) => {
       h.profile.mockReset()
       await renderState(mode, 2)
       const text = screen.getByTestId('profile-panel').textContent ?? ''
       expect(text).not.toMatch(/stale/i)
       expect(text).not.toMatch(/re-?run(ning)?|recompute/i)
-      expect(text).not.toMatch(/re-?run/i)
       cleanup()
-    }
-  })
 
-  it('the retired base-only sentences cannot reappear (replaced, not doubled)', async () => {
-    for (const mode of ['idle', 'running', 'error', 'done'] as const) {
       h.profile.mockReset()
       await renderState(mode, 0)
-      const text = screen.getByTestId('profile-panel').textContent ?? ''
-      expect(text).not.toContain(RETIRED_HINT)
-      expect(text).not.toContain(RETIRED_NOTE_FRAGMENT)
+      const textAtZero = screen.getByTestId('profile-panel').textContent ?? ''
+      expect(textAtZero).not.toContain(RETIRED_HINT)
+      expect(textAtZero).not.toContain(RETIRED_NOTE_FRAGMENT)
       cleanup()
-    }
-  })
-
-  it('source pin: the panel ships no "Profile is stale" banner and no re-run copy', () => {
-    const source = readFileSync(
-      resolve(process.cwd(), 'apps', 'web', 'src', 'profile', 'ProfilePanel.tsx'),
-      'utf8',
-    )
-    expect(source).not.toContain('Profile is stale')
-    expect(source).not.toMatch(/\bre-?run(ning)?\b/i)
-    // The retired copy lives only in the pins that prove it is gone.
-    expect(source).not.toContain(RETIRED_NOTE_FRAGMENT)
-  })
+    },
+  )
 })

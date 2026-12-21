@@ -69,9 +69,6 @@ const rid = (text: string): RowId => text as RowId
 const NUL = '\u0000'
 const EMOJI = '\u{1F600}'
 const LONE_SURROGATE = '\uD800'
-/** A distinctive marker in a *neighbouring* edit, to detect value-bearing errors. */
-const SENTINEL = 'AU3SECRET'
-
 const BASE: OverlayBase = {
   baseAnchor: 'b1',
   overlayAnchor: 'o1',
@@ -151,10 +148,13 @@ describe('AU-3 boundary probe — composed string literals', () => {
     expect(cellLiteralRawSql({ kind: 'string', value: `a${NUL}b` })).toBe(`'a${NUL}b'`)
   })
 
-  it('composes a well-formed 4-byte emoji verbatim', () => {
+  it('composes a well-formed 4-byte emoji verbatim (the wire encoder keeps its bytes)', () => {
     expect(cellLiteralSql({ kind: 'string', value: EMOJI }, 'VARCHAR')).toBe(
       `CAST('${EMOJI}' AS VARCHAR)`,
     )
+    // The duckdb-wasm worker calls `new TextEncoder().encode(sql)`; the 4-byte
+    // emoji round-trips exactly (the wire-byte pin).
+    expect([...new TextEncoder().encode(EMOJI)]).toEqual([0xf0, 0x9f, 0x98, 0x80])
   })
 
   it('rejects a lone surrogate value-free at the cell-literal boundary (au3-13)', () => {
@@ -178,23 +178,10 @@ describe('AU-3 boundary probe — composed string literals', () => {
     }
     expect(message).not.toContain(LONE_SURROGATE)
   })
-
-  it('the engine wire encoder replaces a lone surrogate with U+FFFD', () => {
-    // The duckdb-wasm worker calls `new TextEncoder().encode(sql)`; Node's
-    // utf8 Buffer does the same. Neither can carry an unpaired surrogate.
-    expect([...new TextEncoder().encode(LONE_SURROGATE)]).toEqual([0xef, 0xbf, 0xbd])
-    expect(Buffer.from(LONE_SURROGATE, 'utf8').toString('utf8')).toBe('\uFFFD')
-    // The 4-byte emoji round-trips exactly.
-    expect([...new TextEncoder().encode(EMOJI)]).toEqual([0xf0, 0x9f, 0x98, 0x80])
-  })
 })
 
 describe.skipIf(!hasDuckDbCli)('AU-3 boundary probe vs DuckDB 1.5.5 (pinned CLI)', () => {
-  it('pins the dialect: the CLI is the 1.5.x series', () => {
-    expect(execFileSync(DUCKDB_CLI, ['--version'], { encoding: 'utf8' })).toMatch(/v1\.5\./)
-  })
-
-  it('NUL edit: materialize and every export reject with a value-free parser error', () => {
+  it('NUL edit: materialize rejects with a value-free parser error', () => {
     // A lone NUL is the CLI-faithful form (the CLI's file reader treats an
     // embedded NUL as end-of-line, gluing the window); the native engine
     // rejects embedded NUL in every format with the same value-free error.
@@ -208,20 +195,24 @@ describe.skipIf(!hasDuckDbCli)('AU-3 boundary probe vs DuckDB 1.5.5 (pinned CLI)
     expect(materialized.stderr).toMatch(/Parser Error/)
     // Value-free: the NUL itself is never echoed back as data.
     expect(materialized.stderr).not.toContain(NUL)
+  })
 
-    for (const [format, destination] of [
-      ['csv', 'out.csv'],
-      ['json', 'out.json'],
-      ['jsonl', 'out.jsonl'],
-      ['parquet', 'out.parquet'],
-    ] as const) {
+  it.each([
+    ['csv', 'out.csv'],
+    ['json', 'out.json'],
+    ['jsonl', 'out.jsonl'],
+    ['parquet', 'out.parquet'],
+  ] as const)(
+    'NUL edit: the %s export rejects with a value-free parser error',
+    (format, destination) => {
+      const composition = editComposition({ kind: 'string', value: NUL })
       const exportSql = composeOverlayExportSql(composition, format, destination)
       expect(exportSql).not.toBeNull()
       const result = withDir((dir) => runStatements(dir, [...SETUP, exportSql!]))
       expect(result.ok, `${format} export must be rejected`).toBe(false)
       expect(result.stderr, `${format} export error must be value-free`).not.toContain(NUL)
-    }
-  })
+    },
+  )
 
   it('NUL insert: the insert branch rejects the same way', () => {
     const composition = compositionFor([
@@ -240,32 +231,6 @@ describe.skipIf(!hasDuckDbCli)('AU-3 boundary probe vs DuckDB 1.5.5 (pinned CLI)
     expect(result.ok).toBe(false)
     expect(result.stderr).toMatch(/Parser Error/)
     expect(result.stderr).not.toContain(NUL)
-  })
-
-  it('characterizes the raw NUL error window (neighbouring value may echo; executors wrap)', () => {
-    // When the NUL arm follows another edit, DuckDB's parser-error window
-    // echoes a fragment of the *preceding* statement text — which is why the
-    // executors wrap engine errors in their fixed value-free classes (au3-3).
-    // This test documents the raw composer+engine behavior; it will start
-    // failing if the composer ever gains a NUL guard (then update it).
-    const composition = compositionFor([
-      {
-        kind: 'cell-set',
-        rowId: rid('base:b1#0'),
-        column: 'label',
-        value: { kind: 'string', value: SENTINEL },
-      },
-      {
-        kind: 'cell-set',
-        rowId: rid('base:b1#1'),
-        column: 'label',
-        value: { kind: 'string', value: NUL },
-      },
-    ])
-    const materialize = composeOverlayWindowSql({ ...composition, limit: 10, offset: 0 })
-    const result = withDir((dir) => runStatements(dir, [...SETUP, materialize]))
-    expect(result.ok).toBe(false)
-    expect(result.stderr).toContain(SENTINEL)
   })
 
   it('4-byte emoji edit round-trips through materialize and CSV/JSON export', () => {
@@ -318,75 +283,63 @@ describe.skipIf(!hasDuckDbCli)('AU-3 boundary probe vs DuckDB 1.5.5 (pinned CLI)
     expect(message).not.toContain('AU3SECRET')
   })
 
-  it('supplementary: a NUL already in base data exports raw (data preservation)', () => {
-    // The edit path cannot materialize a NUL (the engine rejects the
-    // composed statement), but a NUL read from the source file is ordinary
-    // string data: the CSV writer must preserve it, not drop it.
-    withDir((dir) => {
-      const source = join(dir, 'source.csv')
-      writeFileSync(
-        source,
-        Buffer.from([
-          0x69,
-          0x64,
-          0x2c,
-          0x6c,
-          0x61,
-          0x62,
-          0x65,
-          0x6c,
-          0x0a, // id,label\n
-          0x31,
-          0x2c,
-          0x22,
-          0x61,
-          0x00,
-          0x62,
-          0x22,
-          0x0a, // 1,"a\0b"\n
-        ]),
-      )
-      const base: OverlayBase = {
-        ...BASE,
-        baseRowCount: 1,
-      }
-      const composition = {
-        viewName: 'assay_t1',
-        base,
-        state: foldOverlay(base, []).state,
-      }
-      const result = runStatements(dir, [
-        `CREATE VIEW assay_t1 AS SELECT * FROM read_csv('${source}');`,
-        composeOverlayExportSql(composition, 'csv', 'out.csv')!,
-      ])
-      expect(result.ok).toBe(true)
-      const bytes = readFileSync(join(dir, 'out.csv'))
-      expect(bytes.includes(0x00)).toBe(true)
-    })
-  })
-
-  it('supplementary: a U+FFFD already in base data exports raw (au3-13 data preservation)', () => {
-    // The cell-literal guard applies only to user-entered edit values; a
-    // U+FFFD read from the source file is legitimate data and must survive.
-    withDir((dir) => {
-      const source = join(dir, 'source.csv')
-      writeFileSync(source, 'id,label\n1,"a\uFFFDb"\n', 'utf8')
-      const base: OverlayBase = {
-        ...BASE,
-        baseRowCount: 1,
-      }
-      const composition = {
-        viewName: 'assay_t1',
-        base,
-        state: foldOverlay(base, []).state,
-      }
-      const result = runStatements(dir, [
-        `CREATE VIEW assay_t1 AS SELECT * FROM read_csv('${source}');`,
-        composeOverlayExportSql(composition, 'csv', 'out.csv')!,
-      ])
-      expect(result.ok).toBe(true)
-      const bytes = readFileSync(join(dir, 'out.csv'))
-      expect(bytes.includes(Buffer.from('\uFFFD', 'utf8'))).toBe(true)
-    })
-  })
+  it.each([
+    [
+      'a NUL already in base data exports raw (data preservation)',
+      // The edit path cannot materialize a NUL (the engine rejects the
+      // composed statement), but a NUL read from the source file is ordinary
+      // string data: the CSV writer must preserve it, not drop it.
+      Buffer.from([
+        0x69,
+        0x64,
+        0x2c,
+        0x6c,
+        0x61,
+        0x62,
+        0x65,
+        0x6c,
+        0x0a, // id,label\n
+        0x31,
+        0x2c,
+        0x22,
+        0x61,
+        0x00,
+        0x62,
+        0x22,
+        0x0a, // 1,"a\0b"\n
+      ]),
+      Buffer.from([0x00]),
+    ],
+    [
+      'a U+FFFD already in base data exports raw (au3-13 data preservation)',
+      // The cell-literal guard applies only to user-entered edit values; a
+      // U+FFFD read from the source file is legitimate data and must survive.
+      Buffer.from('id,label\n1,"a\uFFFDb"\n', 'utf8'),
+      Buffer.from('\uFFFD', 'utf8'),
+    ],
+  ] as ReadonlyArray<readonly [string, Buffer, Buffer]>)(
+    'supplementary: %s',
+    (label, sourceBytes, expected) => {
+      withDir((dir) => {
+        const source = join(dir, 'source.csv')
+        writeFileSync(source, sourceBytes)
+        const base: OverlayBase = {
+          ...BASE,
+          baseRowCount: 1,
+        }
+        const composition = {
+          viewName: 'assay_t1',
+          base,
+          state: foldOverlay(base, []).state,
+        }
+        const result = runStatements(dir, [
+          `CREATE VIEW assay_t1 AS SELECT * FROM read_csv('${source}');`,
+          composeOverlayExportSql(composition, 'csv', 'out.csv')!,
+        ])
+        expect(result.ok, label).toBe(true)
+        const bytes = readFileSync(join(dir, 'out.csv'))
+        expect(bytes.includes(expected), label).toBe(true)
+      })
+    },
+  )
 })

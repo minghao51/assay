@@ -27,32 +27,50 @@ import type { DatasetSession } from './sessions/session-reset'
  * compilePipeline run FOR REAL — the honest empty/error states are exercised
  * against the real p-1/p-2 surfaces.
  *
- * What is pinned here:
+ * The audit shape (the 2026-12 test audit): this file pins the
+ * App-level WIRING — the panel's placement, the picker/engine seams, the
+ * dataset-session-scoped state machine, and the cross-panel handoffs. What a
+ * unit/component test can pin alone stays with its owner
+ * (`pipeline/dcr-export.test.ts`, `pipeline/pipeline-model.test.ts`,
+ * `pipeline/PipelinePanel.test.tsx`, `App.shell.test.tsx`), and byte-exact
+ * presentation detail stays with `tests/e2e/pipeline-panel-journey.spec.ts`.
+ * Where only an e2e spec owns a fact, ONE trimmed App-level assertion remains
+ * here — a fast test is never traded for a browser test.
  *
- * 1. the provisional placement facts (section present in the ready frame;
- *    zero state; the f-1 session reset drops pipeline state on re-open);
- * 2. the honest error states: located parse errors and DAG/compile
- *    refusals render as alerts, nothing executed;
- * 3. the inspect list: topological order, kinds, relations, output flags,
- *    source pending/bound states (C2 — never guessed);
- * 4. the run discipline: unbound-source refusal collects ALL missing
- *    sources and calls the engine zero times; the Run control is disabled
- *    (serialized) while a run is in flight — AND the in-hook in-flight
- *    check is pinned directly (a second run() driven while in flight is a
- *    no-op: jsdom clicks bypass the disabled control); live per-node
- *    status; the completed state's row counts; the typed canceled outcome
- *    (named partial + next node, boundary disclosure); the value-free
- *    failed state naming the failing node — with the NEGATIVE sweep: the
- *    settled failed/canceled surfaces carry neither the picked source file
- *    name nor any dataset text (a mutant embedding picked names into the
- *    failure `message` must fail here);
+ * The cases are grouped into tables, one `it.each` per failure class, so a new
+ * instance of a known class is a ROW, not a new test:
+ *
+ * 1. placement (the pipeline section is the last tool-pane resident) and the
+ *    honest zero state; the f-1 session reset drops pipeline state on re-open;
+ * 2. A1 — a pipeline document that cannot be used fails honestly and executes
+ *    nothing (dismissed picker, unreadable file, located parse errors, a
+ *    DAG/compile refusal);
+ * 3. the inspect list (topological order, kinds, the single terminal flag);
+ *    A2 — a run that cannot start is refused before any engine call (unbound
+ *    source, missing contract, unparseable contract, the runner's own
+ *    pre-flight refusal); A3 — source binding degrades honestly (the typed
+ *    bind-failed alert, retry, then the bound state);
+ * 4. the run discipline: serialized at the UI level (live per-node status, a
+ *    disabled control, a no-op second click, re-enable) — AND the in-hook
+ *    in-flight check pinned directly (jsdom clicks bypass the disabled
+ *    control); the completed counts by shape; the typed canceled outcome
+ *    (named partial + next node); the failed state naming the failing node and
+ *    the partial relations; a non-typed engine failure's readable message;
  * 5. outputs → the grid-native preview (p2-6): "Preview output" opens the
  *    materialized relation through the p2-1 handle op, driving the EXISTING
- *    grid model/schema surfaces (never a SQL-result detour);
- * 6. privacy: picked file names never render (ADR 0025); a rejecting
- *    source pick degrades to the typed bind-failed alert (the open path's
- *    honest-degradation pattern, per node), and run-failure messages render
- *    through `sanitizePipelineText` like every other dynamic string.
+ *    grid model/schema surfaces (never a SQL-result detour); A9 — the preview
+ *    lifecycle (a run starts, a parked delivery lands late, a new document
+ *    opens);
+ * 6. gates and contracts: the gated pipeline's nodes/lineage, the gated
+ *    outcome and its re-bind fix, A7 — the materialization badge per mode
+ *    (source / view / export / ephemeral), A8 — the preview schema delta
+ *    (present, and honestly absent when the input is unaddressable), A4 — the
+ *    contract bind failure classes;
+ * 7. A5 — the DCR export refuses before deriving or writing (same node, an
+ *    unresolved materialization, the opened file as destination, a delivery
+ *    write failure), and otherwise delivers exactly one artifact; A6 — ONE
+ *    shared ADR 0025 value-free sweep (no picked file name, no dataset
+ *    content anywhere on the page).
  */
 
 /** Fake open result: the engine's opaque handle shape (engine-generated id). */
@@ -290,6 +308,12 @@ const h = vi.hoisted(() => ({
    * acquisition + byte write are faked.
    */
   dcrWrites: [] as string[],
+  /**
+   * How many times the faked byte write was ATTEMPTED (including a throw).
+   * `dcrWrites` records only successes, so a failed delivery row needs this
+   * to prove the write was actually tried rather than never reached.
+   */
+  dcrWriteAttempts: 0,
   /** When true, the faked destination acquisition reports the same-source refusal. */
   dcrSameSource: false,
   /** When true, the faked byte write throws (a delivery failure). */
@@ -407,6 +431,7 @@ vi.mock('./pipeline/dcr-export', async (importOriginal) => {
       _destination: unknown,
       content: { readonly yaml: string },
     ): Promise<'download'> => {
+      h.dcrWriteAttempts += 1
       if (h.dcrFailWrite) throw new Error('disk full')
       h.dcrWrites.push(content.yaml)
       return 'download' as const
@@ -475,6 +500,85 @@ async function loadValidationContract(yaml: string): Promise<void> {
   })
 }
 
+/**
+ * Bind the pipeline's single source node through the REAL picker path. The
+ * default picked name is the `source-dataset.parquet` fixture the privacy
+ * assertions look for; pass a `DATASET_SENTINEL`-carrying file when the test
+ * also sweeps for dataset content.
+ */
+async function bindSourcePick(file: File = datasetFile('source-dataset.parquet')): Promise<void> {
+  h.queue.push(file)
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('pipeline-bind'))
+  })
+}
+
+/** Click Run (the serialized entry point) and let the first boundary settle. */
+async function startRun(): Promise<void> {
+  await act(async () => {
+    fireEvent.click(screen.getByTestId('pipeline-run'))
+  })
+}
+
+/** Deliver the run outcome the fake runner is holding (resolve). */
+async function settleRun(result: PipelineRunResult): Promise<void> {
+  await act(async () => {
+    h.resolveRun?.(result)
+  })
+}
+
+/** Reject the run outcome the fake runner is holding (typed or not). */
+async function failRun(error: unknown): Promise<void> {
+  await act(async () => {
+    h.rejectRun?.(error)
+  })
+}
+
+/** One rendered node row of the inspect list (`null` when it did not render). */
+function nodeRow(nodeId: string): HTMLElement | null {
+  return document.querySelector(
+    `[data-testid="pipeline-node"][data-node-id="${nodeId}"]`,
+  ) as HTMLElement | null
+}
+
+/** The materialization badge element of one rendered node row. */
+function materializationBadge(nodeId: string): HTMLElement {
+  const row = nodeRow(nodeId)
+  if (row === null) throw new Error(`expected a rendered node row for ${nodeId}`)
+  return within(row).getByTestId('pipeline-node-materialization')
+}
+
+/**
+ * The picked file names these fixtures use. ADR 0025: a picked name is
+ * transported to the engine for format detection and is NEVER rendered — a
+ * mutant that prints one into a binding line, a run state or a failure
+ * `message` must fail the sweep below.
+ */
+const PICKED_FILE_NAMES = [
+  'primary.jsonl',
+  'pipeline-pin.yaml',
+  'source-dataset.parquet',
+  'customers.csv',
+  'gate-contract.yaml',
+] as const
+
+/**
+ * The ONE ADR 0025 negative sweep (A6): the rendered container carries neither
+ * a picked file name nor any dataset content. `extras` supplies the content
+ * marker a test bound (e.g. `DATASET_SENTINEL`) plus anything else that must
+ * not surface.
+ */
+function expectValueFree(container: HTMLElement, extras: readonly string[] = []): void {
+  const rendered = container.textContent ?? ''
+  for (const leak of [...PICKED_FILE_NAMES, ...extras]) {
+    expect(rendered).not.toContain(leak)
+  }
+}
+
+/**
+ * The f-1 reset discipline: every test starts from a clean fake-boundary
+ * slate (the picker queue, the parked runner, the faked export seams).
+ */
 afterEach(() => {
   cleanup()
   h.queue.length = 0
@@ -491,6 +595,7 @@ afterEach(() => {
   h.deferPreviewRelation = null
   h.resolvePreviewRegistration = null
   h.dcrWrites.length = 0
+  h.dcrWriteAttempts = 0
   h.dcrSameSource = false
   h.dcrFailWrite = false
 })
@@ -501,30 +606,19 @@ describe('pipeline panel — placement and empty states (p-5)', () => {
     await openDataset('primary.jsonl')
 
     // Panel-placement ruling (queue 2026-10-02): the pipeline panel is the last
-    // tool-pane resident, after profile.
+    // tool-pane resident, after profile. The full tool-pane order, the nav
+    // order and the collapse/mount invariants are owned by
+    // `App.shell.test.tsx:224-234` and its managed-disclosure cases — only the
+    // pipeline's position is pinned here.
     const rendered = Array.from(
       document.querySelectorAll('.workbench-tools .workbench-section'),
     ).map((section) => section.getAttribute('data-section'))
     expect(rendered[rendered.length - 1]).toBe('pipeline')
-    expect(rendered.indexOf('pipeline')).toBeGreaterThan(rendered.indexOf('profile'))
 
-    // The shell owns the managed disclosure; it starts collapsed (one-section
-    // first paint) and expanding it mounts/keeps the panel body.
-    const toggle = screen.getByTestId('section-toggle-pipeline')
-    expect(toggle.getAttribute('aria-expanded')).toBe('false')
-    await act(async () => {
-      fireEvent.click(toggle)
-    })
-    expect(toggle.getAttribute('aria-expanded')).toBe('true')
-    expect(screen.getByTestId('pipeline-panel')).toBeTruthy()
+    // The zero state is the panel's honest first paint: nothing loaded, so
+    // nothing is guessed (no list, no summary, no source state).
     expect(screen.getByTestId('pipeline-zero-state').textContent).toMatch(/No pipeline open/)
-
-    // Collapse keeps the body mounted (CSS-only collapse invariant).
-    await act(async () => {
-      fireEvent.click(toggle)
-    })
-    expect(document.getElementById('section-pipeline-content')?.hasAttribute('hidden')).toBe(true)
-    expect(screen.getByTestId('pipeline-panel')).toBeTruthy()
+    expect(screen.queryByTestId('pipeline-summary')).toBeNull()
   })
 
   it('drops pipeline state when a new dataset session opens (f-1 reset)', async () => {
@@ -540,83 +634,114 @@ describe('pipeline panel — placement and empty states (p-5)', () => {
   })
 })
 
-describe('pipeline panel — honest empty/error states (p-5)', () => {
-  it('restores the zero state when the picker is dismissed and reports unreadable files honestly', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
+describe('pipeline panel — honest document failures (p-5)', () => {
+  /** One way a picked pipeline document can be unusable. */
+  interface UnusableDocumentRow {
+    /** The case this row came from (the audited test's subject). */
+    readonly label: string
+    /** Queue the pick, or make the picker resolve null. */
+    readonly arrange: () => void
+    /** The honest surface this row pins. */
+    readonly verify: () => Promise<void>
+  }
 
-    // Dismissed picker: back to the zero state, nothing loaded.
-    h.pickerResult = 'dismissed'
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-open'))
-    })
-    await screen.findByTestId('pipeline-zero-state')
-    expect(screen.queryByTestId('pipeline-read-error')).toBeNull()
-
-    // A file whose text cannot be read: the honest fixed alert, no parse.
-    const unreadable = {
-      name: 'unreadable.yaml',
-      text: async () => {
-        throw new Error('stream closed')
+  /**
+   * A1 — every unusable document, one table. The promise is identical per row:
+   * the failure is rendered honestly as an alert and NOTHING is executed, so
+   * the tail is shared and each row owns only its own disclosure.
+   */
+  const UNUSABLE_DOCUMENT_ROWS: UnusableDocumentRow[] = [
+    {
+      // A dismissed picker is not an error: the panel restores the pre-open
+      // (zero) state and reports nothing.
+      label: 'a dismissed picker restores the zero state',
+      arrange: () => {
+        h.pickerResult = 'dismissed'
       },
-    } as unknown as File
-    h.pickerResult = 'ok'
-    h.queue.push(unreadable)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-open'))
-    })
-    const alert = await screen.findByTestId('pipeline-read-error')
-    expect(alert.getAttribute('role')).toBe('alert')
-    expect(alert.textContent).toMatch(/could not be read/)
-    expect(h.runCalls).toBe(0)
-  })
+      verify: async () => {
+        await screen.findByTestId('pipeline-zero-state')
+        expect(screen.queryByTestId('pipeline-read-error')).toBeNull()
+      },
+    },
+    {
+      // A file whose text cannot be read: the honest fixed alert, no parse.
+      label: 'a file whose text cannot be read',
+      arrange: () => {
+        const unreadable = {
+          name: 'unreadable.yaml',
+          text: async () => {
+            throw new Error('stream closed')
+          },
+        } as unknown as File
+        h.queue.push(unreadable)
+      },
+      verify: async () => {
+        const alert = await screen.findByTestId('pipeline-read-error')
+        expect(alert.getAttribute('role')).toBe('alert')
+        expect(alert.textContent).toMatch(/could not be read/)
+      },
+    },
+    {
+      // An unsupported version: the total parser's LOCATED error list.
+      label: 'a located parse error',
+      arrange: () => {
+        h.queue.push(yamlFile('pipeline-pin.yaml', BAD_YAML))
+      },
+      verify: async () => {
+        const alert = await screen.findByTestId('pipeline-parse-errors')
+        expect(alert.getAttribute('role')).toBe('alert')
+        // Located: the p-1 canonical path:line:column form is present.
+        expect(screen.getByTestId('pipeline-parse-error').textContent).toMatch(/\d+:\d+/)
+      },
+    },
+    {
+      // A genuinely unrunnable DAG (a node consuming a node that does not
+      // exist): DAG validation refuses it before compilation.
+      label: 'a DAG refusal naming the missing reference',
+      arrange: () => {
+        h.queue.push(yamlFile('pipeline-pin.yaml', INVALID_YAML))
+      },
+      verify: async () => {
+        const alert = await screen.findByTestId('pipeline-invalid')
+        expect(alert.getAttribute('role')).toBe('alert')
+        // A located, value-free refusal: the missing reference is named.
+        expect(screen.getAllByTestId('pipeline-invalid-error').length).toBeGreaterThan(0)
+        expect(alert.textContent).toContain('missing')
+      },
+    },
+  ]
 
-  it('renders located parse errors as an alert and executes nothing', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
-    h.queue.push(yamlFile('pipeline-pin.yaml', BAD_YAML))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-open'))
-    })
-
-    const alert = await screen.findByTestId('pipeline-parse-errors')
-    expect(alert.getAttribute('role')).toBe('alert')
-    // Located: the p-1 canonical path:line:column form is present.
-    expect(screen.getByTestId('pipeline-parse-error').textContent).toMatch(/\d+:\d+/)
-    expect(screen.queryByTestId('pipeline-summary')).toBeNull()
-    expect(h.runCalls).toBe(0)
-  })
-
-  it('renders DAG/compile refusals as an alert and executes nothing', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
-    h.queue.push(yamlFile('pipeline-pin.yaml', INVALID_YAML))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-open'))
-    })
-
-    const alert = await screen.findByTestId('pipeline-invalid')
-    expect(alert.getAttribute('role')).toBe('alert')
-    // A located, value-free refusal: the missing reference is named.
-    expect(screen.getAllByTestId('pipeline-invalid-error').length).toBeGreaterThan(0)
-    expect(alert.textContent).toContain('missing')
-    expect(screen.queryByTestId('pipeline-summary')).toBeNull()
-    expect(h.runCalls).toBe(0)
-  })
+  it.each(UNUSABLE_DOCUMENT_ROWS)(
+    'a pipeline document that cannot be used fails honestly: $label',
+    async (row) => {
+      render(<App />)
+      await openDataset('primary.jsonl')
+      row.arrange()
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('pipeline-open'))
+      })
+      await row.verify()
+      // The shared tail: nothing was loaded and nothing was executed.
+      expect(screen.queryByTestId('pipeline-summary')).toBeNull()
+      expect(h.runCalls).toBe(0)
+    },
+  )
 })
 
-describe('pipeline panel — inspect, sources (C2), run, outputs (p-5)', () => {
-  it('lists the DAG in topological order and refuses a run with unbound sources', async () => {
+describe('pipeline panel — inspect, sources (C2), run discipline, outputs (p-5)', () => {
+  it('lists the DAG in topological (execution) order with kinds and one terminal node', async () => {
     render(<App />)
     await openDataset('primary.jsonl')
     await openPipeline(PIPELINE_YAML)
 
-    // Summary: authored name + node count + terminal-node count + pending sources.
+    // Summary: authored name + node count + terminal-node count + pending
+    // sources. The counts are asserted by SHAPE — the exact literals are
+    // pinned in `tests/e2e/pipeline-panel-journey.spec.ts:84-89`.
     const summary = screen.getByTestId('pipeline-summary')
     expect(summary.textContent).toContain('web_pin')
-    expect(summary.textContent).toContain('4 nodes in execution order')
-    expect(summary.textContent).toContain('1 terminal node')
-    expect(summary.textContent).toContain('1 source awaiting a dataset')
+    expect(summary.textContent).toMatch(/\d+ nodes in execution order/)
+    expect(summary.textContent).toMatch(/1 terminal node\b/)
+    expect(summary.textContent).toMatch(/\d+ sources? awaiting a dataset/)
 
     // The ordered list: topological (execution) order with kinds/relations.
     const nodes = screen.getAllByTestId('pipeline-node')
@@ -642,143 +767,236 @@ describe('pipeline panel — inspect, sources (C2), run, outputs (p-5)', () => {
     expect(screen.getByTestId('pipeline-source-pending').textContent).toMatch(
       /No dataset bound yet/,
     )
+  })
 
-    // Run with an unbound source: collect-all, disclose, refuse — and the
-    // engine was never called.
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
+  /** One run that must never reach the engine. */
+  interface RunRefusalRow {
+    /** The case this row came from (the audited test's subject). */
+    readonly label: string
+    /** Drive the panel up to (not including) the Run click. */
+    readonly arrange: () => Promise<void>
+    /** What the refusal alert must disclose (the node / contract / class). */
+    readonly names: readonly string[]
+    /** Engine calls this row expects: 0 = refused before any engine call. */
+    readonly runCalls: number
+    /** Delivers a runner-side refusal after the run started (the last row). */
+    readonly deliver?: () => Promise<void>
+  }
+
+  /**
+   * A2 — every run that cannot start, one table. All of them disclose the
+   * named node/contract in ONE alert line and execute nothing; the last row is
+   * the one class where the engine WAS called — the runner itself refused at
+   * its boundary (a pre-flight refusal, not a node failure).
+   */
+  const RUN_REFUSAL_ROWS: RunRefusalRow[] = [
+    {
+      // C2 collect-all-disclose-refuse: the unbound source is named and no
+      // engine call happens.
+      label: 'an unbound source',
+      arrange: async () => {
+        await openPipeline(PIPELINE_YAML)
+      },
+      names: ['Missing datasets', 'customers'],
+      runCalls: 0,
+    },
+    {
+      // The panel LOADS gate pipelines (the runner binds them); the validate
+      // node's missing contract is collected and disclosed like a source.
+      label: 'a validate node with no contract',
+      arrange: async () => {
+        await openPipeline(GATED_PIPELINE_YAML)
+        await bindSourcePick()
+      },
+      names: ['Missing contracts', 'gate'],
+      runCalls: 0,
+    },
+    {
+      // The contract was picked but could not be parsed: the node stays
+      // unbound, so the run is refused rather than starting on a partial
+      // binding.
+      label: 'an unparseable contract bound to the node',
+      arrange: async () => {
+        await openPipeline(GATED_PIPELINE_YAML)
+        await bindSourcePick()
+        h.queue.push(yamlFile('broken-contract.yaml', BAD_CONTRACT_YAML))
+        await act(async () => {
+          fireEvent.click(screen.getByTestId('pipeline-bind-contract'))
+        })
+        expect(screen.getByTestId('pipeline-contract-parse-error')).toBeTruthy()
+      },
+      names: ['Missing contracts', 'gate'],
+      runCalls: 0,
+    },
+    {
+      // The runner's own gates (an unbound diff key set, here a missing
+      // source): rendered with the fixed value-free class text and the refused
+      // node ids. This refusal arrives AFTER the engine call.
+      label: "the runner's own pre-flight refusal",
+      arrange: async () => {
+        await openPipeline(PIPELINE_YAML)
+        await bindSourcePick()
+      },
+      deliver: async () => {
+        await failRun(new PipelineRunRefusalError('missing-source', 'customers'))
+      },
+      names: ['customers', 'no dataset binding'],
+      runCalls: 1,
+    },
+  ]
+
+  it.each(RUN_REFUSAL_ROWS)('a run that cannot start is refused: $label', async (row) => {
+    render(<App />)
+    await openDataset('primary.jsonl')
+    await row.arrange()
+    await startRun()
+    if (row.deliver !== undefined) await row.deliver()
+
     const refused = screen.getByTestId('pipeline-run-refused')
     expect(refused.getAttribute('role')).toBe('alert')
-    expect(refused.textContent).toContain('customers')
+    for (const name of row.names) expect(refused.textContent).toContain(name)
+    // "Nothing was executed" is the class promise, on every refusal path.
     expect(refused.textContent).toContain('Nothing was executed')
-    expect(h.runCalls).toBe(0)
+    expect(h.runCalls).toBe(row.runCalls)
   })
 
-  it('degrades a rejecting source pick honestly (bind-failed alert, retry available, nothing executed)', async () => {
+  /** One source-binding outcome from the picker path. */
+  interface SourceBindRow {
+    readonly label: string
+    /** When set, the picked handle rejects `getFile` (revoked/unreadable). */
+    readonly failGetFile: boolean
+    readonly verify: () => Promise<void>
+  }
+
+  /**
+   * A3 — source binding degrades honestly. The pick can succeed while the file
+   * handle rejects (revoked/unreadable): that is the open path's honest
+   * degradation pattern mirrored per source node (reviewer round 1) — a typed,
+   * located, value-free alert, never an unhandled rejection and never a
+   * partial binding — and the pick gesture stays available for a retry.
+   */
+  const SOURCE_BIND_ROWS: SourceBindRow[] = [
+    {
+      label: 'a rejecting file handle degrades to the bind-failed alert (retry available)',
+      failGetFile: true,
+      verify: async () => {
+        const alert = screen.getByTestId('pipeline-source-bind-error')
+        expect(alert.getAttribute('role')).toBe('alert')
+        expect(alert.getAttribute('data-node-id')).toBe('customers')
+        expect(alert.textContent).toMatch(/could not be read/)
+        // Value-free: neither the picked name nor the dataset content reaches
+        // the alert (the page-wide sweep lives in the A6 test).
+        expect(alert.textContent).not.toContain('source-dataset.parquet')
+        expect(alert.textContent).not.toContain(DATASET_SENTINEL)
+        // Still honestly unbound; nothing was executed.
+        expect(screen.queryByTestId('pipeline-source-bound')).toBeNull()
+        expect(h.runCalls).toBe(0)
+
+        // The pick gesture stays available: a retry with a readable handle
+        // binds.
+        h.failGetFile = false
+        await bindSourcePick(datasetFile('source-dataset.parquet', DATASET_SENTINEL))
+        expect(screen.getByTestId('pipeline-source-bound')).toBeTruthy()
+        expect(screen.queryByTestId('pipeline-source-bind-error')).toBeNull()
+      },
+    },
+    {
+      label: 'a readable handle binds the source (pending → bound)',
+      failGetFile: false,
+      verify: async () => {
+        expect(screen.getByTestId('pipeline-source-bound')).toBeTruthy()
+        expect(screen.queryByTestId('pipeline-source-bind-error')).toBeNull()
+        expect(screen.queryByTestId('pipeline-source-pending')).toBeNull()
+      },
+    },
+  ]
+
+  it.each(SOURCE_BIND_ROWS)('source binding degrades honestly: $label', async (row) => {
     render(<App />)
     await openDataset('primary.jsonl')
     await openPipeline(PIPELINE_YAML)
-
-    // The pick succeeds but the file handle rejects (revoked/unreadable):
-    // the open path's honest-degradation pattern, mirrored per source node
-    // (reviewer round 1) — a typed, located, value-free alert, never an
-    // unhandled rejection and never a partial binding.
-    h.queue.push(datasetFile('source-dataset.parquet', DATASET_SENTINEL))
-    h.failGetFile = true
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    const alert = screen.getByTestId('pipeline-source-bind-error')
-    expect(alert.getAttribute('role')).toBe('alert')
-    expect(alert.getAttribute('data-node-id')).toBe('customers')
-    expect(alert.textContent).toMatch(/could not be read/)
-    expect(alert.textContent).not.toContain('source-dataset.parquet')
-    expect(alert.textContent).not.toContain(DATASET_SENTINEL)
-    // Still honestly unbound; nothing was executed.
-    expect(screen.queryByTestId('pipeline-source-bound')).toBeNull()
-    expect(h.runCalls).toBe(0)
-
-    // The pick gesture stays available: a retry with a readable handle binds.
-    h.failGetFile = false
-    h.queue.push(datasetFile('source-dataset.parquet', DATASET_SENTINEL))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    expect(screen.getByTestId('pipeline-source-bound')).toBeTruthy()
-    expect(screen.queryByTestId('pipeline-source-bind-error')).toBeNull()
+    h.failGetFile = row.failGetFile
+    await bindSourcePick(datasetFile('source-dataset.parquet', DATASET_SENTINEL))
+    await row.verify()
   })
 
-  it('runs serialized with live per-node status, completes with counts, and opens the output grid-native', async () => {
+  it('serializes a run: live per-node status, a disabled control, a no-op second click', async () => {
     render(<App />)
     await openDataset('primary.jsonl')
     await openPipeline(PIPELINE_YAML)
-
-    // Bind the source through the real picker path.
-    h.queue.push(datasetFile('source-dataset.parquet'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
+    await bindSourcePick()
     expect(screen.getByTestId('pipeline-source-bound')).toBeTruthy()
-    // Privacy: the picked name is transported, never rendered (ADR 0025).
-    expect(document.body.textContent).not.toContain('source-dataset.parquet')
 
     // Run: the first boundary fired synchronously by the fake → live status.
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
+    await startRun()
     expect(h.runCalls).toBe(1)
-    const running = screen.getByTestId('pipeline-run-status')
-    expect(running.getAttribute('data-state')).toBe('running')
+    expect(screen.getByTestId('pipeline-run-status').getAttribute('data-state')).toBe('running')
 
     // Serialization at the UI level: the control is disabled while running.
     const runButton = screen.getByTestId('pipeline-run') as HTMLButtonElement
     expect(runButton.disabled).toBe(true)
 
     // Live statuses: the first node is running, the rest still pending.
-    const nodes = () => screen.getAllByTestId('pipeline-node')
     const statusOf = (id: string): string | null =>
-      nodes()
-        .find((node) => node.getAttribute('data-node-id') === id)
-        ?.getAttribute('data-node-status') ?? null
+      nodeRow(id)?.getAttribute('data-node-status') ?? null
     expect(statusOf('customers')).toBe('running')
     expect(statusOf('by_country')).toBe('pending')
 
-    // The disabled control is the primary guard: a second click gesture on
-    // it does NOT start a second run (React does not dispatch clicks to
-    // disabled controls — jsdom included). The in-hook belt-and-braces
-    // check cannot be driven through the DOM, so it is pinned directly at
-    // the hook level in the describe below.
+    // The disabled control is the primary guard: a second click gesture on it
+    // does NOT start a second run (React does not dispatch clicks to disabled
+    // controls — jsdom included). The in-hook belt-and-braces check cannot be
+    // driven through the DOM, so it is pinned directly at the hook level in
+    // the describe below.
     await act(async () => {
       fireEvent.click(runButton)
     })
     expect(h.runCalls).toBe(1)
     expect(screen.getByTestId('pipeline-run-status').getAttribute('data-state')).toBe('running')
-    expect(nodes().map((node) => node.getAttribute('data-node-status'))).toEqual([
-      'running',
-      'pending',
-      'pending',
-      'pending',
-    ])
+    expect(
+      screen.getAllByTestId('pipeline-node').map((node) => node.getAttribute('data-node-status')),
+    ).toEqual(['running', 'pending', 'pending', 'pending'])
 
-    // Settle: every node done with its real runner-shaped counts.
-    await act(async () => {
-      h.resolveRun?.(COMPLETED_RUN)
-    })
+    // Settle: the Run control re-enables for an idempotent re-run.
+    await settleRun(COMPLETED_RUN)
+    expect((screen.getByTestId('pipeline-run') as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('completes with row counts and opens the output grid-native', async () => {
+    render(<App />)
+    await openDataset('primary.jsonl')
+    await openPipeline(PIPELINE_YAML)
+    await bindSourcePick()
+    await startRun()
+    await settleRun(COMPLETED_RUN)
+
     expect(screen.getByTestId('pipeline-run-status').textContent).toMatch(/Completed/)
-    expect(statusOf('customers')).toBe('done')
-    expect(statusOf('by_country')).toBe('done')
-    const statusTexts = nodes().map(
-      (node) => within(node).getByTestId('pipeline-node-status').textContent,
-    )
-    expect(statusTexts).toEqual(['Done · 5 rows', 'Done · 5 rows', 'Done · 2 rows', 'Done · 1 row'])
+    // Every node done — asserted by SHAPE: the byte-identical per-node row
+    // counts are pinned in `tests/e2e/pipeline-panel-journey.spec.ts:102-110`.
+    const statusTexts = screen
+      .getAllByTestId('pipeline-node')
+      .map((node) => within(node).getByTestId('pipeline-node-status').textContent ?? '')
+    expect(statusTexts).toHaveLength(4)
+    for (const text of statusTexts) expect(text).toMatch(/^Done · \d+ rows?$/)
     // The session-lifetime disclosure is on the completed surface.
     expect(screen.getByTestId('pipeline-completed-note').textContent).toMatch(
       /closing the tab discards/,
     )
-    // The Run control re-enables for an idempotent re-run.
-    expect((screen.getByTestId('pipeline-run') as HTMLButtonElement).disabled).toBe(false)
 
     // Output → the grid-native preview (p2-6): the p2-1 handle op registers
-    // the relation and the EXISTING grid model/schema surfaces render it —
-    // no SQL-result detour.
+    // the relation and the EXISTING grid model renders it — no SQL-result
+    // detour. One trimmed completion assertion: the preview's meta/columns/
+    // SQL/grid detail is pinned in
+    // `tests/e2e/pipeline-panel-journey.spec.ts:112-128`.
+    const terminal = nodeRow('by_country')
+    if (terminal === null) throw new Error('expected the terminal node row')
     await act(async () => {
-      const byCountry = document.querySelector(
-        '[data-testid="pipeline-node"][data-node-id="by_country"]',
-      ) as HTMLElement
-      fireEvent.click(within(byCountry).getByTestId('pipeline-preview-open'))
+      fireEvent.click(within(terminal).getByTestId('pipeline-preview-open'))
     })
-    const meta = await screen.findByTestId('pipeline-preview-meta')
-    expect(meta.textContent).toContain('by_country')
-    expect(screen.getByTestId('pipeline-preview-columns').textContent).toContain('customer_id')
-    // The generated SQL for the terminal sql node is rendered (sanitized).
-    expect(screen.getByTestId('pipeline-preview-sql').textContent).toContain('GROUP BY')
-    // The schema delta against the single input (sg_only) is empty here.
-    expect(screen.getByTestId('pipeline-preview-delta-empty')).toBeTruthy()
-    // The preview grid renders through the real DataGrid renderer.
+    expect((await screen.findByTestId('pipeline-preview-meta')).textContent).toContain('by_country')
     expect(
       screen.getByTestId('pipeline-preview-grid').querySelector('[data-testid="grid"]'),
     ).not.toBeNull()
+
     // Close returns to the list without changing anything.
     await act(async () => {
       fireEvent.click(screen.getByTestId('pipeline-preview-close'))
@@ -830,45 +1048,75 @@ describe('pipeline panel — inspect, sources (C2), run, outputs (p-5)', () => {
     expect(document.body.textContent).not.toContain(DATASET_SENTINEL)
   })
 
-  it('renders a failed run value-free with the failing node and named partial state', async () => {
+  /** One way a started run can fail. */
+  interface RunFailureRow {
+    /** The case this row came from (the audited test's subject). */
+    readonly label: string
+    /** Reject the parked runner with this error. */
+    readonly deliver: () => Promise<void>
+    /** The alert surface this row pins. */
+    readonly verify: () => void
+  }
+
+  /**
+   * The failure surface, both classes. A typed `PipelineRunError` names the
+   * node that failed and the relations that did materialize; a non-typed
+   * engine failure predates node execution and renders its (sanitized)
+   * message with no failing node. Both negatives (no picked name, no dataset
+   * content) are the ONE shared A6 sweep below.
+   */
+  const RUN_FAILURE_ROWS: RunFailureRow[] = [
+    {
+      label: 'a typed node failure names the failing node and the partial relations',
+      deliver: async () => {
+        await failRun(
+          new PipelineRunError('sg_only', [
+            { nodeId: 'customers', relation: 'customers' },
+            { nodeId: 'renamed', relation: 'renamed' },
+          ]),
+        )
+      },
+      verify: () => {
+        const failed = screen.getByTestId('pipeline-run-failed')
+        expect(failed.getAttribute('role')).toBe('alert')
+        expect(failed.textContent).toContain('sg_only')
+        expect(failed.textContent).toContain('customers')
+        expect(failed.textContent).toContain('renamed')
+        // No terminal relation materialized, so the terminal node has no
+        // preview; the two partial relations DO (they materialized).
+        expect(
+          document.querySelector(
+            '[data-testid="pipeline-preview-open"][data-node-id="by_country"]',
+          ),
+        ).toBeNull()
+      },
+    },
+    {
+      label: 'a non-typed engine failure renders the readable message with no failing node',
+      deliver: async () => {
+        await failRun(new Error('the engine worker died\u001b[31m'))
+      },
+      verify: () => {
+        const failed = screen.getByTestId('pipeline-run-failed')
+        expect(failed.textContent).toContain('before any node executed')
+        expect(failed.textContent).toContain('the engine worker died')
+        // The message rides `sanitizePipelineText` like every other dynamic
+        // pipeline string (reviewer round 1): the raw control character never
+        // reaches the DOM. The exact `\uXXXX` escape spelling is owned by
+        // `pipeline/pipeline-model.test.ts:400-407`.
+        expect(failed.textContent).not.toContain('\u001b')
+      },
+    },
+  ]
+
+  it.each(RUN_FAILURE_ROWS)('renders a failed run honestly: $label', async (row) => {
     render(<App />)
     await openDataset('primary.jsonl')
     await openPipeline(PIPELINE_YAML)
-    h.queue.push(datasetFile('source-dataset.parquet', DATASET_SENTINEL))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-
-    await act(async () => {
-      h.rejectRun?.(
-        new PipelineRunError('sg_only', [
-          { nodeId: 'customers', relation: 'customers' },
-          { nodeId: 'renamed', relation: 'renamed' },
-        ]),
-      )
-    })
-    const failed = screen.getByTestId('pipeline-run-failed')
-    expect(failed.getAttribute('role')).toBe('alert')
-    expect(failed.textContent).toContain('sg_only')
-    expect(failed.textContent).toContain('customers')
-    expect(failed.textContent).toContain('renamed')
-    // Negative pin (reviewer round 1): the failed surface is value-free —
-    // neither the picked source file name nor any dataset text may appear,
-    // on the alert or anywhere on the page (the runner's fixed message
-    // class carries no values; a mutant embedding picked names or dataset
-    // content into the failure `message` must fail here).
-    expect(failed.textContent).not.toContain('source-dataset.parquet')
-    expect(failed.textContent).not.toContain(DATASET_SENTINEL)
-    expect(document.body.textContent).not.toContain('source-dataset.parquet')
-    expect(document.body.textContent).not.toContain(DATASET_SENTINEL)
-    // No terminal relation materialized, so the terminal node has no
-    // preview; the two partial relations DO (they materialized).
-    expect(
-      document.querySelector('[data-testid="pipeline-preview-open"][data-node-id="by_country"]'),
-    ).toBeNull()
+    await bindSourcePick(datasetFile('source-dataset.parquet', DATASET_SENTINEL))
+    await startRun()
+    await row.deliver()
+    row.verify()
   })
 
   it('renders an executed gate verdict on the failure path (p2c-4)', async () => {
@@ -960,45 +1208,6 @@ describe('pipeline panel — inspect, sources (C2), run, outputs (p-5)', () => {
     expect(screen.queryByTestId('pipeline-run-status')).toBeNull()
   })
 
-  it('renders the runner refusal class and non-typed engine failures value-free', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
-    await openPipeline(PIPELINE_YAML)
-    h.queue.push(datasetFile('source-dataset.parquet'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-
-    // The refusal class renders honestly as a refused state: fixed class
-    // text, named node, nothing fabricated.
-    await act(async () => {
-      h.rejectRun?.(new PipelineRunRefusalError('missing-source', 'customers'))
-    })
-    const refused = screen.getByTestId('pipeline-run-refused')
-    expect(refused.getAttribute('role')).toBe('alert')
-    expect(refused.textContent).toContain('customers')
-    expect(refused.textContent).toContain('no dataset binding')
-
-    // A re-run replaces the failure; a non-typed engine failure renders the
-    // readable message with no failing node (it predates node execution).
-    // The message rides `sanitizePipelineText` like every other dynamic
-    // pipeline string (reviewer round 1): the Error text's control character
-    // renders as a visible escape, and no picked name leaks.
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-    await act(async () => {
-      h.rejectRun?.(new Error('the engine worker died\u001b[31m'))
-    })
-    const failed = screen.getByTestId('pipeline-run-failed')
-    expect(failed.textContent).toContain('before any node executed')
-    expect(failed.textContent).toContain('the engine worker died\\u001b[31m')
-    expect(document.body.textContent).not.toContain('source-dataset.parquet')
-  })
-
   it('clears the run live region when a new pipeline supersedes the old one', async () => {
     render(<App />)
     await openDataset('primary.jsonl')
@@ -1022,68 +1231,64 @@ describe('pipeline panel — inspect, sources (C2), run, outputs (p-5)', () => {
     expect(screen.getByTestId('pipeline-run-status').textContent).toMatch(/Not run yet/)
   })
 
-  it('keeps picked file names out of the rendered page (ADR 0025 sweep)', async () => {
+  it('never renders a picked file name or dataset content (ADR 0025 sweep)', async () => {
     render(<App />)
     await openDataset('primary.jsonl')
     await openPipeline(PIPELINE_YAML)
-    h.queue.push(datasetFile('source-dataset.parquet'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    expect(document.body.textContent).not.toContain('primary.jsonl')
-    expect(document.body.textContent).not.toContain('pipeline-pin.yaml')
-    expect(document.body.textContent).not.toContain('source-dataset.parquet')
+    await bindSourcePick(datasetFile('source-dataset.parquet', DATASET_SENTINEL))
+    await startRun()
+    await settleRun(COMPLETED_RUN)
+
+    // The ONE shared ADR 0025 sweep (A6). The settled COMPLETED surface is the
+    // widest one — the binding line, every node row, the run state, the
+    // disclosure note — so a mutant rendering the picked name or the dataset's
+    // content anywhere on the page fails here.
+    expectValueFree(document.body, [DATASET_SENTINEL])
+
+    // The failure surface is the other place a value could leak: a failure
+    // `message` that embedded the picked name or dataset content would be
+    // rendered in full, so the same sweep runs once more on the failure path.
+    await startRun()
+    await failRun(new PipelineRunError('sg_only', [{ nodeId: 'customers', relation: 'customers' }]))
+    expect(screen.getByTestId('pipeline-run-failed')).toBeTruthy()
+    expectValueFree(document.body, [DATASET_SENTINEL])
   })
 })
 
 describe('pipeline panel — gates, contracts, lineage, badges, preview (p2-6)', () => {
-  it('loads a gated pipeline, renders badges and lineage, and refuses an unbound-contract run', async () => {
+  it('loads a gated pipeline with its gate nodes, summary counts and lineage', async () => {
     render(<App />)
     await openDataset('primary.jsonl')
     await openPipeline(GATED_PIPELINE_YAML)
 
     // Gate nodes load (the data subgraph compiles; the runner binds gates).
-    expect(screen.getByTestId('pipeline-summary').textContent).toContain(
-      '1 validate node awaiting a contract',
-    )
-    // Label grammar (WF-02): the summary badge pluralizes to "terminal nodes"
-    // for a pipeline with more than one terminal node. Only the form is pinned
-    // here — the count itself follows the panel's `isOutput` derivation.
-    expect(screen.getByTestId('pipeline-summary').textContent).toContain('terminal nodes')
+    // Summary SHAPES: one unbound validate node, and the WF-02 pluralized
+    // "terminal nodes" form for a pipeline with more than one terminal node.
+    // Only the form is pinned — the counts follow the panel's `isOutput` /
+    // binding derivations.
+    const summary = screen.getByTestId('pipeline-summary').textContent ?? ''
+    expect(summary).toMatch(/\d+ validate nodes? awaiting a contract/)
+    expect(summary).toMatch(/terminal nodes/)
+
+    // The gate classes ride the validated order with a `gate` badge (the view
+    // derivation itself is owned by `pipeline/pipeline-model.test.ts:183-198`;
+    // the source/view/export/ephemeral badge rows are the A7 table below).
     const kinds = screen
       .getAllByTestId('pipeline-node')
       .map((node) => node.getAttribute('data-node-kind'))
     expect(kinds).toEqual(['source', 'transform', 'validate', 'publish'])
-    // Materialization badges: source / view / gate / gate.
-    expect(
-      screen
-        .getAllByTestId('pipeline-node-materialization')
-        .map((badge) => badge.getAttribute('data-materialization')),
-    ).toEqual(['source', 'view', 'gate', 'gate'])
+    expect(materializationBadge('gate').getAttribute('data-materialization')).toBe('gate')
+    expect(materializationBadge('out').getAttribute('data-materialization')).toBe('gate')
 
     // Lineage (arch §16): dataset consumers are transitive; publish requires.
+    // The derivation is `pipeline/pipeline-model.test.ts:372-397`; the ordered
+    // list rendering is `tests/e2e/pipeline-panel-journey.spec.ts:88-90`.
     const datasetLineage = screen.getByTestId('pipeline-lineage-datasets').textContent ?? ''
     expect(datasetLineage).toContain('customers')
     expect(datasetLineage).toContain('sg')
     expect(datasetLineage).toContain('gate')
     expect(datasetLineage).toContain('out')
-    const nodeLineage = screen.getByTestId('pipeline-lineage-nodes').textContent ?? ''
-    expect(nodeLineage).toContain('requires')
-
-    // Bind the source, then run: the missing contract is collected, disclosed,
-    // and the engine is never called.
-    h.queue.push(datasetFile('source-dataset.parquet'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-    const refused = screen.getByTestId('pipeline-run-refused')
-    expect(refused.getAttribute('role')).toBe('alert')
-    expect(refused.textContent).toContain('Missing contracts')
-    expect(refused.textContent).toContain('gate')
-    expect(h.runCalls).toBe(0)
+    expect(screen.getByTestId('pipeline-lineage-nodes').textContent ?? '').toContain('requires')
   })
 
   it('binds a contract, surfaces the gated outcome, and unblocks after re-binding a passing contract', async () => {
@@ -1203,35 +1408,236 @@ describe('pipeline panel — gates, contracts, lineage, badges, preview (p2-6)',
     )
   })
 
-  it('renders the schema delta against the node input in the grid-native preview', async () => {
+  /** One materialization mode, before and/or after a run. */
+  interface MaterializationRow {
+    readonly label: string
+    readonly pipeline: string
+    /** Drives the pipeline to the state the row asserts its badges in. */
+    readonly verify: () => Promise<void>
+  }
+
+  /**
+   * A7 — the materialization badge per mode. Before a run the badge is the
+   * plan's effective ADR 0033 mode; after it the p2-4 outcome is authoritative.
+   * Both halves are pinned where a mode can flip, so a badge never silently
+   * changes story.
+   */
+  const MATERIALIZATION_ROWS: MaterializationRow[] = [
+    {
+      label: 'a source node reads a dataset (never a view)',
+      pipeline: GATED_PIPELINE_YAML,
+      verify: async () => {
+        expect(materializationBadge('customers').getAttribute('data-materialization')).toBe(
+          'source',
+        )
+      },
+    },
+    {
+      label: 'a view node materializes a session relation',
+      pipeline: GATED_PIPELINE_YAML,
+      verify: async () => {
+        expect(materializationBadge('sg').getAttribute('data-materialization')).toBe('view')
+      },
+    },
+    {
+      // An export writes an OPFS artifact, not a session relation: the badge is
+      // `export`, the artifact path is disclosed value-free, and NO preview is
+      // offered for it.
+      label: 'an export node discloses its artifact and offers no preview',
+      pipeline: EXPORT_PIPELINE_YAML,
+      verify: async () => {
+        await bindSourcePick()
+        await startRun()
+        await settleRun({
+          status: 'completed',
+          nodes: [
+            {
+              nodeId: 'customers',
+              relation: 'customers',
+              rowCount: 5,
+              materialization: 'source',
+            },
+            {
+              nodeId: 'dump',
+              relation: 'dump',
+              rowCount: 2,
+              materialization: 'export',
+              exportPath: 'assay-exports/assay-pipeline-export-dump.parquet',
+            },
+          ],
+        })
+        const dumpRow = nodeRow('dump')
+        if (dumpRow === null) throw new Error('expected the export node row')
+        expect(materializationBadge('dump').getAttribute('data-materialization')).toBe('export')
+        expect(within(dumpRow).getByTestId('pipeline-node-export').textContent).toContain(
+          'assay-pipeline-export-dump.parquet',
+        )
+        expect(within(dumpRow).queryByTestId('pipeline-preview-open')).toBeNull()
+      },
+    },
+    {
+      // Pre-run the badge is the plan's effective ADR 0033 mode — the `view`
+      // statement kind an ephemeral node compiles to is NOT its badge — and
+      // the p2-4 outcome keeps it `ephemeral` after the run (never flips).
+      label: 'an ephemeral node stays ephemeral before AND after the run',
+      pipeline: EPHEMERAL_PIPELINE_YAML,
+      verify: async () => {
+        expect(materializationBadge('scratch').getAttribute('data-materialization')).toBe(
+          'ephemeral',
+        )
+        expect(materializationBadge('scratch').textContent).toBe('ephemeral')
+
+        await bindSourcePick()
+        await startRun()
+        await settleRun({
+          status: 'completed',
+          nodes: [
+            {
+              nodeId: 'customers',
+              relation: 'customers',
+              rowCount: 5,
+              materialization: 'source',
+            },
+            { nodeId: 'scratch', relation: 'scratch', rowCount: 2, materialization: 'ephemeral' },
+          ],
+        })
+        expect(materializationBadge('scratch').getAttribute('data-materialization')).toBe(
+          'ephemeral',
+        )
+        expect(materializationBadge('scratch').textContent).toBe('ephemeral')
+      },
+    },
+  ]
+
+  it.each(MATERIALIZATION_ROWS)('renders the materialization badge: $label', async (row) => {
+    render(<App />)
+    await openDataset('primary.jsonl')
+    await openPipeline(row.pipeline)
+    await row.verify()
+  })
+
+  /** One preview schema-delta outcome. */
+  interface PreviewDeltaRow {
+    readonly label: string
+    /** The previewed node. */
+    readonly nodeId: string
+    /** When set, only the preview's INPUT relation rejects (unaddressable). */
+    readonly failPreviewInput: boolean
+    readonly verify: () => Promise<void>
+  }
+
+  /**
+   * A8 — the preview schema delta against the node's single input. Present
+   * when both relations are addressable; honestly ABSENT (not "empty", not
+   * guessed) when the input relation cannot be resolved.
+   */
+  const PREVIEW_DELTA_ROWS: PreviewDeltaRow[] = [
+    {
+      // The mock's renamed relation schema differs from its input (customers):
+      // customer_ref added, customer_id removed.
+      label: 'both relations addressable → the added/removed pair',
+      nodeId: 'renamed',
+      failPreviewInput: false,
+      verify: async () => {
+        const added = screen.getAllByTestId('pipeline-preview-added').map((li) => li.textContent)
+        const removed = screen
+          .getAllByTestId('pipeline-preview-removed')
+          .map((li) => li.textContent)
+        expect(added.join(' ')).toContain('customer_ref')
+        expect(removed.join(' ')).toContain('customer_id')
+      },
+    },
+    {
+      // The OUTPUT relation registers; its input does not. The preview still
+      // renders the output, with the delta honestly absent — neither a delta
+      // nor the "no changes" line.
+      label: 'input unaddressable → neither delta nor delta-empty',
+      nodeId: 'by_country',
+      failPreviewInput: true,
+      verify: async () => {
+        expect(screen.getByTestId('pipeline-preview-columns')).toBeTruthy()
+        expect(screen.queryByTestId('pipeline-preview-delta')).toBeNull()
+        expect(screen.queryByTestId('pipeline-preview-delta-empty')).toBeNull()
+      },
+    },
+  ]
+
+  it.each(PREVIEW_DELTA_ROWS)('renders the preview schema delta: $label', async (row) => {
     render(<App />)
     await openDataset('primary.jsonl')
     await openPipeline(PIPELINE_YAML)
-    h.queue.push(datasetFile('source-dataset.parquet'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-    await act(async () => {
-      h.resolveRun?.(COMPLETED_RUN)
-    })
+    await bindSourcePick()
+    await startRun()
+    await settleRun(COMPLETED_RUN)
 
-    const renamedRow = document.querySelector(
-      '[data-testid="pipeline-node"][data-node-id="renamed"]',
-    ) as HTMLElement
+    h.failPreviewInput = row.failPreviewInput
+    const node = nodeRow(row.nodeId)
+    if (node === null) throw new Error(`expected a rendered node row for ${row.nodeId}`)
     await act(async () => {
-      fireEvent.click(within(renamedRow).getByTestId('pipeline-preview-open'))
+      fireEvent.click(within(node).getByTestId('pipeline-preview-open'))
     })
     await screen.findByTestId('pipeline-preview-meta')
-    // The mock's renamed relation schema differs from its input (customers):
-    // customer_ref added, customer_id removed.
-    const added = screen.getAllByTestId('pipeline-preview-added').map((li) => li.textContent)
-    const removed = screen.getAllByTestId('pipeline-preview-removed').map((li) => li.textContent)
-    expect(added.join(' ')).toContain('customer_ref')
-    expect(removed.join(' ')).toContain('customer_id')
-    expect(document.body.textContent).not.toContain('source-dataset.parquet')
+    await row.verify()
+  })
+
+  /** One validate-node contract bind failure class. */
+  interface ContractBindFailureRow {
+    readonly label: string
+    /** Queue the picked "contract" (a file whose text rejects, or bad YAML). */
+    readonly arrange: () => void
+    /** The alert this class renders. */
+    readonly alertTestId: string
+    /** The fixed, value-free class text it must carry. */
+    readonly message: RegExp
+  }
+
+  /**
+   * A4 — the two contract bind failure classes. Both leave the node unbound, so
+   * the bind gesture remains available (and a run stays refused — A2's third
+   * row covers that half).
+   */
+  const CONTRACT_BIND_FAILURE_ROWS: ContractBindFailureRow[] = [
+    {
+      label: 'a contract that cannot be parsed',
+      arrange: () => {
+        h.queue.push(yamlFile('broken-contract.yaml', BAD_CONTRACT_YAML))
+      },
+      alertTestId: 'pipeline-contract-parse-error',
+      message: /could not be parsed/,
+    },
+    {
+      label: 'a contract that cannot be read',
+      arrange: () => {
+        const unreadable = {
+          name: 'unreadable.contract.yaml',
+          size: 10,
+          text: async () => {
+            throw new Error('stream closed')
+          },
+        } as unknown as File
+        h.queue.push(unreadable)
+      },
+      alertTestId: 'pipeline-contract-read-error',
+      message: /could not be read/,
+    },
+  ]
+
+  it.each(CONTRACT_BIND_FAILURE_ROWS)('degrades a contract bind: $label', async (row) => {
+    render(<App />)
+    await openDataset('primary.jsonl')
+    await openPipeline(GATED_PIPELINE_YAML)
+    await bindSourcePick()
+    row.arrange()
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('pipeline-bind-contract'))
+    })
+
+    const alert = screen.getByTestId(row.alertTestId)
+    expect(alert.getAttribute('role')).toBe('alert')
+    expect(alert.textContent).toMatch(row.message)
+    // Still unbound, so the pick gesture remains available.
+    expect(screen.queryByTestId('pipeline-contract-bound')).toBeNull()
+    expect(screen.getByTestId('pipeline-bind-contract')).toBeTruthy()
   })
 
   it('degrades an unaddressable preview honestly (value-free alert, nothing changed)', async () => {
@@ -1263,166 +1669,6 @@ describe('pipeline panel — gates, contracts, lineage, badges, preview (p2-6)',
     expect(error.textContent).not.toContain('by_country')
     expect(error.textContent).not.toContain('source-dataset.parquet')
     expect(error.textContent).not.toContain(DATASET_SENTINEL)
-  })
-
-  it('renders an export node’s artifact value-free and offers no preview for it', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
-    await openPipeline(EXPORT_PIPELINE_YAML)
-    h.queue.push(datasetFile('source-dataset.parquet'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-    await act(async () => {
-      h.resolveRun?.({
-        status: 'completed',
-        nodes: [
-          { nodeId: 'customers', relation: 'customers', rowCount: 5, materialization: 'source' },
-          {
-            nodeId: 'dump',
-            relation: 'dump',
-            rowCount: 2,
-            materialization: 'export',
-            exportPath: 'assay-exports/assay-pipeline-export-dump.parquet',
-          },
-        ],
-      })
-    })
-    const dumpRow = document.querySelector(
-      '[data-testid="pipeline-node"][data-node-id="dump"]',
-    ) as HTMLElement
-    expect(
-      within(dumpRow)
-        .getByTestId('pipeline-node-materialization')
-        .getAttribute('data-materialization'),
-    ).toBe('export')
-    expect(within(dumpRow).getByTestId('pipeline-node-export').textContent).toContain(
-      'assay-pipeline-export-dump.parquet',
-    )
-    // An export writes an OPFS artifact, not a session relation: no preview.
-    expect(within(dumpRow).queryByTestId('pipeline-preview-open')).toBeNull()
-  })
-
-  it('keeps an ephemeral node’s badge before and after the run (never flips to view)', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
-    await openPipeline(EPHEMERAL_PIPELINE_YAML)
-
-    const badge = (): HTMLElement => {
-      const row = document.querySelector(
-        '[data-testid="pipeline-node"][data-node-id="scratch"]',
-      ) as HTMLElement
-      return within(row).getByTestId('pipeline-node-materialization')
-    }
-    // Pre-run: the plan's effective ADR 0033 mode — the `view` statement kind
-    // an ephemeral node compiles to is not its badge.
-    expect(badge().getAttribute('data-materialization')).toBe('ephemeral')
-    expect(badge().textContent).toBe('ephemeral')
-
-    h.queue.push(datasetFile('source-dataset.parquet'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-    await act(async () => {
-      h.resolveRun?.({
-        status: 'completed',
-        nodes: [
-          { nodeId: 'customers', relation: 'customers', rowCount: 5, materialization: 'source' },
-          { nodeId: 'scratch', relation: 'scratch', rowCount: 2, materialization: 'ephemeral' },
-        ],
-      })
-    })
-    // The p2-4 outcome is authoritative post-run; it stays `ephemeral`.
-    expect(badge().getAttribute('data-materialization')).toBe('ephemeral')
-    expect(badge().textContent).toBe('ephemeral')
-  })
-
-  it('degrades an unparseable contract honestly and refuses the run with the node disclosed', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
-    await openPipeline(GATED_PIPELINE_YAML)
-    h.queue.push(datasetFile('source-dataset.parquet'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    h.queue.push(yamlFile('broken-contract.yaml', BAD_CONTRACT_YAML))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind-contract'))
-    })
-    const alert = screen.getByTestId('pipeline-contract-parse-error')
-    expect(alert.getAttribute('role')).toBe('alert')
-    expect(alert.textContent).toMatch(/could not be parsed/)
-    // The node is still unbound, so a run is refused (collect-all-disclose).
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-    const refused = screen.getByTestId('pipeline-run-refused')
-    expect(refused.textContent).toContain('Missing contracts')
-    expect(refused.textContent).toContain('gate')
-    expect(h.runCalls).toBe(0)
-  })
-
-  it('degrades an unreadable contract honestly (retry available, nothing bound)', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
-    await openPipeline(GATED_PIPELINE_YAML)
-    h.queue.push(datasetFile('source-dataset.parquet'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    const unreadable = {
-      name: 'unreadable.contract.yaml',
-      size: 10,
-      text: async () => {
-        throw new Error('stream closed')
-      },
-    } as unknown as File
-    h.queue.push(unreadable)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind-contract'))
-    })
-    const alert = screen.getByTestId('pipeline-contract-read-error')
-    expect(alert.getAttribute('role')).toBe('alert')
-    expect(alert.textContent).toMatch(/could not be read/)
-    // Still unbound, so the pick gesture remains available.
-    expect(screen.queryByTestId('pipeline-contract-bound')).toBeNull()
-    expect(screen.getByTestId('pipeline-bind-contract')).toBeTruthy()
-  })
-
-  it('omits the schema delta honestly when the input relation is not addressable', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
-    await openPipeline(PIPELINE_YAML)
-    h.queue.push(datasetFile('source-dataset.parquet'))
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind'))
-    })
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-    await act(async () => {
-      h.resolveRun?.(COMPLETED_RUN)
-    })
-
-    // The OUTPUT relation registers; its input does not. The preview still
-    // renders the output, with the delta honestly absent (never guessed).
-    h.failPreviewInput = true
-    const byCountryRow = document.querySelector(
-      '[data-testid="pipeline-node"][data-node-id="by_country"]',
-    ) as HTMLElement
-    await act(async () => {
-      fireEvent.click(within(byCountryRow).getByTestId('pipeline-preview-open'))
-    })
-    await screen.findByTestId('pipeline-preview-meta')
-    expect(screen.getByTestId('pipeline-preview-columns')).toBeTruthy()
-    expect(screen.queryByTestId('pipeline-preview-delta')).toBeNull()
-    expect(screen.queryByTestId('pipeline-preview-delta-empty')).toBeNull()
   })
 })
 
@@ -1521,83 +1767,90 @@ describe('pipeline session hook — stale-preview lifecycle (p2-6, fix round)', 
     })
   }
 
-  it('closes an open preview and drops a late preview delivery when a run starts', async () => {
-    const { result } = renderHook(() =>
-      usePipelineSession({
-        session: stubSession(),
-        sourceIdentityRef: { current: null },
-        openSourceRef: { current: null },
-        loadedContract: null,
-      }),
-    )
-    await loadAndBind(result)
+  /** One way a preview is superseded. */
+  interface PreviewLifecycleRow {
+    readonly label: string
+    readonly verify: (result: { current: ReturnType<typeof usePipelineSession> }) => Promise<void>
+  }
 
-    // (a) An open (ready) preview is closed the moment a run starts.
-    await act(async () => {
-      result.current.openPreview('by_country')
-    })
-    expect(result.current.preview.kind).toBe('ready')
-    await act(async () => {
-      result.current.run()
-    })
-    expect(result.current.preview.kind).toBe('closed')
+  /**
+   * A9 — the preview lifecycle, one table. A run and a new pipeline document
+   * both supersede an open preview; the parked-delivery row is the point: the
+   * generation token (not the awaited op) is what keeps a late delivery from
+   * reopening a preview the session already abandoned.
+   */
+  const PREVIEW_LIFECYCLE_ROWS: PreviewLifecycleRow[] = [
+    {
+      // (a) An open (ready) preview is closed the moment a run starts.
+      label: 'an open preview closes the moment a run starts',
+      verify: async (result) => {
+        await act(async () => {
+          result.current.openPreview('by_country')
+        })
+        expect(result.current.preview.kind).toBe('ready')
+        await act(async () => {
+          result.current.run()
+        })
+        expect(result.current.preview.kind).toBe('closed')
+      },
+    },
+    {
+      // (b) A deferred preview delivery that resolves AFTER the run started is
+      // dropped by the generation token — it must not reopen the preview. The
+      // gate parks ONLY the output relation, so with the guard neutralized the
+      // delivery runs to completion (input registered, model loaded) and would
+      // reopen the preview; the token guard is what keeps it closed.
+      label: 'a delivery that lands after a run started is dropped',
+      verify: async (result) => {
+        h.deferPreviewRelation = 'by_country'
+        await act(async () => {
+          result.current.openPreview('by_country')
+        })
+        expect(result.current.preview.kind).toBe('loading')
+        await act(async () => {
+          result.current.run()
+        })
+        expect(result.current.preview.kind).toBe('closed')
+        await act(async () => {
+          h.resolvePreviewRegistration?.({ kind: 'table', id: 'handle:by_country' })
+        })
+        expect(result.current.preview.kind).toBe('closed')
+      },
+    },
+    {
+      // A new pipeline document supersedes the old one; its preview must not
+      // survive into the new document.
+      label: "a new pipeline document closes the previous pipeline's preview",
+      verify: async (result) => {
+        await act(async () => {
+          result.current.openPreview('by_country')
+        })
+        expect(result.current.preview.kind).toBe('ready')
+        h.queue.push(yamlFile('pipeline-pin-2.yaml', PIPELINE_YAML))
+        await act(async () => {
+          result.current.openPipelineFile()
+        })
+        expect(result.current.fileState.kind).toBe('loaded')
+        expect(result.current.preview.kind).toBe('closed')
+      },
+    },
+  ]
 
-    // Settle the run so a second run is permitted below.
-    await act(async () => {
-      h.resolveRun?.({
-        status: 'canceled',
-        nodes: [
-          { nodeId: 'customers', relation: 'customers', rowCount: 5, materialization: 'view' },
-        ],
-        nextNodeId: 'renamed',
-      })
-    })
-
-    // (b) A deferred preview delivery that resolves AFTER the run started is
-    // dropped by the generation token — it must not reopen the preview. The
-    // gate parks ONLY the output relation, so with the guard neutralized the
-    // delivery runs to completion (input registered, model loaded) and would
-    // reopen the preview; the token guard is what keeps it closed.
-    h.deferPreviewRelation = 'by_country'
-    await act(async () => {
-      result.current.openPreview('by_country')
-    })
-    expect(result.current.preview.kind).toBe('loading')
-    await act(async () => {
-      result.current.run()
-    })
-    expect(result.current.preview.kind).toBe('closed')
-    await act(async () => {
-      h.resolvePreviewRegistration?.({ kind: 'table', id: 'handle:by_country' })
-    })
-    expect(result.current.preview.kind).toBe('closed')
-  })
-
-  it("closes the previous pipeline's preview when a new pipeline document opens", async () => {
-    const { result } = renderHook(() =>
-      usePipelineSession({
-        session: stubSession(),
-        sourceIdentityRef: { current: null },
-        openSourceRef: { current: null },
-        loadedContract: null,
-      }),
-    )
-    await loadAndBind(result)
-
-    await act(async () => {
-      result.current.openPreview('by_country')
-    })
-    expect(result.current.preview.kind).toBe('ready')
-
-    // A new pipeline document supersedes the old one; its preview must not
-    // survive into the new document.
-    h.queue.push(yamlFile('pipeline-pin-2.yaml', PIPELINE_YAML))
-    await act(async () => {
-      result.current.openPipelineFile()
-    })
-    expect(result.current.fileState.kind).toBe('loaded')
-    expect(result.current.preview.kind).toBe('closed')
-  })
+  it.each(PREVIEW_LIFECYCLE_ROWS)(
+    'closes a preview when the session supersedes it: $label',
+    async (row) => {
+      const { result } = renderHook(() =>
+        usePipelineSession({
+          session: stubSession(),
+          sourceIdentityRef: { current: null },
+          openSourceRef: { current: null },
+          loadedContract: null,
+        }),
+      )
+      await loadAndBind(result)
+      await row.verify(result)
+    },
+  )
 })
 
 describe('pipeline panel — the DCR artifact export (p3-4)', () => {
@@ -1632,13 +1885,17 @@ describe('pipeline panel — the DCR artifact export (p3-4)', () => {
     })
   }
 
-  it('offers the materialized data nodes as sides on a completed run (never source nodes)', async () => {
+  it('offers the completed run’s node outcomes as DCR sides, in execution order', async () => {
     await completedRun()
     const options = Array.from(
       screen.getByTestId('pipeline-dcr-base-node').querySelectorAll('option'),
     )
       .map((option) => option.getAttribute('value'))
       .filter((value) => value !== '')
+    // The offered sides ARE this run's executed node outcomes, in execution
+    // order. (The "never source/gate nodes" rule is derived and owned by
+    // `pipeline/dcr-export.test.ts:356-378`; it is not falsifiable through this
+    // fixture, whose source node is modelled as a `view` outcome.)
     expect(options).toEqual(['customers', 'renamed', 'sg_only', 'by_country'])
     // The export control is disabled until BOTH sides are stated (C2).
     expect((screen.getByTestId('pipeline-dcr-export-run') as HTMLButtonElement).disabled).toBe(true)
@@ -1661,7 +1918,7 @@ describe('pipeline panel — the DCR artifact export (p3-4)', () => {
     expect(screen.queryByTestId('pipeline-dcr-export')).toBeNull()
   })
 
-  it('derives for real and delivers: the artifact is a new file, value-free, unchanged source', async () => {
+  it('derives for real and delivers: a new file, value-free, unchanged source', async () => {
     await completedRun()
     setSide('base', 'renamed', 'customers_base')
     setSide('candidate', 'by_country', 'customers_by_country')
@@ -1669,77 +1926,143 @@ describe('pipeline panel — the DCR artifact export (p3-4)', () => {
       fireEvent.click(screen.getByTestId('pipeline-dcr-export-run'))
     })
     const result = await screen.findByTestId('pipeline-dcr-export-result')
-    expect(result.textContent).toContain('new file')
-    expect(result.textContent).toContain('The opened file is unchanged')
+    // ONE delivery assertion: a NEW file was written and the opened file is
+    // untouched (ADR 0012 — never a rewrite; the anchor-download strategy).
+    expect(result.textContent).toMatch(/as a new file\. The opened file is unchanged\.$/)
 
-    // The REAL derivation produced a real canonical artifact through the
-    // shared builder (no web-side re-serialization).
+    // The REAL derivation produced a canonical artifact through the shared
+    // builder (no web-side re-serialization), delivered exactly once. The
+    // artifact's shape and fingerprint are pinned by
+    // `pipeline/dcr-export.test.ts:147` (golden bytes) and
+    // `packages/pipeline/src/dcr-serialize.test.ts`.
     expect(h.dcrWrites).toHaveLength(1)
     const yaml = h.dcrWrites[0] ?? ''
-    expect(yaml.startsWith('format: assay-dcr\nversion: 1\n')).toBe(true)
-    expect(yaml).toContain('assay-schema-fingerprint-v1')
     expect(yaml).toContain('customers_base')
     expect(yaml).toContain('customers_by_country')
-    // Value-free (ADR 0025): no dataset cell value, no picked file name.
-    expect(yaml).not.toContain('SG')
-    expect(yaml).not.toContain('52000')
-    expect(yaml).not.toContain('customers.csv')
-    // The result line never names a file path either.
-    expect(result.textContent).not.toContain('customers.csv')
+    // Value-free (ADR 0025): neither the artifact bytes nor the result line
+    // carry the picked source name OR any dataset cell value. The artifact's
+    // own derivation is unit-pinned (`pipeline/dcr-export.test.ts:190-198`),
+    // but only this covers the bytes the App actually DELIVERED.
+    const delivered = `${yaml}\n${result.textContent}`
+    expect(delivered).not.toContain('customers.csv')
+    expect(delivered).not.toContain('SG')
+    expect(delivered).not.toContain('Singapore')
   })
 
-  it('the same node on both sides refuses loudly before any derivation or write', async () => {
-    await completedRun()
-    setSide('base', 'renamed', 'customers_base')
-    setSide('candidate', 'renamed', 'customers_other')
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-dcr-export-run'))
-    })
-    const refused = await screen.findByTestId('pipeline-dcr-export-refused')
-    expect(refused.getAttribute('data-reason')).toBe('same-node')
-    expect(refused.textContent).toContain('must be different nodes')
-    expect(refused.textContent).toContain('Nothing was written')
-    expect(h.dcrWrites).toHaveLength(0)
-  })
+  /** One DCR export refusal/delivery failure. */
+  interface DcrRefusalRow {
+    readonly label: string
+    /** Environment mutation before the run (the faked boundaries). */
+    readonly arrange: () => void
+    readonly base: readonly [node: string, datasetId: string]
+    readonly candidate: readonly [node: string, datasetId: string]
+    /** The rendered state element. */
+    readonly stateTestId: string
+    /** The typed `data-reason`, when the state carries one. */
+    readonly reason: string | null
+    /** The fixed lines the state must carry. */
+    readonly texts: readonly string[]
+    /**
+     * Whether a `dcrWrites` count is meaningful for this row: the write-failure
+     * row's fake throws BEFORE it records anything, so a count there would be
+     * vacuous.
+     */
+    readonly countsWrites: boolean
+  }
 
-  it('the D19-OQ-5 liveness refusal: an unresolvable relation surfaces the typed alert, nothing written', async () => {
-    h.failPreview = true
-    await completedRun()
-    setSide('base', 'renamed', 'customers_base')
-    setSide('candidate', 'by_country', 'customers_by_country')
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-dcr-export-run'))
-    })
-    const refused = await screen.findByTestId('pipeline-dcr-export-refused')
-    expect(refused.getAttribute('data-reason')).toBe('dangling-materialization')
-    expect(refused.textContent).toContain('no longer')
-    expect(refused.textContent).toContain('Nothing was written')
-    expect(h.dcrWrites).toHaveLength(0)
-  })
+  /**
+   * A5 — the DCR export refuses BEFORE deriving or writing. The derivation and
+   * delivery are faked at their boundaries only (`requestDcrDestination` /
+   * `writeDcrCopy`); the refusal taxonomy itself is unit-owned by
+   * `pipeline/dcr-export.test.ts:261-354`.
+   */
+  const DCR_REFUSAL_ROWS: DcrRefusalRow[] = [
+    {
+      label: 'both sides name the same node',
+      arrange: () => {},
+      base: ['renamed', 'customers_base'],
+      candidate: ['renamed', 'customers_other'],
+      stateTestId: 'pipeline-dcr-export-refused',
+      reason: 'same-node',
+      texts: ['must be different nodes', 'Nothing was written'],
+      countsWrites: true,
+    },
+    {
+      // An unresolvable relation surfaces the typed refusal, nothing written.
+      //
+      // Gap: this row does NOT reach the D19-OQ-5 export-time liveness check
+      // (`verifyMaterializationLive`). `failPreview` makes
+      // `candidateVersionRefFromRun` refuse first (`candidate-schema-unavailable`,
+      // mapped to the same `dangling-materialization` reason), so the panel's
+      // PRE-derivation refusal is what is exercised here. The OQ-5 check itself
+      // is pinned only by `pipeline/dcr-export.test.ts:200-259`.
+      label: 'a materialization reference that no longer resolves',
+      arrange: () => {
+        h.failPreview = true
+      },
+      base: ['renamed', 'customers_base'],
+      candidate: ['by_country', 'customers_by_country'],
+      stateTestId: 'pipeline-dcr-export-refused',
+      reason: 'dangling-materialization',
+      texts: ['no longer', 'Nothing was written'],
+      countsWrites: true,
+    },
+    {
+      // The destination the picker returned IS the opened source: refused
+      // before any byte write (the m4-5 same-entry rule).
+      label: 'the destination is the opened file',
+      arrange: () => {
+        h.dcrSameSource = true
+      },
+      base: ['renamed', 'customers_base'],
+      candidate: ['by_country', 'customers_by_country'],
+      stateTestId: 'pipeline-dcr-export-same-source',
+      reason: null,
+      texts: ['Nothing was written'],
+      countsWrites: true,
+    },
+    {
+      // A delivery failure: the honest failure line naming the cause, and the
+      // opened file still unchanged.
+      label: 'the delivery write fails',
+      arrange: () => {
+        h.dcrFailWrite = true
+      },
+      base: ['renamed', 'customers_base'],
+      candidate: ['by_country', 'customers_by_country'],
+      stateTestId: 'pipeline-dcr-export-failed',
+      reason: null,
+      texts: ['disk full', 'No file was written'],
+      countsWrites: false,
+    },
+  ]
 
-  it('the same-source refusal and the failure state render as alerts, nothing written', async () => {
-    await completedRun()
-    setSide('base', 'renamed', 'customers_base')
-    setSide('candidate', 'by_country', 'customers_by_country')
-    h.dcrSameSource = true
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-dcr-export-run'))
-    })
-    const refused = await screen.findByTestId('pipeline-dcr-export-same-source')
-    expect(refused.textContent).toContain('Nothing was written')
-    expect(h.dcrWrites).toHaveLength(0)
+  it.each(DCR_REFUSAL_ROWS)(
+    'the DCR export refuses before deriving or writing: $label',
+    async (row) => {
+      row.arrange()
+      await completedRun()
+      setSide('base', ...row.base)
+      setSide('candidate', ...row.candidate)
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('pipeline-dcr-export-run'))
+      })
 
-    // A delivery failure: the honest failure line, still nothing written.
-    h.dcrSameSource = false
-    h.dcrFailWrite = true
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-dcr-export-run'))
-    })
-    const failed = await screen.findByTestId('pipeline-dcr-export-failed')
-    expect(failed.textContent).toContain('disk full')
-    expect(failed.textContent).toContain('No file was written')
-    expect(h.dcrWrites).toHaveLength(0)
-  })
+      const state = await screen.findByTestId(row.stateTestId)
+      if (row.reason !== null) expect(state.getAttribute('data-reason')).toBe(row.reason)
+      for (const text of row.texts) expect(state.textContent).toContain(text)
+      if (row.countsWrites) {
+        expect(h.dcrWrites).toHaveLength(0)
+      } else {
+        // This row's write is ATTEMPTED and rejects: the attempt count is the
+        // evidence that no artifact was delivered. `dcrWrites` alone cannot
+        // tell "refused before writing" from "wrote and threw", because the
+        // fake only records a success.
+        expect(h.dcrWrites).toHaveLength(0)
+        expect(h.dcrWriteAttempts).toBeGreaterThan(0)
+      }
+    },
+  )
 
   it('a newer run resets a previous export result line', async () => {
     await completedRun()
@@ -1785,20 +2108,16 @@ describe('pipeline panel — R-15 journey continuation (ug-9)', () => {
     ],
   }
 
-  it('offers the source primary only while a dataset is open and binds it with NO picker', async () => {
+  it('binds a source from the open dataset with NO picker', async () => {
     render(<App />)
-    // Idle: the workbench tool pane (and so the pipeline panel) does not
-    // render at all — the primary cannot exist without an open dataset.
-    expect(screen.queryByTestId('pipeline-bind-open-dataset')).toBeNull()
-
     await openDataset('primary.jsonl')
     await openPipeline(PIPELINE_YAML)
 
-    // The primary is present and carries the R-15 label; the secondary is
-    // the existing picker under its R-15 label.
+    // The primary is offered only while a dataset is open (the panel renders
+    // it from `openDatasetAvailable`; the label grammar is owned by
+    // `pipeline/PipelinePanel.test.tsx:203-228` and the e2e R-15 (a) journey).
     const primary = screen.getByTestId('pipeline-bind-open-dataset')
     expect(primary.textContent).toBe('Use the open dataset')
-    expect(screen.getByTestId('pipeline-bind').textContent).toBe('Choose a different file…')
 
     // Bind through the primary: the picker fake is NEVER called.
     const pickerCallsBefore = h.pickerCalls
@@ -1807,8 +2126,6 @@ describe('pipeline panel — R-15 journey continuation (ug-9)', () => {
     })
     await screen.findByTestId('pipeline-source-bound')
     expect(h.pickerCalls).toBe(pickerCallsBefore)
-    expect(screen.queryByTestId('pipeline-source-bind-error')).toBeNull()
-    expect(screen.queryByTestId('pipeline-source-pending')).toBeNull()
   })
 
   it('binds the exact loaded contract with NO picker and runs the validate node with it', async () => {
@@ -1847,117 +2164,104 @@ describe('pipeline panel — R-15 journey continuation (ug-9)', () => {
     expect(contracts[0]?.contract).toEqual(expected.contract)
   })
 
-  it('the gate-failure cross-link loads the run contract into Validation without a picker or an auto-run', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
-    // The pipeline node is bound to the contract Validation holds FIRST...
-    await loadValidationContract(CONTRACT_YAML)
-    await screen.findByTestId('validation-contract-name')
-    expect(screen.getByTestId('validation-contract-name').textContent).toBe('gate-contract')
-    // The validation section starts collapsed in the shell.
-    expect(screen.getByTestId('section-toggle-validation').getAttribute('aria-expanded')).toBe(
-      'false',
-    )
-
-    await openPipeline(GATED_PIPELINE_YAML)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind-open-dataset'))
-    })
-    await screen.findByTestId('pipeline-source-bound')
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind-loaded-contract'))
-    })
-    await screen.findByTestId('pipeline-contract-bound')
-
-    // ...then Validation is switched to a DIFFERENT contract, so the
-    // cross-link's load is observable (the run keeps the contract it bound).
-    await loadValidationContract(PASSING_CONTRACT_YAML)
-    expect(screen.getByTestId('validation-contract-name').textContent).toBe('gate-pass')
-
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-    await act(async () => {
-      h.resolveRun?.(VALIDATION_FAILED_RUN)
-    })
-    expect(screen.getByTestId('pipeline-run-status').getAttribute('data-state')).toBe('gated')
-
-    const pickerCallsBefore = h.pickerCalls
-    expect(h.validateCalls).toBe(0)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-inspect-contract'))
-    })
-
-    // Reveal + expand the Validation section (the existing nav seam), load the
-    // RUN's bound contract, and focus the section — no picker, no validation.
-    expect(screen.getByTestId('section-toggle-validation').getAttribute('aria-expanded')).toBe(
-      'true',
-    )
-    expect(screen.getByTestId('validation-contract-name').textContent).toBe('gate-contract')
-    expect(h.pickerCalls).toBe(pickerCallsBefore)
-    expect(h.validateCalls).toBe(0)
-    expect(screen.queryByTestId('validation-verdict')).toBeNull()
-    expect(document.activeElement).toBe(screen.getByTestId('validation-panel'))
-  })
+  /** One gate-failure cross-link case. */
+  interface CrossLinkRow {
+    readonly label: string
+    /** Drive to the settled gated run (and the re-bind, when the row has one). */
+    readonly drive: () => Promise<void>
+  }
 
   /**
-   * ug-9/R-15 (b) regression pin (review round): the user RE-BINDS the
-   * validate node to a different contract after the failed run. The gated
-   * detail still belongs to the settled run, so the cross-link must load the
-   * contract that run STARTED with (the run snapshot) — never the new
-   * binding, which would misattribute the failure.
+   * A10 — the gate-failure cross-link. It loads the contract the RUN started
+   * with (the run snapshot) into Validation with no picker and no auto-run,
+   * expands + focuses the section, and renders no verdict.
    */
-  it('the gate-failure cross-link loads the RUN snapshot contract after a re-bind', async () => {
-    render(<App />)
-    await openDataset('primary.jsonl')
-    // The run starts with gate-contract loaded and bound to the validate node.
-    await loadValidationContract(CONTRACT_YAML)
-    await screen.findByTestId('validation-contract-name')
-    expect(screen.getByTestId('validation-contract-name').textContent).toBe('gate-contract')
+  const CROSS_LINK_ROWS: CrossLinkRow[] = [
+    {
+      // Validation is switched to a DIFFERENT contract BEFORE the run, so the
+      // cross-link's load is observable (the run keeps the contract it bound).
+      label: 'not re-bound: the run contract replaces the loaded one',
+      drive: async () => {
+        await loadValidationContract(PASSING_CONTRACT_YAML)
+        expect(screen.getByTestId('validation-contract-name').textContent).toBe('gate-pass')
+        await startRun()
+        await settleRun(VALIDATION_FAILED_RUN)
+      },
+    },
+    {
+      // ug-9/R-15 (b) regression pin (review round): the user RE-BINDS the
+      // validate node to a different contract after the failed run. The gated
+      // detail still belongs to the settled run, so the cross-link must load the
+      // contract that run STARTED with (the run snapshot) — never the new
+      // binding, which would misattribute the failure.
+      label: 're-bound after the run: the RUN snapshot contract wins',
+      drive: async () => {
+        await startRun()
+        await settleRun(VALIDATION_FAILED_RUN)
+        expect(screen.getByTestId('pipeline-run-status').getAttribute('data-state')).toBe('gated')
+        // Re-bind the validate node to a DIFFERENT contract: the node's live
+        // binding is now the passing contract (revision advances)...
+        await loadValidationContract(PASSING_CONTRACT_YAML)
+        await act(async () => {
+          fireEvent.click(screen.getByTestId('pipeline-bind-loaded-contract'))
+        })
+        expect(
+          screen.getByTestId('pipeline-contract-bound').getAttribute('data-bind-revision'),
+        ).toBe('2')
+      },
+    },
+  ]
 
-    await openPipeline(GATED_PIPELINE_YAML)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind-open-dataset'))
-    })
-    await screen.findByTestId('pipeline-source-bound')
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind-loaded-contract'))
-    })
-    await screen.findByTestId('pipeline-contract-bound')
-    expect(screen.getByTestId('pipeline-contract-bound').getAttribute('data-bind-revision')).toBe(
-      '1',
-    )
+  it.each(CROSS_LINK_ROWS)(
+    'the gate-failure cross-link loads the run contract: $label',
+    async (row) => {
+      render(<App />)
+      await openDataset('primary.jsonl')
+      // The pipeline node is bound to the contract Validation holds FIRST...
+      await loadValidationContract(CONTRACT_YAML)
+      await screen.findByTestId('validation-contract-name')
+      expect(screen.getByTestId('validation-contract-name').textContent).toBe('gate-contract')
+      // The validation section starts collapsed in the shell.
+      expect(screen.getByTestId('section-toggle-validation').getAttribute('aria-expanded')).toBe(
+        'false',
+      )
 
-    // Settle the run at the validate-gate failure: the snapshot now holds
-    // gate-contract.
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-run'))
-    })
-    await act(async () => {
-      h.resolveRun?.(VALIDATION_FAILED_RUN)
-    })
-    expect(screen.getByTestId('pipeline-run-status').getAttribute('data-state')).toBe('gated')
+      await openPipeline(GATED_PIPELINE_YAML)
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('pipeline-bind-open-dataset'))
+      })
+      await screen.findByTestId('pipeline-source-bound')
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('pipeline-bind-loaded-contract'))
+      })
+      await screen.findByTestId('pipeline-contract-bound')
+      expect(screen.getByTestId('pipeline-contract-bound').getAttribute('data-bind-revision')).toBe(
+        '1',
+      )
 
-    // Re-bind the validate node to a DIFFERENT contract after the run: the
-    // node's live binding is now the passing contract (revision advances)...
-    await loadValidationContract(PASSING_CONTRACT_YAML)
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-bind-loaded-contract'))
-    })
-    expect(screen.getByTestId('pipeline-contract-bound').getAttribute('data-bind-revision')).toBe(
-      '2',
-    )
+      await row.drive()
+      // Before the cross-link, Validation holds a contract that is NOT the one
+      // the run failed: the load below is what changes it.
+      expect(screen.getByTestId('validation-contract-name').textContent).toBe('gate-pass')
 
-    // ...but the OLD run's cross-link still loads the contract it failed, not
-    // the new binding. No picker, no validation run.
-    const pickerCallsBefore = h.pickerCalls
-    await act(async () => {
-      fireEvent.click(screen.getByTestId('pipeline-inspect-contract'))
-    })
-    expect(screen.getByTestId('validation-contract-name').textContent).toBe('gate-contract')
-    expect(screen.getByTestId('validation-contract-name').textContent).not.toBe('gate-pass')
-    expect(h.pickerCalls).toBe(pickerCallsBefore)
-    expect(h.validateCalls).toBe(0)
-    expect(screen.queryByTestId('validation-verdict')).toBeNull()
-  })
+      const pickerCallsBefore = h.pickerCalls
+      expect(h.validateCalls).toBe(0)
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('pipeline-inspect-contract'))
+      })
+
+      // Reveal + expand the Validation section (the existing nav seam), load
+      // the RUN's bound contract, and focus the section — no picker, no
+      // validation.
+      expect(screen.getByTestId('section-toggle-validation').getAttribute('aria-expanded')).toBe(
+        'true',
+      )
+      expect(screen.getByTestId('validation-contract-name').textContent).toBe('gate-contract')
+      expect(screen.getByTestId('validation-contract-name').textContent).not.toBe('gate-pass')
+      expect(h.pickerCalls).toBe(pickerCallsBefore)
+      expect(h.validateCalls).toBe(0)
+      expect(screen.queryByTestId('validation-verdict')).toBeNull()
+      expect(document.activeElement).toBe(screen.getByTestId('validation-panel'))
+    },
+  )
 })
