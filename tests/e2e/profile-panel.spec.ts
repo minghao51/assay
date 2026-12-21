@@ -82,6 +82,9 @@ test('a queued profile shows its running state on the real FIFO and a re-open dr
 
   // 2. m2-6 fix-round pin: a profile started on table A never renders after
   // re-opening the table — the panel returns to idle for table B.
+  // The completed profile leaves no run trigger, so re-open the same fixture
+  // to return the panel to its idle trigger before starting the second profile.
+  await reopenFixture(page, CUSTOMERS_FIXTURE)
   const tableIdA = await page.getByTestId('profile-table-id').textContent()
   expect(tableIdA).toBeTruthy()
   await runSlowProbe(page)

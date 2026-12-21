@@ -94,6 +94,9 @@ test('column rename round-trips through the grid and re-keys edits; undo restore
   await expect(page.getByTestId('history-undo')).toBeDisabled()
 
   // ---- The real-engine cast round trip, merged into the rename leg ----
+  // The cast control lives in the Explore task's Schema panel; the previous
+  // undo leg activated Change, so return to Explore before casting.
+  await activateTask(page, 'explore')
   await expect(headerCell(page, 'signup_date')).toHaveAttribute('data-col-type', 'DATE')
   await expect(cell(page, 0, 3)).toHaveText('2025-01-04')
 
@@ -103,6 +106,8 @@ test('column rename round-trips through the grid and re-keys edits; undo restore
   await expect(cell(page, 0, 3)).toHaveText('2025-01-04')
 
   // Undo restores the declared type (and with it the DATE display).
+  // History is a Change-task surface.
+  await activateTask(page, 'change')
   await page.getByTestId('history-undo').click()
   await expect(headerCell(page, 'signup_date')).toHaveAttribute('data-col-type', 'DATE')
   await expect(cell(page, 0, 3)).toHaveText('2025-01-04')

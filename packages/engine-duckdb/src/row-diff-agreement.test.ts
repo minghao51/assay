@@ -224,17 +224,12 @@ describe.skipIf(!hasDuckDbCli)('row-diff execution vs DuckDB 1.5.5 (pinned CLI)'
   it('the K clamp bounds returned samples while the exact count survives untouched', () => {
     exec('CREATE OR REPLACE TABLE ds_a (id BIGINT, val VARCHAR, score BIGINT);')
     exec('CREATE OR REPLACE TABLE ds_b (id BIGINT, val VARCHAR, score BIGINT);')
-    // 130 added B rows (ids 1000..1129); no shared rows.
-    const insertsA: string[] = []
-    for (let i = 0; i < 5; i++) {
-      insertsA.push(`(${String(i)},'a${String(i)}',${String(i)})`)
-    }
-    exec(`INSERT INTO ds_a VALUES ${insertsA.join(',')};`)
-    const insertsB: string[] = []
-    for (let i = 0; i < 130; i++) {
-      insertsB.push(`(${String(1000 + i)},'b${String(i)}',${String(i)})`)
-    }
-    exec(`INSERT INTO ds_b VALUES ${insertsB.join(',')};`)
+    // 130 added B rows (ids 1000..1129); no shared rows. Generated in SQL from
+    // fixed ranges so the setup never interpolates values into a statement.
+    exec("INSERT INTO ds_a SELECT i::BIGINT, 'a' || i::VARCHAR, i::BIGINT FROM range(0, 5) t(i);")
+    exec(
+      "INSERT INTO ds_b SELECT (1000 + i)::BIGINT, 'b' || i::VARCHAR, i::BIGINT FROM range(0, 130) t(i);",
+    )
     const plan = compile(
       [
         { name: 'id', type: 'BIGINT' },

@@ -337,12 +337,12 @@ test('theme: uxv-2 keyboard focus ring and contrast on the open and panel contro
   const ringIds = ['open-button', 'example-data-button', 'csv-review-button'] as const
   for (const scheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: scheme })
-    const focus = await resolveToken(page, '--color-focus')
 
     await page.goto('/')
     await expect(page.getByTestId('open-status')).toHaveAttribute('data-phase', 'idle', {
       timeout: 20_000,
     })
+    const focus = await resolveToken(page, '--color-focus')
     // Normal text on its own painted background must clear the AA floor.
     const readings = await measureTextContrast(page, [
       '[data-testid="open-button"]',
